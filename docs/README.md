@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-11-27</span>
+      <span class="dpr-home-dashboard-kicker">2026-11-28</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 19 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-11-27 18:52:27 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-11-28 18:59:29 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日共筛读19篇机器人视觉-语言-动作论文，其中精读7篇、速读12篇。最值得关注的是Self-Refining VLA Sampling（8.0）与多智能体世界动作模型MAWAM（8.0），它们分别指向VLA自采样优化和协同操作想象两条路线。普通读者可先看这两篇的精读笔记，再结合RMR-VLA、MotionServe等速读摘要了解记忆推理与多机调度。</p>
+<p>今日精选19篇，精读7篇、速读12篇，重点聚焦世界-动作模型与长上下文扩展。最值得看G0.7的长上下文快速世界动作模型和PreWAM的潜在未来预测设计，两篇均达8.0分。建议普通读者先浏览这两篇精读，再按需速读EffectWAM等8.0分工作。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -81,9 +81,9 @@
     <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Self-Refining VLA Sampling">Self-Refining VLA Sampling</span></li><li><span class="dpr-home-dashboard-paper-title" title="MAWAM: Joint Imagination for Collaborative Robot Manipulation with a Multi-Agent World Action Model">MAWAM: Joint Imagination for Collaborative Robot Manipulation with a Multi-Agent World Action Model</span></li><li><span class="dpr-home-dashboard-paper-title" title="Estimating Silenced Tokens in Quantized LLMs">Estimating Silenced Tokens in Quantized LLMs</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="G0.7: Scaling Up a Fast World Action Model with Long Context">G0.7: Scaling Up a Fast World Action Model with Long Context</span></li><li><span class="dpr-home-dashboard-paper-title" title="PreWAM: Exploring the Design of Latent Future Prediction for World-Action Modeling">PreWAM: Exploring the Design of Latent Future Prediction for World-Action Modeling</span></li><li><span class="dpr-home-dashboard-paper-title" title="Beyond Expert Replay: Cross-Instruction Anchoring for Continual Vision-Language-Action Learning">Beyond Expert Replay: Cross-Instruction Anchoring for Continual Vision-Language-Action Learning</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">quantization <strong>4</strong></span><span class="dpr-home-dashboard-tag">vla-control <strong>3</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>5</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>2</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,7 +94,7 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="MotionServe: Efficient Multi-Robot Serving by Exploiting Robot Execution Slack">MotionServe: Efficient Multi-Robot Serving by Exploiting Robot Execution Slack</span></li><li><span class="dpr-home-dashboard-paper-title" title="RMR-VLA: Recurrent Memory Reasoning for Vision-Language-Action Models">RMR-VLA: Recurrent Memory Reasoning for Vision-Language-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="Beyond Which: Where, How, and When in Vision-Language-Action Models">Beyond Which: Where, How, and When in Vision-Language-Action Models</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="EffectWAM: Learning Action-Grounded Effects for Robot Manipulation">EffectWAM: Learning Action-Grounded Effects for Robot Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="Duo: Towards Spatiotemporal Action Coordination in Bimanual Policies">Duo: Towards Spatiotemporal Action Coordination in Bimanual Policies</span></li><li><span class="dpr-home-dashboard-paper-title" title="Reading Geometric Anchors: Viewpoint Generalization in Imitation Learning for Robotic Manipulation with RGB-Only Deployment">Reading Geometric Anchors: Viewpoint Generalization in Imitation Learning for Robotic Manipulation with RGB-Only Deployment</span></li></ul>
   </div>
   <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>12</strong></span></div>
 </section>
