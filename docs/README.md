@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-11-28</span>
+      <span class="dpr-home-dashboard-kicker">2026-11-29</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 19 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 16 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>9</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-11-28 18:59:29 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-11-29 18:49:05 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日精选19篇，精读7篇、速读12篇，重点聚焦世界-动作模型与长上下文扩展。最值得看G0.7的长上下文快速世界动作模型和PreWAM的潜在未来预测设计，两篇均达8.0分。建议普通读者先浏览这两篇精读，再按需速读EffectWAM等8.0分工作。</p>
+<p>今日完成16篇论文筛选（精读7篇、速读9篇），机器人操作与视觉-语言-动作模型是主线。最值得看的是《OmniAct》用单一策略覆盖百万种形态（8.0）和《FreshVLA》的频域正则化分层潜在动作（8.0），前者指向通用性、后者指向动作表征效率。普通读者可先读这两篇精读，再按兴趣扫《Hetero-Associative Visuomotor Memory》《WISER-RL》《CamAct》三篇速读。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -81,9 +81,9 @@
     <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="G0.7: Scaling Up a Fast World Action Model with Long Context">G0.7: Scaling Up a Fast World Action Model with Long Context</span></li><li><span class="dpr-home-dashboard-paper-title" title="PreWAM: Exploring the Design of Latent Future Prediction for World-Action Modeling">PreWAM: Exploring the Design of Latent Future Prediction for World-Action Modeling</span></li><li><span class="dpr-home-dashboard-paper-title" title="Beyond Expert Replay: Cross-Instruction Anchoring for Continual Vision-Language-Action Learning">Beyond Expert Replay: Cross-Instruction Anchoring for Continual Vision-Language-Action Learning</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="OmniAct: One Policy, One Million Embodiments">OmniAct: One Policy, One Million Embodiments</span></li><li><span class="dpr-home-dashboard-paper-title" title="FreshVLA: Frequency-Regularized Time Scale Hierarchical Latent Actions for Vision-Language-Action Models">FreshVLA: Frequency-Regularized Time Scale Hierarchical Latent Actions for Vision-Language-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="Dynamic Forcing: Learning Action-Grounded Sparse Dynamic Representations with Dense Future Guidance for World Action Models">Dynamic Forcing: Learning Action-Grounded Sparse Dynamic Representations with Dense Future Guidance for World Action Models</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>5</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>2</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>7</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -91,12 +91,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">速读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">12 篇</strong>
+    <strong class="dpr-home-dashboard-count">9 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="EffectWAM: Learning Action-Grounded Effects for Robot Manipulation">EffectWAM: Learning Action-Grounded Effects for Robot Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="Duo: Towards Spatiotemporal Action Coordination in Bimanual Policies">Duo: Towards Spatiotemporal Action Coordination in Bimanual Policies</span></li><li><span class="dpr-home-dashboard-paper-title" title="Reading Geometric Anchors: Viewpoint Generalization in Imitation Learning for Robotic Manipulation with RGB-Only Deployment">Reading Geometric Anchors: Viewpoint Generalization in Imitation Learning for Robotic Manipulation with RGB-Only Deployment</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Hetero-Associative Visuomotor Memory: Soft Recall as a Base for Learned Residuals in Few-Demonstration Imitation">Hetero-Associative Visuomotor Memory: Soft Recall as a Base for Learned Residuals in Few-Demonstration Imitation</span></li><li><span class="dpr-home-dashboard-paper-title" title="WISER-RL: A Wake-Sleep Learning Mechanism for Robot Reinforcement Learning from One Demonstration">WISER-RL: A Wake-Sleep Learning Mechanism for Robot Reinforcement Learning from One Demonstration</span></li><li><span class="dpr-home-dashboard-paper-title" title="CamAct: Learning Robotic Manipulation from In-the-Wild Videos via Camera Motion">CamAct: Learning Robotic Manipulation from In-the-Wild Videos via Camera Motion</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>12</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>9</strong></span></div>
 </section>
 </div>
 

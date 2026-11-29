@@ -1,0 +1,1582 @@
+X-World: Transferring Video Priors to Cross-Embodiment Robot Control
+Chun Gu1,2,3, Xiaofei Wei1,2,3, Yiming Chen2,3, Juntong Zhang2,3, Li Zhang1,2,3†
+1School of Data Science, Fudan University
+2Shanghai Innovation Institute
+3Logos Intelligence Lab
+https://logosintelligencelab.github.io/X-World/
+X-World
+Figure 1. Task examples on three real-robot configurations. Two dual-arm UR5e setups illustrate bimanual manipulation, and the
+Unitree G1 illustrates whole-body manipulation.
+Abstract
+Language-instructed manipulation requires robust closed-
+loop policies, yet action-labeled robot trajectories are
+costly and limited in coverage. Human and robot videos
+provide complementary spatiotemporal priors for cross-
+embodiment control. We propose X-World, which adapts
+pretrained video diffusion to variable views. A Q-Former
+compresses hidden states into tokens for a shared flow-
+matching expert that predicts action chunks.
+Dataset-
+specific projections map native states and actions. We adapt
+the backbone on large-scale robot and human videos, freeze
+it for action-only pretraining of the Q-Former and action
+expert, then post-train on the target platform. At inference,
+X-World responds at 20 Hz and overlaps updates with exe-
+cution via asynchronous real-time chunking. X-World per-
+forms strongly on LIBERO and under zero-shot shifts on
+LIBERO-Plus.
+On hardware, it averages 81.7% success
+across six bimanual tasks on the side-mounted dual-arm
+UR5e, one of three real-robot configurations presented.
+†Corresponding author: lizhangfd@fudan.edu.cn.
+1. Introduction
+Language-instructed robotic manipulation [7, 8] requires
+policies that translate high-level instructions into robust
+low-level actions under diverse contacts, partial observ-
+ability, and long horizons. Recent vision-language-action
+(VLA) policies [3, 4, 7, 8, 28, 37, 42] rely on large collec-
+tions of action-labeled trajectories that are costly to obtain
+and often limited in task, embodiment, and viewpoint cov-
+erage. Internet-scale videos of humans and robots capture
+spatiotemporal patterns such as motion and contact. How
+can video world priors improve closed-loop manipulation
+across embodiments with limited action supervision?
+Prior work [18, 23, 51] suggests that pretrained video
+diffusion models can aid action generation. Many meth-
+ods assume a single view or a fixed camera layout, making
+them harder to deploy on robots with different numbers of
+cameras. Multi-view adaptations [33] can shift the back-
+bone away from its pretrained behavior and weaken transfer.
+Across robot embodiments, datasets [9, 27, 38, 48, 49] de-
+fine states and actions in different coordinate frames, units,
+and control conventions. Directly pooling these action tar-
+gets in one space can produce incompatible supervision and
+1
+arXiv:2611.33914v1  [cs.RO]  25 Nov 2026
+
+
+destabilize learning. Iterative sampling and large backbones
+can hinder real-time control by increasing latency.
+To address these limitations, we propose X-World, which
+(i) adapts a pretrained video diffusion backbone (LTX-
+Video [22]) to variable-view robot observations via view
+embeddings and a zero-initialized cross-view attention
+module, (ii) distills diffusion hidden states into a com-
+pact token sequence via a Q-Former as a world-prior in-
+terface for action generation, (iii) trains a shared action ex-
+pert across embodiments and, following X-VLA [56], uses
+dataset-specific projections to encode states and actions
+and decode predictions into native actions, and (iv) sup-
+ports continuous control via asynchronous real-time chunk-
+ing that decouples inference updates from action execution
+to avoid waiting latency. We train X-World in three steps
+to separate learning a transferable video world prior from
+learning control. First, we adapt the pretrained video diffu-
+sion backbone on large-scale robot [9, 27, 38, 48, 49] and
+human videos [21, 54] to acquire a strong spatiotemporal
+prior. Then, we freeze the video diffusion backbone and op-
+timize the Q-Former and action expert with the action-only
+objective Lact for knowledge isolation, so action gradients
+do not perturb the learned prior. Finally, we post-train on
+target-platform data to adapt the policy for benchmark or
+real-world deployment.
+We evaluate X-World on LIBERO [34] and test the same
+checkpoint under zero-shot distribution shifts on LIBERO-
+Plus [19].
+The policy performs well on both bench-
+marks, with its largest gains over OpenVLA-OFT [29] on
+LIBERO-Plus occurring under robot, language, and layout
+perturbations. On real hardware, we evaluate X-World on
+six bimanual tasks on the side-mounted dual-arm UR5e.
+Figure 1 shows task examples from all three configura-
+tions, including textile handling on the shared-frame dual-
+arm UR5e and interaction with a household appliance on
+the Unitree G1.
+Our contributions are threefold. (i) We upgrade a pre-
+trained video diffusion backbone to variable-view robot
+videos via view embeddings and a zero-initialized cross-
+view attention module.
+(ii) We distill diffusion hidden
+states into a token sequence via a Q-Former and train a
+shared flow-matching action expert across embodiments,
+with dataset-specific projections for native state and ac-
+tion spaces. (iii) We train in three stages by adapting the
+video diffusion backbone on large-scale videos and learn-
+ing action generation with the backbone kept frozen for
+knowledge isolation, and deploy with asynchronous real-
+time chunking for low-latency control.
+2. Related work
+Video-action models. Video-action models bridge visual
+dynamics and control by leveraging world priors inherited
+from video foundation models for action generation. Re-
+cent advancements in this domain [23, 32, 33] have demon-
+strated capabilities comparable to vision-language-action
+(VLA) policies across a broad spectrum of tasks. Further-
+more, in evaluations targeting generalization and zero-shot
+task completion, these models have been reported to match
+or even surpass VLA policies in specific settings [52]. Early
+frameworks [17, 18, 47] typically adopt a two-stage design,
+where they first generate future observations as explicit
+video rollouts and subsequently employ inverse dynamics
+to map predicted state transitions back to actions. While
+this pipeline renders the world rollout explicit, prediction
+errors can propagate to the downstream control module,
+and the decoupled architecture often increases engineer-
+ing complexity for closed-loop deployment. To mitigate
+these issues, recent works extract internal generative fea-
+tures, such as denoising hidden states or latent representa-
+tions, to serve as world priors for action generation. Cer-
+tain methods [23, 50] compress these features into compact
+tokens for cross-attention with an action expert, whereas
+others [1, 32, 33, 39, 52] jointly model video and action
+sequences using mixture-of-transformers architectures. In
+parallel, Cosmos Policy [30] represents actions as image-
+like tokens and reuses video generators to synthesize ac-
+tion sequences directly, offering an alternative that avoids
+a separate action expert.
+In contrast, X-World adapts a
+pretrained video diffusion backbone to variable-view robot
+videos and bypasses explicit video rollouts by compressing
+its per-layer denoising hidden states into a token sequence
+via a layer-aligned Q-Former, while following a three-phase
+training pipeline to better preserve the video model priors.
+Cross-embodiment training. The emergence of robotic
+foundation models has been significantly propelled by scal-
+ing training across expansive datasets from diverse plat-
+forms [38].
+However, naive aggregation of trajectories
+from disparate embodiments often yields diminishing re-
+turns, primarily due to inherent discrepancies in action in-
+terfaces and observation spaces.
+A burgeoning line of
+work [16, 46, 55, 56] addresses these heterogeneities by in-
+troducing alignment layers or adapters that project dataset-
+specific signals into a canonical representation.
+Beyond
+action-state mismatches, observation heterogeneity aris-
+ing from varied camera extrinsics and robot morphologies
+poses additional challenges. For instance, VLA-LPAF [2]
+alleviates viewpoint-induced shifts via representation-level
+feature alignment, while other strategies operate at the data
+level through novel-view synthesis [13] or embodiment in-
+painting [12, 13, 26]. Distinctively, X-World capitalizes on
+large-scale video pretraining to internalize world dynam-
+ics across diverse observations, while concurrently bridg-
+ing heterogeneous action interfaces via modular adapters to
+facilitate unified policy learning.
+2
+
+
+Pre-trained VGM
+LTX-Video(2B)
+Variable-view history frames
+Q-Former
+(90M)
+Learnable query tokens
+Proprioceptive
+state
+selected by 
+dataset id
+Continuous action
+Noisy 
+action
+Compact world prior
+Action DiT
+(140M)
+Video pre-training
+Action pre-training & post-training
+selected by 
+dataset id
+Grasp the lower pant leg and 
+waistband of blue sports shorts 
+and fold them over the upper 
+pant leg and waistband. Grasp 
+the waistband of blue sports 
+shorts with both hands and fold 
+it down to the legs.
+Figure 2. Overview of X-World. The video backbone is first adapted on robot and human videos with one to three camera views (left). A
+layer-aligned Q-Former then compresses its features into fixed-length tokens that condition the action DiT, while dataset-specific projec-
+tions map native states and actions to and from the shared expert (right). Action pretraining learns this interface with the video backbone
+frozen; target-domain post-training updates all modules using video and action supervision.
+3. Method
+3.1. Overview
+We study language-instructed closed-loop manipulation
+where, at time step t, the policy takes variable-view RGB
+observations It = {I(v)
+t
+}Vt
+v=1, a language instruction l, and
+proprioceptive state st, and outputs a short action chunk
+in the embodiment’s native action space. In Sec. 3.2, we
+introduce X-World, which seamlessly adapts a pretrained
+video diffusion model to robot observations and leverages
+its world prior to scale action learning on heterogeneous
+VLA datasets. In Sec. 3.3, we describe a three-stage train-
+ing pipeline that learns the video world prior from videos
+and transfers it to action generation. Finally, in Sec. 3.4, we
+present asynchronous real-time chunking for low-latency
+closed-loop control. Figure 2 shows the full pipeline.
+3.2. Model architecture
+X-World consists of three modules: (i) a variable-view video
+diffusion backbone that encodes spatiotemporal world rep-
+resentations, (ii) a Q-Former that distills them into a com-
+pact token sequence serving as a world prior, and (iii) a
+shared action expert that attends to this world prior to gen-
+erate action chunks, with dataset-specific modules aligning
+state and action interfaces across datasets.
+Video diffusion backbone.
+We start from a pretrained
+LTX-Video diffusion backbone [22] and adapt it to variable-
+view robot observations. Given an instruction l and a sin-
+gle variable-view history frame at time t, the backbone is
+trained to predict a 256 × 256 future clip over a video-
+adaptation horizon of K=24, distinct from the executable
+H=16 action chunk used for closed-loop control.
+Its
+video VAE downsamples by 16× spatially and 8× tem-
+porally, reducing token count for efficient training and in-
+ference.
+Robot setups vary in camera count and view-
+point. Genie-Envisioner [33] extends LTX-Video to three
+views by replacing pretrained self-attention with cross-view
+attention, concatenating tokens across views before atten-
+tion and splitting them afterward. However, this modifica-
+tion changes the backbone function at initialization and can
+shift it away from the pretrained distribution. Moreover,
+Genie-Envisioner is trained on the three-view AgiBotWorld
+dataset [9], constraining downstream policies to a three-
+view observation format. To preserve the pretrained com-
+putation at initialization, we retain per-view self-attention
+and add cross-view attention as a zero-initialized residual
+branch (illustrated in the appendix). We also add a view em-
+bedding to encode view identity without assuming a fixed
+semantic ordering, and we randomize view order during
+training to improve robustness to heterogeneous camera se-
+tups. Each training sample uses three view slots. For sam-
+ples with one or two views, we fill the remaining slots
+by replicating an existing view and apply independent dif-
+fusion noise to each replica, avoiding padding. A cross-
+view attention mask blocks interactions between original
+and replicated slots in both directions. For different video
+3
+
+
+First view
+First view
+Second view
+Two views
+Frame 8
+Initial frame
+Frame 16
+First view
+Second view
+Third view
+Three views
+One view
+Frame 24
+Frame 8
+Initial frame
+Frame 16
+Frame 24
+“Pick 7up can.”
+“Picks seeds from the tray with both hands...”
+“Pick up the black bowl on the cookie box and place it on the plate.”
+“Interact with the objects in diverse but meaningful ways.”
+“Grasp the lower pant leg and waistband of light gray shorts...”
+“The left gripper pick up the black basket and place it horizontally...”
+Figure 3. Future-video predictions. We show predictions at frames 8, 16, and 24. These examples demonstrate that the model supports
+future-video generation from various views.
+frame rates, we provide per-sample fps to scale temporal
+RoPE interpolation [44], aligning temporal positions with
+sampling rates.
+Q-Former for a compact video world prior. Let {hℓ}L
+ℓ=1
+denote the spatiotemporal hidden states from the video
+backbone’s L denoising transformer blocks. Passing tokens
+from all video layers directly to the action expert [33, 42]
+increases cross-attention memory and leaves the expert to
+fuse features across layers, which can complicate optimiza-
+tion. With layerwise conditioning, the expert sees the deep-
+est video features only in its later cross-attention layers. We
+distill {hℓ} into a fixed-length sequence. The Q-Former is
+layer-aligned with the video backbone and refines learnable
+query tokens through L cross-attention blocks. At layer ℓ,
+the current tokens zℓ−1 cross-attend to the corresponding
+backbone hidden states hℓand update to zℓ. The final se-
+quence z ≜zL is the compact world prior, with a length
+independent of view and video token counts.
+Action expert with dataset-specific alignment.
+VLA
+datasets have heterogeneous state and action interfaces,
+including action parameterizations, units, and coordinate
+frames. Rather than forcing a single shared action space,
+inspired by X-VLA [56], we decouple dataset-specific
+interfaces from a shared action-generation backbone via
+lightweight dataset-specific modules. Each dataset has a
+state projector, an action input projection for noised action
+chunks, and an output head that decodes shared representa-
+tions into executable actions in its native parameterization.
+These dataset-specific modules only affect the input and
+output layers, allowing the shared backbone to scale across
+heterogeneous state and action interfaces without imposing
+a single unified action space. The shared action expert is a
+DiT-style transformer [40] that operates on the concatenated
+state and action tokens. It interleaves self-attention over the
+4
+
+
+Frame 8
+Initial frame
+Frame 16
+First view
+Second view
+Third view
+Frame 24
+Frame 8
+Initial frame
+Frame 16
+Frame 24
+“Put all the items on the table into the drawer.”
+“Place the yellow square in the center, and then stack the red square...”
+Figure 4. Future-video predictions on real-world teleoperation. For each of two tasks, we show the observed frame and predictions at
+frames 8, 16, and 24, illustrating how the model anticipates plausible task progression.
+action-trajectory tokens with cross-attention to the compact
+world prior z exported by the Q-Former.
+3.3. Training
+We train X-World in three stages: (1) world prior adaptation,
+(2) action expert pretraining, and (3) joint post-training on
+the target-platform dataset.
+Stage 1: World prior adaptation. We adapt the video dif-
+fusion backbone on robot and human videos by optimiz-
+ing a future-prediction objective in the VAE latent space.
+Following standard flow matching, we sample a noise level
+σ from the scheduler and draw ϵ ∼N(0, I). For a clean
+future latent chunk y, we construct a noised latent yσ =
+(1 −σ)y + σϵ and regress the target vector field (ϵ −y):
+Lvid = E
+hvϕ(yσ, σ, It, l) −(ϵ −y)
+2
+2
+i
+.
+(1)
+To support classifier-free guidance, we apply caption
+dropout by randomly replacing the instruction with an
+empty prompt embedding. We use the variable-view train-
+ing protocol described in Sec. 3.2 with view-order random-
+ization, view replication for missing view slots, cross-view
+attention masking, and per-sample fps input for temporal
+RoPE scaling. We train on large-scale open-source robot
+and human video datasets (see the appendix). We train this
+stage for 7 days on 64 H100 GPUs.
+Stage 2: Action expert pretraining. In Stage 2, we freeze
+the video diffusion backbone and train the Q-Former, the
+shared action expert, and dataset-specific modules on het-
+erogeneous VLA datasets with action supervision, so this
+training does not perturb the world prior from Stage 1. To
+mitigate dominance from large datasets, we sample train-
+ing batches using a temperature-scaled mixing scheme to
+increase the sampling probability of smaller datasets. Fol-
+lowing standard flow matching, we sample an action noise
+level σa and draw ϵa ∼N(0, I). For a ground-truth chunk
+a ∈RH×da with H=16, we form a′ = a + σa(ϵa −a) and
+regress the target field (ϵa −a):
+Lact = E
+hvθ(a′, σa, z, st) −(ϵa −a)
+2
+2
+i
+,
+(2)
+where da is the action dimension and st is the propriocep-
+tive state. We train for 3 days on 64 H100 GPUs with large-
+scale open-source VLA datasets (see the appendix).
+Stage 3: Joint post-training.
+Finally, we post-train on
+self-collected real-world teleoperation trajectories to adapt
+X-World to the target platform. We update all model param-
+eters and optimize a joint objective that combines the video
+and action losses to adapt both the video world prior and
+action generation to the target domain:
+Lpost = Lvid + Lact.
+(3)
+3.4. Real-time inference
+At each update, we VAE-encode the current views and ini-
+tialize future slots with noise. One LTX forward pass ex-
+tracts hidden states with observed tokens at timestep zero
+and future tokens at σ=1 (timestep 1000). The Q-Former
+uses these states to condition a four-step flow-matching ac-
+tion expert. With asynchronous chunking [5, 6], the robot
+executes queued actions while the policy computes their
+continuation. When the remaining queue length R falls to
+or below a threshold P, the policy uses the latest observa-
+tions and fixes the R queued actions as the prefix of the new
+chunk. It drops the overlapping predictions and appends the
+next E actions to the queue. We choose P so that executing
+5
+
+
+D455
+D405
+Robotiq 2F85
+(a) Side-mounted arms
+D455
+D405
+Robotiq 2F85
+(b) Two UR5e arms on one frame
+SV1-25
+BrainCo
+Revo2
+(c) Unitree G1
+Figure 5. Real-world robot platforms. The UR5e setups (a, b) use Robotiq 2F85 grippers, two RealSense D405 wrist cameras, and a
+D455 third-person camera. The Unitree G1 (c) uses an SV1-25 head camera and BrainCo Revo2 hands.
+Table 1. LIBERO success rates (%) on four suites. Pink marks the
+best scores (bold) and lavender the second-best (underlined).
+Method
+Spatial↑Object↑Goal↑Long↑Average
+Diffusion Policy [15]
+78.5
+87.5
+73.5
+64.8
+76.1
+OpenVLA [28]
+84.7
+88.4
+79.2
+53.7
+76.5
+SpatialVLA [43]
+88.2
+89.9
+78.6
+55.5
+78.1
+CoT-VLA [53]
+87.5
+91.6
+87.6
+69.0
+83.9
+π0-Fast [41]
+96.4
+96.8
+88.6
+60.2
+85.5
+GR00T-N1 [3]
+94.4
+97.6
+93.0
+90.6
+93.9
+π0 [4]
+98.0
+96.8
+94.4
+88.4
+94.4
+F1 [35]
+98.2
+97.8
+95.4
+91.3
+95.7
+InternVLA-M1 [25]
+98.0
+99.0
+93.8
+92.6
+95.9
+Genie-Envisioner [33]
+98.2
+97.6
+95.8
+94.4
+96.5
+π0.5 [42]
+98.8
+98.2
+98.0
+92.4
+96.9
+GR00T-N1.6 [20]
+97.7
+98.5
+97.5
+94.4
+97.0
+OpenVLA-OFT [29]
+97.6
+98.4
+97.9
+94.5
+97.1
+X-VLA [56]
+98.2
+98.6
+97.8
+97.6
+98.1
+X-World
+99.6
+99.4
+99.0
+95.8
+98.5
+P actions covers the refresh time. In Stages 2 and 3, we
+train the expert to continue a fixed prefix by sampling its
+length uniformly from 0 to 8 and adding noise only to the
+suffix (see the appendix).
+4. Experiments
+4.1. Video generation
+We qualitatively evaluate the adapted video diffusion back-
+bone by visualizing its future predictions given a single
+variable-view history frame and a language instruction. Fig-
+ure 3 shows predictions from the video diffusion backbone
+after Stage 1 world prior adaptation, while Figure 4 shows
+predictions after further joint post-training with action on
+∼30 minutes of our real-world teleoperation data. For each
+example, we visualize the history frame and the 8th, 16th,
+and 24th frames from the predicted K=24 future clip. Fig-
+ure 3 includes examples with one, two, and three input
+views, highlighting the role of our variable-view design,
+including view embedding, zero-initialized cross-view at-
+tention, and cross-view attention masks. Figure 4 demon-
+strates that the backbone can be quickly adapted to a new
+real-world scene with limited data.
+4.2. Simulation results
+LIBERO. We report simulation results on LIBERO [34],
+a benchmark for language-instructed tabletop manipula-
+tion organized into four suites: Spatial, Object, Goal, and
+Long. We post-train a single unified X-World policy us-
+ing LIBERO data from all four suites, and evaluate it on
+each suite by reporting success rate (%), averaged over 50
+episodes for each of the 10 tasks, which amounts to 500
+rollouts per suite. For observations, we use two synchro-
+nized RGB views, a third-person view and an eye-in-hand
+wrist view, along with the language instruction and propri-
+oceptive state. Table 1 compares X-World with recent VLA
+and video-action baselines [3, 4, 15, 25, 28, 29, 33, 35, 41–
+43, 53, 56]. X-World achieves the highest average success
+rate of 98.5%, reaching 99.6% on Spatial, 99.4% on Ob-
+ject, and 99.0% on Goal. On the Long suite, which stresses
+long-horizon multi-step execution, X-World attains 95.8%
+success. Overall, X-World performs strongly across all four
+suites, suggesting that transferring the video world prior to
+action generation improves robustness across diverse task
+compositions and horizons.
+LIBERO-Plus.
+We further evaluate generalization on
+LIBERO-Plus [19], which assesses robustness to shifts in
+camera, robot, language, lighting, background, observation
+noise, and object layout. We evaluate the checkpoint post-
+trained on LIBERO without further adaptation to LIBERO-
+Plus. We compare against existing baselines [4, 10, 11, 24,
+28, 29, 41, 45, 56]. As shown in Table 2, X-World reaches
+a total score of 76.5%, 5.1 percentage points above X-VLA
+(71.4%), the strongest baseline in the table. It achieves the
+highest scores under language, lighting, and layout shifts.
+4.3. Real-world results
+Figure 5 shows three real-robot configurations. The two
+dual-arm UR5e setups (a, b) differ in arm mounting. Both
+use Robotiq 2F85 grippers, RealSense D405 wrist cameras,
+and a D455 third-person camera. The Unitree G1 humanoid
+6
+
+
+“Put the bowl in the center of the table with one arm, and then put the bowl into the drawer with another arm.”
+“Put all the items on the table into the drawer.”
+“Place the yellow block in the center, and then stack the red block on top of the yellow square.”
+“Place the yellow block in the center, and then stack the red block on top of the yellow square.” 
+Figure 6. Real-world visualization on the dual-arm UR5e platform. These rollouts illustrate X-World’s effective execution across
+diverse real-world manipulation tasks and its ability to generalize across different initial object layouts.
+Table 2. Zero-shot success rates (%) on LIBERO-Plus [19]. Cam., Lang., and Bg. denote camera, language, and background changes,
+respectively. Best results are bold with pink backgrounds, and second-best results are underlined with lavender backgrounds.
+Method
+Cam.
+Robot
+Lang.
+Light
+Bg.
+Noise
+Layout
+Total
+OpenVLA [28]
+0.8
+3.5
+23.0
+8.1
+34.8
+15.2
+28.5
+15.6
+π0 [4]
+13.8
+6.0
+58.8
+85.0
+81.4
+79.0
+68.9
+53.6
+OpenVLA-OFT [29]
+56.4
+31.9
+79.5
+88.7
+93.3
+75.8
+74.2
+69.6
+OpenVLA-OFTw [29]
+10.4
+38.7
+70.5
+76.8
+93.6
+49.9
+69.9
+55.8
+NORA [24]
+2.2
+37.0
+65.1
+45.7
+58.6
+12.8
+62.1
+39.0
+WorldVLA [11]
+0.1
+27.9
+41.6
+43.7
+17.1
+10.9
+38.0
+25.0
+UniVLA [10]
+1.8
+46.2
+69.6
+69.0
+81.0
+21.2
+31.9
+43.9
+π0-Fast [41]
+65.1
+21.6
+61.0
+73.2
+73.2
+74.4
+68.8
+61.6
+RIPT-VLA [45]
+55.2
+31.2
+77.6
+88.4
+91.6
+73.5
+74.2
+68.4
+OpenVLA-OFTm [29]
+55.6
+21.7
+81.0
+92.7
+91.0
+78.6
+68.7
+67.9
+X-VLA [56]
+23.4
+89.7
+75.7
+88.2
+96.0
+62.7
+71.8
+71.4
+X-World
+52.6
+72.5
+94.3
+95.4
+85.8
+59.7
+84.7
+76.5
+(c) uses an SV1-25 head camera and BrainCo Revo2 hands
+for whole-body manipulation.
+On the side-mounted UR5e, we evaluate X-World on six
+bimanual tasks requiring sequential and simultaneous coor-
+dination. For each task, we collect 30 minutes of VR teleop-
+eration data and post-train the policy on those trajectories.
+We record data and run closed-loop control at 30 Hz, using
+relative joint position targets for actions and absolute joint
+positions for proprioception. We evaluate each policy in 20
+trials per task using the same predefined initial placements.
+Figure 7 reports per-task success rates under a shared
+evaluation protocol [33, 42, 56]. X-World achieves the high-
+est success rate on all six tasks, ranging from 75% to 95%
+and averaging 81.7%.
+X-VLA averages 58.3%, Genie-
+Envisioner 51.7%, and π0.5 45.0%. Across the six tasks,
+X-World leads the strongest baseline on each task by 10 to
+20 percentage points.
+Figure 6 shows representative rollouts.
+In our trials,
+X-World often recovers from early execution errors by re-
+localizing in the third-person view. We observe fewer re-
+7
+
+
+Stack bowl/block
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+0.35
+0.60
+0.50
+0.80
+Bottle to trash
+0.55
+0.45
+0.65
+0.75
+Pour teapot
+0.55
+0.45
+0.35
+0.75
+Bowl to tray
+0.75
+0.65 0.65
+0.95
+Stack blocks
+0.40
+0.25
+0.70
+0.80
+Clear table
+0.50
+0.30
+0.65
+0.85
+Genie-Envisioner
+π0.5
+X-VLA
+X-World
+Figure 7. Real-world task success on the side-mounted UR5e setup. Bars show success fractions over 20 trials per policy and task under
+a shared evaluation protocol and identical initial placements. X-World achieves the highest observed success on all six tasks.
+Table 3. Ablations of different components on LIBERO.
+Setting
+Spatial↑Object↑Goal↑Long↑Average
+w/o Stage 1
+95.4
+97.6
+92.4
+72.4
+89.5
+w/o Stage 2
+99.2
+98.8
+97.2
+94.2
+97.4
+w/o Stage 1 and Stage 2
+97.4
+96.2
+93.4
+81.2
+92.1
+Shared projections
+98.6
+98.4
+98.2
+94.4
+97.4
+w/o Q-Former
+99.8
+98.6
+98.6
+94.6
+97.9
+w/o video loss
+99.8
+100.0
+97.2
+96.2
+98.3
+Full model
+99.6
+99.4
+99.0
+95.8
+98.5
+coveries with X-VLA. In the training trajectories, the yel-
+low block is always to the left of the red block and is grasped
+first.
+The final rollout shows X-World following the in-
+structed grasp order after the blocks exchange positions at
+test time. The appendix describes the six tasks and presents
+qualitative examples from the shared-frame UR5e and Uni-
+tree G1. Videos of the six side-mounted UR5e tasks are
+available on the project page.
+4.4. Ablation studies
+Training stages. We vary Stage 1 (video prior adaptation)
+and Stage 2 (action expert pretraining) with LIBERO [34]
+post-training and evaluation fixed. Variants without Stage 1
+start from pretrained LTX-Video [22], and the variant with-
+out either stage goes directly to LIBERO post-training. Re-
+moving Stage 1 from the full pipeline lowers average suc-
+cess from 98.5% to 89.5%, with the largest drop on Long
+(95.8% to 72.4%, Table 3). Adding Stage 2 raises average
+success from 97.4% to 98.5% with Stage 1 and lowers it
+from 92.1% to 89.5% without Stage 1.
+Q-Former. Replacing the Q-Former with direct attention to
+the video backbone’s last-layer hidden states lowers average
+success from 98.5% to 97.9%. Long drops the most (95.8%
+to 94.6%), and Spatial improves slightly. The comparison
+jointly varies feature compression and access to intermedi-
+ate backbone layers. The Q-Former supplies a fixed-length
+context to the action expert in 5 ms. The direct-attention
+context scales with the video token count.
+Table 4. Inference latency (ms).
+Model timing
+Deployment timing
+T5 encoder (first call)
+13
+Cached model response
+46
+VAE
+7
+Network transfer
+32
+Video diffusion
+12
+Data processing
+7
+Q-Former
+5
+Control-side overhead
+6
+Action expert
+8
+End-to-end refresh
+91
+Heterogeneous alignment. Sharing state and action pro-
+jections across datasets in Stage 2 lowers average success
+from 98.5% to 97.4%.
+All four suites decline, with the
+largest drop on Long (95.8% to 94.4%).
+Video loss in post-training. Optimizing only the action
+loss in Stage 3 yields 98.3% average success versus 98.5%
+with joint post-training. Joint post-training improves Goal
+(99.0% vs. 97.2%), while action-only post-training scores
+higher on Spatial, Object, and Long.
+Variable-view design. Removing residual cross-view at-
+tention or view embeddings lowers average LIBERO suc-
+cess from 98.5% to 83.1% or 93.3%, respectively. On Fold
+Towel, which requires flattening a cluttered towel before
+folding it, these variants succeed in 0/20 and 2/20 trials,
+respectively. The full policy succeeds in 12/20 trials, and
+the variant without Stage 2 succeeds in 10/20. With a sin-
+gle checkpoint, success rises from 40% with one view to
+80% with three and stays at 80% when the three views are
+shuffled (see the appendix).
+Runtime and real-time chunking.
+On a single H100,
+model response takes 59 ms on the first call and 46 ms
+(22 Hz) with the T5 embedding cached (Table 4). End-to-
+end refresh takes 91 ms (11 Hz). At 30 Hz, six committed
+actions cover 200 ms, leaving 109 ms beyond the measured
+refresh time, and two cover only 67 ms. In the prefix-length
+sweep reported in the appendix, success rises from 65% at
+P=2 to 80% at P=6, the value used for deployment.
+8
+
+
+5. Conclusion
+We presented X-World, a world-to-action framework that
+adapts pretrained video priors to variable-view, language-
+instructed manipulation. A Q-Former and flow-matching
+expert turn video features into action chunks, and asyn-
+chronous chunking overlaps inference with execution. X-
+World performs well on LIBERO and zero-shot LIBERO-
+Plus and averages 81.7% success across six bimanual tasks
+on the side-mounted dual-arm UR5e.
+LLM Usage Statement
+We used OpenAI Codex to assist with writing and revising
+project code and to edit the manuscript for grammar, word-
+ing, and clarity.
+Ethics statement
+This work uses public human and robot video datasets
+and self-collected robot teleoperation data for research on
+language-instructed manipulation. Public data are used ac-
+cording to their licenses. Teleoperation recordings are han-
+dled as potentially identifying data, and any redistribution
+should preserve the applicable consent and privacy require-
+ments. Physical robot experiments require supervised oper-
+ation, workspace safeguards, and an emergency stop; suc-
+cess in simulation or a qualitative rollout does not establish
+general hardware safety.
+Reproducibility statement
+The paper reports the training objectives, updated modules,
+input resolution, prediction horizons, feature-extraction
+path, and evaluation settings.
+The Appendix lists data
+sources, frame-rate interpolation, native action representa-
+tions, and the available aggregate results.
+Figure scripts
+use those aggregates and the original qualitative frames.
+Full model dimensions, optimization configurations, post-
+training budgets, and per-run evaluation logs are not sup-
+plied here; these omissions limit independent reproduction
+and uncertainty analysis.
+References
+[1] Hongzhe Bi, Hengkai Tan, Shenghao Xie, Zeyuan Wang,
+Shuhe Huang, Haitian Liu, Ruowen Zhao, Yao Feng, Chen-
+dong Xiang, Yinze Rong, et al. Motus: A unified latent ac-
+tion world model. arXiv:2512.13030, 2025. 2
+[2] Jinyue Bian, Zhaoxing Zhang, Zhengyu Liang, Shiwei
+Zheng, Shengtao Zhang, Rong Shen, Chen Yang, and
+Anzhou Hou. VLA-LPAF: Lightweight perspective-adaptive
+fusion for vision-language-action to enable more uncon-
+strained robotic manipulation. arXiv:2509.18183, 2025. 2
+[3] Johan Bjorck, Fernando Casta˜neda, Nikita Cherniadev,
+Xingye Da, Runyu Ding, Linxi Fan, Yu Fang, Dieter
+Fox, Fengyuan Hu, Spencer Huang, et al.
+GR00T N1:
+An open foundation model for generalist humanoid robots.
+arXiv:2503.14734, 2025. 1, 6
+[4] Kevin Black, Noah Brown, Danny Driess, Adnan Es-
+mail, Michael Equi, Chelsea Finn, Niccolo Fusai, Lachy
+Groom, Karol Hausman, Brian Ichter, et al.
+π0:
+A
+vision-language-action flow model for general robot control.
+arXiv:2410.24164, 2024. 1, 6, 7
+[5] Kevin Black, Manuel Y Galliker, and Sergey Levine.
+Real-time execution of action chunking flow policies.
+arXiv:2506.07339, 2025. 5
+[6] Kevin Black, Allen Z Ren, Michael Equi, and Sergey
+Levine. Training-time action conditioning for efficient real-
+time chunking. arXiv:2512.05964, 2025. 5
+[7] Anthony Brohan, Noah Brown, Justice Carbajal, Yevgen
+Chebotar, Joseph Dabis, Chelsea Finn, Keerthana Gopalakr-
+ishnan, Karol Hausman, Alex Herzog, Jasmine Hsu, et al.
+RT-1: Robotics transformer for real-world control at scale.
+arXiv:2212.06817, 2022. 1
+[8] Anthony Brohan, Noah Brown, Justice Carbajal, Yevgen
+Chebotar, Xi Chen, Krzysztof Choromanski, Tianli Ding,
+Danny Driess, Avinava Dubey, Chelsea Finn, et al. RT-2:
+Vision-language-action models transfer web knowledge to
+robotic control. arXiv:2307.15818, 2023. 1
+[9] Qingwen Bu, Jisong Cai, Li Chen, Xiuqi Cui, Yan Ding,
+Siyuan Feng, Shenyuan Gao, Xindong He, Xuan Hu, Xu
+Huang, et al. AgiBot World Colosseo: A large-scale manip-
+ulation platform for scalable and intelligent embodied sys-
+tems. arXiv:2503.06669, 2025. 1, 2, 3, 14
+[10] Qingwen Bu, Yanting Yang, Jisong Cai, Shenyuan Gao,
+Guanghui Ren, Maoqing Yao, Ping Luo, and Hongyang Li.
+UniVLA: Learning to act anywhere with task-centric latent
+actions. arXiv:2505.06111, 2025. 6, 7
+[11] Jun Cen, Chaohui Yu, Hangjie Yuan, Yuming Jiang, Siteng
+Huang, Jiayan Guo, Xin Li, Yibing Song, Hao Luo, Fan
+Wang, Deli Zhao, and Hao Chen. WorldVLA: Towards au-
+toregressive action world model. arXiv:2506.21539, 2025.
+6, 7
+[12] Lawrence Yunliang Chen, Kush Hari, Karthik Dharmara-
+jan, Chenfeng Xu, Quan Vuong, and Ken Goldberg.
+Mi-
+rage:
+Cross-embodiment zero-shot policy transfer with
+cross-painting. arXiv:2402.19249, 2024. 2
+[13] Lawrence Yunliang Chen, Chenfeng Xu, Karthik Dhar-
+marajan, Muhammad Zubair Irshad, Richard Cheng, Kurt
+Keutzer, Masayoshi Tomizuka, Quan Vuong, and Ken Gold-
+berg.
+RoVi-Aug: Robot and viewpoint augmentation for
+cross-embodiment robot learning. arXiv:2409.03403, 2024.
+2
+[14] Tianxing Chen, Zanxin Chen, Baijun Chen, Zijian Cai, Yibin
+Liu, Zixuan Li, Qiwei Liang, Xianliang Lin, Yiheng Ge,
+Zhenyu Gu, et al. RoboTwin 2.0: A scalable data generator
+and benchmark with strong domain randomization for robust
+bimanual robotic manipulation. arXiv:2506.18088, 2025. 14
+[15] Cheng Chi, Zhenjia Xu, Siyuan Feng, Eric Cousineau, Yilun
+Du, Benjamin Burchfiel, Russ Tedrake, and Shuran Song.
+Diffusion policy: Visuomotor policy learning via action dif-
+fusion. The International Journal of Robotics Research, 44
+(10–11):1684–1704, 2025. 6
+9
+
+
+[16] Ria Doshi, Homer Walke, Oier Mees, Sudeep Dasari, and
+Sergey Levine. Scaling cross-embodied learning: One pol-
+icy for manipulation, navigation, locomotion and aviation.
+arXiv:2408.11812, 2024. 2
+[17] Yilun Du, Mengjiao Yang, Pete Florence, Fei Xia, Ayzaan
+Wahid, Brian Ichter, Pierre Sermanet, Tianhe Yu, Pieter
+Abbeel, Joshua B Tenenbaum, et al. Video language plan-
+ning. arXiv:2310.10625, 2023. 2
+[18] Yilun Du, Sherry Yang, Bo Dai, Hanjun Dai, Ofir Nachum,
+Josh Tenenbaum, Dale Schuurmans, and Pieter Abbeel.
+Learning universal policies via text-guided video generation.
+In NeurIPS, pages 9156–9172, 2023. 1, 2
+[19] Senyu Fei, Siyin Wang, Junhao Shi, Zihao Dai, Jikun Cai,
+Pengfang Qian, Li Ji, Xinzhe He, Shiduo Zhang, Zhaoye
+Fei, Jinlan Fu, Jingjing Gong, and Xipeng Qiu. LIBERO-
+Plus: In-depth robustness analysis of vision-language-action
+models. arXiv:2510.13626, 2025. 2, 6, 7
+[20] GEAR Team, Allison Azzolini, Johan Bjorck, Valts Blukis,
+Fernando Casta˜neda, Rahul Chand, Yan Chang, Danyi Chen,
+Nikita Cherniadev, Xingye Da, et al.
+GR00T N1.6: An
+improved open foundation model for generalist humanoid
+robots. NVIDIA Research, 2025. 6
+[21] Kristen
+Grauman,
+Andrew
+Westbury,
+Eugene
+Byrne,
+Zachary Chavis, Antonino Furnari, Rohit Girdhar, Jackson
+Hamburger, Hao Jiang, Miao Liu, Xingyu Liu, et al. Ego4D:
+Around the world in 3,000 hours of egocentric video.
+In
+CVPR, pages 18995–19012, 2022. 2, 14
+[22] Yoav HaCohen, Nisan Chiprut, Benny Brazowski, Daniel
+Shalem, Dudu Moshe, Eitan Richardson, Eran Levin, Guy
+Shiran, Nir Zabari, Ori Gordon, et al. LTX-Video: Realtime
+video latent diffusion. arXiv:2501.00103, 2024. 2, 3, 8, 13,
+15
+[23] Yucheng Hu, Yanjiang Guo, Pengchao Wang, Xiaoyu Chen,
+Yen-Jen Wang, Jianke Zhang, Koushil Sreenath, Chaochao
+Lu, and Jianyu Chen.
+Video prediction policy: A gen-
+eralist robot policy with predictive visual representations.
+arXiv:2412.14803, 2024. 1, 2
+[24] Chia-Yu Hung, Qi Sun, Pengfei Hong, Amir Zadeh, Chuan
+Li, U-Xuan Tan, Navonil Majumder, and Soujanya Poria.
+NORA: A small open-sourced generalist vision language ac-
+tion model for embodied tasks. arXiv:2504.19854, 2025. 6,
+7
+[25] InternVLA-M1 Contributors.
+InternVLA-M1:
+A spa-
+tially guided vision-language-action framework for general-
+ist robot policy. arXiv:2510.13778, 2025. 6
+[26] Guanhua Ji, Harsha Polavaram, Lawrence Yunliang Chen,
+Sandeep Bajamahal, Zehan Ma, Simeon Adebola, Chenfeng
+Xu, and Ken Goldberg.
+OXE-AugE: A large-scale robot
+augmentation of OXE for scaling cross-embodiment policy
+learning. arXiv:2512.13100, 2025. 2
+[27] Tao Jiang, Tianyuan Yuan, Yicheng Liu, Chenhao Lu, Jian-
+ning Cui, Xiao Liu, Shuiqi Cheng, Jiyang Gao, Huazhe Xu,
+and Hang Zhao. Galaxea open-world dataset and G0 dual-
+system VLA model. arXiv:2509.00576, 2025. 1, 2, 14
+[28] Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, Ted Xiao,
+Ashwin Balakrishna, Suraj Nair, Rafael Rafailov, Ethan Fos-
+ter, Grace Lam, Pannag Sanketi, et al. OpenVLA: An open-
+source vision-language-action model.
+arXiv:2406.09246,
+2024. 1, 6, 7
+[29] Moo Jin Kim, Chelsea Finn, and Percy Liang. Fine-tuning
+vision-language-action models: Optimizing speed and suc-
+cess. In RSS, 2025. 2, 6, 7
+[30] Moo Jin Kim, Yihuai Gao, Tsung-Yi Lin, Yen-Chen Lin,
+Yunhao Ge, Grace Lam, Percy Liang, Shuran Song, Ming-
+Yu Liu, Chelsea Finn, et al.
+Cosmos Policy:
+Fine-
+tuning video models for visuomotor control and planning.
+arXiv:2601.16163, 2026. 2
+[31] Chengshu Li, Ruohan Zhang, Josiah Wong, Cem Gokmen,
+Sanjana Srivastava, Roberto Mart´ın-Mart´ın, Chen Wang,
+Gabrael Levine, Wensi Ai, Benjamin Martinez, Hang Yin,
+Michael Lingelbach, Minjune Hwang, Ayano Hiranaka, Su-
+jay Garlanka, Arman Aydin, Sharon Lee, Jiankai Sun, Mona
+Anvari, Manasi Sharma, Dhruva Bansal, Samuel Hunter,
+Kyu-Young Kim, Alan Lou, Caleb R Matthews, Ivan Villa-
+Renteria, Jerry Huayang Tang, Claire Tang, Fei Xia, Yunzhu
+Li, Silvio Savarese, Hyowon Gweon, C. Karen Liu, Jiajun
+Wu, and Li Fei-Fei. BEHAVIOR-1K: A human-centered,
+embodied AI benchmark with 1,000 everyday activities and
+realistic simulation. arXiv:2403.09227, 2024. 14
+[32] Lin Li, Qihang Zhang, Yiming Luo, Shuai Yang, Ruilin
+Wang, Fei Han, Mingrui Yu, Zelin Gao, Nan Xue, Xing
+Zhu, et al.
+Causal world modeling for robot control.
+arXiv:2601.21998, 2026. 2
+[33] Yue Liao, Pengfei Zhou, Siyuan Huang, Donglin Yang,
+Shengcong Chen, Yuxin Jiang, Yue Hu, Jingbin Cai, Si Liu,
+Jianlan Luo, et al. Genie Envisioner: A unified world foun-
+dation platform for robotic manipulation. arXiv:2508.05635,
+2025. 1, 2, 3, 4, 6, 7, 15
+[34] Bo Liu, Yifeng Zhu, Chongkai Gao, Yihao Feng, Qiang Liu,
+Yuke Zhu, and Peter Stone. LIBERO: Benchmarking knowl-
+edge transfer for lifelong robot learning. In NeurIPS, pages
+44776–44791, 2023. 2, 6, 8
+[35] Qi Lv, Weijie Kong, Hao Li, Jia Zeng, Zherui Qiu, Delin
+Qu, Haoming Song, Qizhi Chen, Xiang Deng, and Jiang-
+miao Pang. F1: A vision-language-action model bridging
+understanding and generation to actions. arXiv:2509.06951,
+2025. 6
+[36] Oier Mees, Lukas Hermann, Erick Rosete-Beas, and Wol-
+fram Burgard.
+CALVIN: A benchmark for language-
+conditioned policy learning for long-horizon robot manip-
+ulation tasks. IEEE Robotics and Automation Letters, 2022.
+14
+[37] Octo Model Team, Dibya Ghosh, Homer Walke, Karl
+Pertsch, Kevin Black, Oier Mees, Sudeep Dasari, Joey
+Hejna, Tobias Kreiman, Charles Xu, et al. Octo: An open-
+source generalist robot policy. arXiv:2405.12213, 2024. 1
+[38] Abby O’Neill, Abdul Rehman, Abhiram Maddukuri, Ab-
+hishek Gupta, Abhishek Padalkar, Abraham Lee, Acorn Poo-
+ley, Agrim Gupta, Ajay Mandlekar, Ajinkya Jain, et al. Open
+X-Embodiment: Robotic learning datasets and RT-X models.
+In ICRA, pages 6892–6903. IEEE, 2024. 1, 2, 14
+[39] Jonas
+Pai,
+Liam
+Achenbach,
+Victoriano
+Montesinos,
+Benedek Forrai, Oier Mees, and Elvis Nava. mimic-video:
+Video-action models for generalizable robot control beyond
+VLAs. arXiv:2512.15692, 2025. 2
+10
+
+
+[40] William Peebles and Saining Xie. Scalable diffusion models
+with transformers. In ICCV, pages 4195–4205, 2023. 4
+[41] Karl Pertsch, Kyle Stachowicz, Brian Ichter, Danny Driess,
+Suraj Nair, Quan Vuong, Oier Mees, Chelsea Finn, and
+Sergey Levine.
+FAST: Efficient action tokenization for
+vision-language-action models. arXiv:2501.09747, 2025. 6,
+7
+[42] Physical Intelligence, Kevin Black, Noah Brown, James
+Darpinian, Karan Dhabalia, Danny Driess, Adnan Esmail,
+Michael Equi, Chelsea Finn, Niccolo Fusai, et al. π0.5: A
+vision-language-action model with open-world generaliza-
+tion. arXiv:2504.16054, 2025. 1, 4, 6, 7
+[43] Delin Qu, Haoming Song, Qizhi Chen, Yuanqi Yao, Xinyi
+Ye, Yan Ding, Zhigang Wang, JiaYuan Gu, Bin Zhao, Dong
+Wang, et al. SpatialVLA: Exploring spatial representations
+for visual-language-action model. In RSS, 2025. 6
+[44] Jianlin Su, Murtadha Ahmed, Yu Lu, Shengfeng Pan, Wen
+Bo, and Yunfeng Liu. RoFormer: Enhanced transformer with
+rotary position embedding. Neurocomputing, 568:127063,
+2024. 4, 13
+[45] Shuhan
+Tan,
+Kairan
+Dou,
+Yue
+Zhao,
+and
+Philipp
+Kr¨ahenb¨uhl. Interactive post-training for vision-language-
+action models. arXiv:2505.17016, 2025. 6, 7
+[46] Lirui Wang, Xinlei Chen, Jialiang Zhao, and Kaiming
+He.
+Scaling proprioceptive-visual learning with heteroge-
+neous pre-trained transformers. In NeurIPS, pages 124420–
+124450, 2024. 2
+[47] Youpeng Wen, Junfan Lin, Yi Zhu, Jianhua Han, Hang Xu,
+Shen Zhao, and Xiaodan Liang. VidMan: Exploiting implicit
+dynamics from video diffusion model for effective robot ma-
+nipulation. In NeurIPS, pages 41051–41075, 2024. 2
+[48] Kun Wu, Chengkai Hou, Jiaming Liu, Zhengping Che, Xi-
+aozhu Ju, Zhuqin Yang, Meng Li, Yinuo Zhao, Zhiyuan
+Xu, Guang Yang, et al. RoboMIND: Benchmark on multi-
+embodiment intelligence normative data for robot manipula-
+tion. arXiv:2412.13877, 2024. 1, 2, 14
+[49] Shihan Wu, Xuecheng Liu, Shaoxuan Xie, Pengwei Wang,
+Xinghang Li, Bowen Yang, Zhe Li, Kai Zhu, Hongyu
+Wu, Yiheng Liu, et al.
+RoboCOIN: An open-sourced bi-
+manual robotic data collection for integrated manipulation.
+arXiv:2511.17441, 2025. 1, 2, 14
+[50] Liudi Yang, Yang Bai, George Eskandar, Fengyi Shen,
+Mohammad Altillawi, Dong Chen, Ziyuan Liu, and Ab-
+hinav Valada.
+CoVAR: Co-generation of video and ac-
+tion for robotic manipulation via multi-modal diffusion.
+arXiv:2512.16023, 2025. 2
+[51] Seonghyeon Ye, Joel Jang, Byeongguk Jeon, Sejune Joo,
+Jianwei Yang, Baolin Peng, Ajay Mandlekar, Reuben Tan,
+Yu-Wei Chao, Bill Yuchen Lin, et al. Latent action pretrain-
+ing from videos. arXiv:2410.11758, 2024. 1
+[52] Seonghyeon Ye, Yunhao Ge, Kaiyuan Zheng, Shenyuan
+Gao,
+Sihyun
+Yu,
+George
+Kurian,
+Suneel
+Indupuru,
+You Liang Tan, Chuning Zhu, Jiannan Xiang, et al. World ac-
+tion models are zero-shot policies. arXiv:2602.15922, 2026.
+2
+[53] Qingqing Zhao, Yao Lu, Moo Jin Kim, Zipeng Fu, Zhuoyang
+Zhang, Yecheng Wu, Zhaoshuo Li, Qianli Ma, Song Han,
+Chelsea Finn, et al. CoT-VLA: Visual chain-of-thought rea-
+soning for vision-language-action models. In CVPR, 2025.
+6
+[54] Zhenyu Zhao, Hongyi Jing, Xiawei Liu, Jiageng Mao, Abha
+Jha, Hanwen Yang, Rong Xue, Sergey Zakharor, Vitor
+Guizilini, and Yue Wang. Humanoid everyday: A compre-
+hensive robotic dataset for open-world humanoid manipula-
+tion. arXiv:2510.08807, 2025. 2, 14
+[55] Jinliang Zheng, Jianxiong Li, Dongxiu Liu, Yinan Zheng,
+Zhihao Wang, Zhonghong Ou, Yu Liu, Jingjing Liu, Ya-
+Qin Zhang, and Xianyuan Zhan.
+Universal actions for
+enhanced embodied foundation models.
+In CVPR, pages
+22508–22519, 2025. 2
+[56] Jinliang Zheng, Jianxiong Li, Zhihao Wang, Dongxiu Liu,
+Xirui Kang, Yuchun Feng, Yinan Zheng, Jiayin Zou, Yilun
+Chen, Jia Zeng, et al. X-VLA: Soft-prompted transformer
+as scalable cross-embodiment vision-language-action model.
+In ICLR, 2026. 2, 4, 6, 7, 14
+11
+
+
+Supplementary Material
+Figure S1. Household task sequences on Unitree G1. From top to bottom, the rows show loading a towel into a washer, putting white
+towels in a basket, moving a water bottle from the fridge to the counter, and placing a pillow on a bed. Time runs left to right.
+A. Additional Experiments
+A.1. Real-Robot Examples
+Videos of the six side-mounted dual-arm UR5e tasks are
+available on the project page. Figures S1 and S2 show task
+sequences for the Unitree G1 and the shared-frame dual-
+arm UR5e, respectively.
+A.2. Asynchronous real-time chunking
+Figure S3 (left) compares asynchronous chunking at P =
+2, 4, 6, 8 with execution without RTC. Success is 65%, 70%,
+80%, and 75% for those prefixes. Without RTC, success is
+80%, and execution pauses while the policy refreshes. Short
+prefixes give the policy less time to refresh the queue, while
+long prefixes reduce update frequency. We use P=6 in the
+real-world experiments.
+A.3. Variable-view analysis
+We use the same checkpoint across all view settings. The
+one-view setting retains the third-person camera, the two-
+view setting removes one wrist camera, and the shuffled
+setting permutes the three camera inputs. Figure S3 (right)
+shows success rates of 40%, 55%, 80%, and 80% for one,
+two, three, and shuffled views, respectively. Success in-
+creases with view count and stays at 80% under the tested
+permutation.
+B. Data and Training Details
+This section summarizes the data sources used across the
+three training stages of X-World and the sampling strategy
+used for heterogeneous action pretraining.
+B.1. Stage 1: Video pre-training
+We use a mixture of robot videos and human videos to pro-
+vide diverse visual interaction data for video pre-training.
+All sources are converted into a unified variable-view for-
+mat, with up to three views retained for each sample. Ta-
+ble S1 summarizes the resulting data sources.
+B.2. Stage 2: Action pre-training
+We use heterogeneous VLA trajectories collected from
+multiple benchmarks and robot platforms for action pre-
+training. These datasets differ in embodiment, observation
+setup, and heterogeneous state and action interfaces, provid-
+ing broad supervision across diverse manipulation settings.
+Table S2 summarizes the main VLA data sources.
+B.3. Temperature-scaled multi-dataset sampling
+To avoid over-sampling the largest sources while still ac-
+counting for dataset scale, we use temperature-scaled sam-
+pling when drawing training examples from the Stage 2
+mixture. The sampling weight of dataset d is defined as
+wd ∝αd · N 1/T
+d
+,
+(S1)
+where Nd denotes the total number of dataset steps, i.e., the
+number of sampleable state and action transitions in dataset
+12
+
+
+Figure S2. Task sequences on the shared-frame dual-arm UR5e. The rows show bit insertion, towel folding, towel hanging, and chain
+packing from top to bottom. Time runs from left to right.
+w/o RTC P=2
+P=4
+P=6
+P=8
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Success rate
+0.80
+0.65 0.70
+0.80 0.75
+Real-time chunking
+1-view 2-view 3-view Shuffled
+0.40
+0.55
+0.80
+0.80
+Variable-view analysis
+Figure S3. Action-prefix and view-availability analyses. The
+left panel compares inference without real-time chunking (w/o
+RTC) with prefix lengths P = 2, 4, 6, 8. The right panel uses the
+same checkpoint to compare one, two, and three camera views and
+a shuffled three-view order. Bars report success fractions.
+d, αd is the base mixture weight, and T is the sampling
+temperature. We set αd = 1.0 and use T = 2.0 for all
+datasets, so the effective reweighting scales with the square
+root of the dataset step count before normalization.
+B.4. Stage 3: Real-world post-training data
+We use self-collected teleoperation data for post-training on
+the six real-world tasks in Sec. 4.3. We collect 30 minutes of
+demonstrations per task with synchronized three-view ob-
+servations.
+Real-world task descriptions. Stack bowl and block stacks
+a side bowl onto a center bowl before placing a block into
+it. Put bottle into trash can picks up scattered bottles and
+places them in a trash can. Pour water from teapot pours
+water into a cup before placing the teapot and cup on a tray.
+Move bowl into a tray moves a bowl to the center with one
+arm and transfers it into a tray with the other. Stack two
+blocks moves two blocks from the table to a tray and stacks
+them. Clear the table places all objects into a drawer.
+C. Implementation Details
+This section provides additional implementation details for
+variable-view processing, the token sequence interface, het-
+erogeneous state and action alignment, and asynchronous
+real-time chunking.
+C.1. Variable-view video processing
+We add a view embedding to encode view identity without
+assuming a fixed semantic ordering, and randomize view
+order during training to improve robustness to heteroge-
+neous camera setups. Each training sample is represented
+with three view slots. When only one or two views are
+available, we replicate an existing view to fill the missing
+slots and apply independent diffusion noise to each replica,
+which avoids padding and prevents wasting computation on
+masked placeholders. Cross-view attention masks block in-
+teractions between replicated and original view slots, en-
+suring that replicated views do not affect the original views
+and vice versa. Figure S4 illustrates the cross-view residual
+branch and the attention masks for one to three available
+views.
+C.2. FPS-aware temporal RoPE scaling
+Our video diffusion backbone builds on LTX-Video [22]
+and ingests videos collected at different frame rates. To
+align temporal positional encoding with the physical sam-
+pling rate of each sample, we pass the per-sample frame
+rate fps to the backbone and use it to construct the RoPE
+interpolation tuple [44] in both training and inference:
+rope interpolation scale =
+
+rt
+fps, rs, rs
+
+,
+(S2)
+where rt and rs denote the temporal and spatial compres-
+sion ratios of the LTX-Video VAE. For multi-view inputs,
+13
+
+
+Table S1. Datasets for Stage 1 video adaptation. Robot and human videos supply future-frame supervision, while Views gives the number
+of available camera streams per training example.
+Dataset
+Views Summary
+RoboTwin 2.0 [14]
+3
+Domain-randomized dual-arm benchmark designed for robust bimanual manipulation and
+transfer.
+CALVIN [36]
+2
+Long-horizon language benchmark built around static and gripper observations for
+sequential manipulation.
+AgiBotWorld [9]
+3
+Quality-controlled manipulation data collected in realistic settings with broad skill
+coverage.
+Behavior-1K [31]
+3
+Household simulation benchmark emphasizing realistic environments and long-horizon
+daily activities.
+RoboCOIN [49]
+3
+Bimanual multi-embodiment data with hierarchical annotations for coordinated
+manipulation skills.
+Galaxea [27]
+3
+Open-world robot data from everyday scenes with fine-grained subtask language
+annotations.
+Open-X-Embodiment [38]
+1-3
+Aggregated real-robot data spanning diverse embodiments, camera layouts, and
+manipulation behaviors.
+RoboMIND [48]
+1-3
+Unified multi-embodiment teleoperation data covering diverse tasks, objects, and robot
+platforms.
+Ego4D [21]
+1
+Large-scale egocentric daily-life videos capturing diverse activities and environments from
+a first-person view.
+Humanoid-Everyday [54]
+1
+Open-world humanoid manipulation data with multimodal sensing for whole-body
+interaction tasks.
+Table S2. Datasets for Stage 2 action pretraining. Robot trajectories provide action supervision, while Views gives the available camera
+count per example; dataset-specific projections accommodate native state and action formats.
+Dataset
+Views Summary
+RoboTwin 2.0 [14]
+3
+Domain-randomized dual-arm trajectories for robust bimanual manipulation and transfer.
+CALVIN [36]
+2
+Long-horizon language-conditioned trajectories with static and gripper observations.
+AgiBotWorld [9]
+3
+Large-scale manipulation trajectories collected in realistic settings with diverse skills.
+Behavior-1K [31]
+3
+Household embodied benchmark providing long-horizon trajectories in realistic
+simulation.
+RoboCOIN [49]
+3
+Bimanual multi-embodiment trajectories with hierarchical annotations for coordinated
+skills.
+Galaxea [27]
+3
+Open-world manipulation trajectories with fine-grained subtask language supervision.
+Open-X-Embodiment [38]
+1-3
+Aggregated cross-embodiment trajectories covering diverse robots, scenes, and tasks.
+RoboMIND [48]
+1-3
+Unified multi-embodiment teleoperation trajectories across diverse tasks and platforms.
+the same sample-level fps is repeated across views.
+In
+the transformer, this tuple scales the temporal, height, and
+width coordinates before rotary embedding is applied, so
+clips with different frame rates share the same architecture
+while their temporal coordinates remain aligned with the
+actual sampling rate.
+C.3. Q-Former and token sequence interface
+The video diffusion backbone produces spatiotemporal fea-
+tures throughout its denoising transformer blocks. We de-
+note the exported hidden states by {hℓ}L
+ℓ=1 and distill them
+into a fixed-length token sequence using a layer-aligned Q-
+Former. At layer ℓ, the current query tokens cross-attend to
+the corresponding backbone hidden states hℓbefore being
+passed to the next layer. The final token sequence forms
+a compact world prior whose size is independent of the
+number of input views and video tokens, and the action ex-
+pert attends to this fixed interface when generating action
+chunks.
+C.4. Action representation and dataset-specific
+modules
+VLA datasets have heterogeneous state and action inter-
+faces, including different action parameterizations, units,
+and coordinate frames. Rather than forcing a single shared
+action space, we use lightweight dataset-specific modules
+around a shared action-generation backbone, following the
+design in X-VLA [56]. Each dataset has a state projector,
+an action input projection for noised action chunks, and an
+output head that decodes shared representations into exe-
+14
+
+
+FFN block
+Cross attention
+Self attention
+(a) LTX-Video
+FFN block
+Cross attention
+Cross-view
+attention
+(b) Genie-Envisioner
+FFN block
+Cross attention
+Cross-view
+attention
+(c) X-World (Ours)
+Self attention
+Prompt
+Concat
+Split
+Concat
+Split
+Zero-init
+Prompt
+Prompt
+1 view
+2 views
+3 views
+(d) View masks
+Figure S4. Cross-view adaptation of the video transformer. (a) LTX-Video [22] applies self-attention to a single view. (b) Genie-
+Envisioner [33] fuses concatenated views through cross-view attention. (c) X-World retains pretrained per-view self-attention and learns
+cross-view fusion through a separate residual branch. Zero initialization preserves the pretrained computation at the start of adaptation
+while allowing cross-camera interactions to be learned. (d) Training-time masks for one, two, and three available views. Shaded entries
+allow attention; replicated slots are isolated from available views, supporting joint training across camera counts.
+cutable actions in its native parameterization. For the real-
+world platform, actions are represented as relative joint po-
+sition targets, while absolute joint positions are provided as
+proprioceptive state.
+C.5. Asynchronous real-time chunking
+We maintain a FIFO action queue Q and execute and re-
+move its front action at each control step. Let R ≜|Q| be
+the remaining queue length, P the prefix threshold, and E
+the number of newly predicted suffix actions appended af-
+ter each refresh. When R ≤P, the policy uses the current
+observations and reuses the remaining R actions as a com-
+mitted prefix to generate a refreshed action chunk. It dis-
+cards the overlapping R predicted actions and appends the
+next E suffix actions to Q. The robot continues executing
+committed actions while the policy updates future actions in
+the background, decoupling inference updates from action
+execution and avoiding waiting gaps.
+In the reference deployment implementation, P corre-
+sponds to prefix steps, E corresponds to execution steps,
+and delay is computed as min(remain steps, prefix steps).
+Thus, delay gives the number of remaining queued actions
+reused as the action prefix and dropped from the overlap-
+ping part of the returned prediction.
+In Stages 2 and 3, we sample the prefix length δ uni-
+formly from {0, . . . , 8} and set the per-step action noise
+level to
+σa,i =
+(
+0,
+i ≤δ,
+σa,
+i > δ,
+(S3)
+where σa is the sampled action noise level. We form a′
+i =
+ai + σa,i(ϵa,i −ai) with ϵa,i ∼N(0, I).
+D. Limitations
+Transfer to unseen robot embodiments remains an open
+question. To adapt to a new robot, we would need to pretrain
+the action expert again with data collected on that robot. We
+plan to test this approach on robots outside our current train-
+ing set.
+15
