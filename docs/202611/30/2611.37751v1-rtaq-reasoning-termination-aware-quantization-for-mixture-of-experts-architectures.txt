@@ -1,0 +1,2125 @@
+RTAQ: Reasoning Termination-Aware Quantization
+for Mixture-of-Experts Architecture
+Minjae Choi1
+Seung-gyeom Kim2
+Sukmin Yun2
+Insu Han1,†
+1KAIST, 2Hanyang University
+Abstract: Extreme low-bit post-training quantization is key to serving large-scale mixture-of-experts (MoE)
+language models, yet reasoning models quantized to around two bits often collapse on long-horizon reasoning
+tasks. We show that a major source of this collapse is not a loss of knowledge but a failure to stop reasoning.
+When a near-2-bit reasoning model emits the end-of-thinking token (</think>), it almost always completes its
+answer, and for most methods the accuracy of such responses stays close to full precision; a large share of the
+remaining errors (up to 47% for GPTQ) come from reasoning traces that never close. We trace this termination
+decision to a small subset of routed experts (approximately 2% of all routed experts) that are consistently
+selected at the end-of-thinking position but are largely overlooked by standard sensitivity metrics. Building
+on this finding, we propose RTAQ (Reasoning-Termination-Aware Quantization), a weight-only quantization
+pipeline with three stages: (1) constructing a bank of activation-weighted, DP-optimal scalar codebooks for
+every expert and bit-width; (2) performing termination-aware bit allocation, which fixes termination experts
+at higher precision within the bit budget and assigns the remaining bits through knapsack optimization; and
+(3) applying grid-preserving recalibration, which reassigns codes using GPTQ-style error compensation and
+rescales expert outputs in under one second per expert. At an average bit-width of 2.0 for routed experts, RTAQ
+preserves over 94~98% of the full-precision performance on long-reasoning benchmarks such as AIME. On a
+single GPU, RTAQ also shrinks routed-expert memory by 6.3× and roughly doubles decoding throughput over
+BF16.
+ Project page: https://minjaechoics.github.io/rtaq-project/
+§ Code: https://github.com/kaist-flexml-lab/RTAQ
+1. Introduction
+Frontier language models have increasingly converged on the Mixture-of-Experts (MoE) Transformers, including
+GLM (Zeng et al., 2026), DeepSeek (Liu et al., 2024) and MiniMax (Chen et al., 2026). By activating only a
+few experts per token, MoE decouples model capacity from per-token compute, enabling models with hundreds
+of billions to trillions of parameters. However, expert weights still dominate memory and must remain available
+during inference. Indeed, more than 97% of the parameters in Qwen3.6-35B model reside in MoE blocks.
+Weight quantization is therefore particularly attractive for MoE models, and pushing routed-expert weights
+toward the 2-bit regime can substantially reduce their memory footprint.
+However, aggressive quantization can cause a failure mode beyond accuracy degradation: reasoning models may
+fail to terminate properly. Instead of emitting </think> and proceeding to the final answer, they may continue
+reasoning excessively or fall into repetitive loops (Sui et al., 2025; Lotfi et al., 2026). This quantization-induced
+overthinking increases decoding latency and KV-cache usage in addition to degrading accuracy. Existing mixed-
+precision methods allocate bits using generic criteria such as reconstruction error or loss sensitivity (Dong
+et al., 2020; Shen et al., 2020; Hooper et al., 2025; Chitty-Venkata et al., 2025b), without explicitly accounting
+for reasoning termination.
+Our key observation is that reasoning termination is concentrated in a small subset of routed experts. At positions
+immediately preceding </think>, Figure 2a shows that most experts are rarely selected, whereas a small subset
+is activated far more frequently than expected under uniform routing. We call these experts termination-aware
+experts. This observation suggests that preserving a very small, functionally important subset of experts at
+higher precision may protect reasoning termination without sacrificing the memory benefits of aggressive
+quantization.
+Contact: {minjaechoi, insu.han}@kaist.ac.kr, {skkim3533, sukminyun}@hanyang.ac.kr. †Corresponding author: Insu Han.
+arXiv:2611.37751v1  [cs.LG]  27 Nov 2026
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+Number of 
+Experts
+Activation Rate at Closing Position
+Lagrangian
+relaxation
+Original MoE Model
+Original MoE Model
+Original MoE Model
+Routed Experts
+Quantized Model (RTAQ)
+Quantized Model (RTAQ)
+Quantized Model (RTAQ)
+Routed Experts-Only
+Quantization
+Allocate Remaining Experts
+Freeze </Think> Token
+Specific Experts
+Iterative Refinement
+(2) Termination-Aware Bit Allocation
+(2) Termination-Aware Bit Allocation
+(2) Termination-Aware Bit Allocation
+Bit Allocation (Knapsack Problem)
+Activation Collect. & Weight Normalization
+Identify </think> Token Specific Experts
+(1) Codebook Bank Construction
+(1) Codebook Bank Construction
+(1) Codebook Bank Construction
+GPTQ-Style Error Correction within a
+Fixed Codebook
+Activation Aware Affine Refit
+Scalar Output Gain
+(3) Codebook & Scaling Correction
+(3) Codebook & Scaling Correction
+(3) Codebook & Scaling Correction
+Activations
+Weight Normalization
+Codebook Generation
+Update
+Codebook
+Assignments
+Update
+</think> Token 
+Specific Experts
+3-bit
+Ordinary Experts
+Avg 2-bit
+Mixed Precision
+Multiplying
+Scalar Factor
+Weighted K-Means
+Results: Codebook Bank for Each Routed Experts’ Matrix
+3-bit
+Ternary
+Routed Experts’
+Routed Experts’ 
+Weight-Only
+Weight-Only 
+Quantization
+Quantization
+Routed Experts’ 
+Weight-Only 
+Quantization
+Allocate 3-bit to </think> Token Specific Experts
+Red: </think> Token Specific Experts
+Quantized Weights
+Scaled Weights
+Original Weights: 
+Fixed Codes After Stage 3.1: 
+Frozen
+Re-estimate
+Process a row sequentially
+Result: Column-wise Code Re-assignment
+Figure 1: Overview of RTAQ (Reasoning Terminate-Aware Quantization).
+Motivated by this finding, we propose RTAQ (Reasoning Termination-Aware Quantization), a mixed-precision
+quantization framework for near-2-bit MoE models. RTAQ first constructs an activation-weighted codebook
+bank spanning multiple quantization levels for each routed expert. It then identifies termination-aware experts
+from their activation rates at closing positions and preserves them at higher precision (3 bits). For the remaining
+experts, RTAQ estimates loss-aware quantization sensitivity and allocates precision under a global bit budget
+through a Lagrangian relaxation of the resulting multiple-choice knapsack problem. Finally, it refines the
+selected quantized experts using GPTQ-style error compensation and a scalar output correction, without
+changing the allocated codebook sizes or storage format. An overview of RTAQ is illustrated in Figure 1.
+We evaluate RTAQ on three sparse MoE models spanning 30B to 80B parameters and five reasoning and
+coding benchmarks. At only 2.016–2.025 bits per routed-expert weight on average, RTAQ achieves the highest
+average accuracy among all evaluated quantization methods on every model, outperforming the strongest
+competing method. Moreover, RTAQ keeps generation lengths close to those of the original BF16 models,
+demonstrating that preserving termination-aware experts helps mitigate the excessive reasoning induced by
+aggressive quantization. Our main contributions are:
+• We identify a small subset of routed experts that are activated at unusually high rates immediately before
+</think>. We call them termination-aware experts and use them to preserve reasoning termination under
+quantization.
+• We introduce RTAQ, a termination-aware mixed-precision framework combining an activation-weighted
+codebook bank, high-precision protection of termination-aware experts, loss-aware sensitivity, Lagrangian
+bit allocation, and fixed-codebook GPTQ-style correction.
+• Across three MoE models and five benchmarks, RTAQ achieves the highest accuracy at the lowest average
+bit-width among evaluated methods. With about 2.02 bits per routed-expert weight, it reaches 85.81%
+average accuracy on Qwen3.6-35B-A3B (BF16: 87.85%) and retains 94–98% of BF16 average accuracy
+across the three models, while keeping generation lengths near BF16.
+1.1. Related Work
+Quantization of Mixture-of-Experts Models.
+Recent work reduces the memory footprint of Mixture-of-
+Experts (MoE) models through low-bit quantization. Early methods (Kim et al., 2023; Frantar & Alistarh, 2023)
+focused on extreme low-bit compression of expert weights (e.g., sub-1-bit, 2-bit), but uniform bit-widths ignore
+differences in quantization sensitivity (Li et al., 2024). Subsequent works (Huang et al., 2025; Duanmu et al.,
+2025; Chitty-Venkata et al., 2025a; Chowdhury et al., 2026) therefore introduce mixed-precision quantization,
+assigning bit-widths according to expert importance. They use signals (e.g., Hessian-based sensitivity and
+reconstruction error) to preserve important experts at higher precision. More recent work extends this idea
+to model-wide bit-width optimization across experts (Deng et al., 2026). Despite these advances, existing
+methods rely on generic quantization criteria or aggregate task performance, without explicitly considering
+each expert’s role in reasoning termination.
+2
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+Low-Bit Quantization for Reasoning Models. Several studies have shown that low-bit quantization can
+substantially degrade LLM reasoning (Liu et al., 2025; Zhang et al., 2026). Quantized models may generate
+unnecessarily long reasoning traces (Lian et al., 2026), exhibit overthinking and delayed commitment (Lotfi
+et al., 2026), and show repetitive loops or termination failures at extreme low bit-widths (Alimaskina et al.,
+2026). Recent approaches leverage self-generated reasoning traces for calibration (Wang et al., 2026) and
+reasoning-aware QAT to recover degraded reasoning capability (Okoshi et al., 2026). These efforts mainly
+target model-wide quantization error reduction or the recovery of reasoning capability. However, they do not
+explicitly consider which model components are critical to reasoning termination. In contrast, we quantize a
+small subset of termination-aware experts to 3 bits and the remaining experts to an average of 2 bits.
+2. Preliminaries
+We consider a Transformer in which every block contains a sparse Mixture-of-Experts (MoE) layer (Shazeer
+et al., 2017; Fedus et al., 2022) with a shared expert. In each MoE layer, a router selects a small subset of
+experts for each token and combines their outputs using routing weights.
+Quantization Representation.
+We approximate a pretrained weight matrix 𝑊∈R𝑛×𝑝bŷ︁
+𝑊𝑖𝑗= 𝜇𝑖+ 𝜎𝑖𝑐𝑞𝑖𝑗,
+𝑞𝑖𝑗∈{1, . . . , 𝐾},
+(1)
+where 𝑐∈R𝐾contains the quantization levels shared across rows, 𝑞𝑖𝑗selects a codebook entry, and 𝜇, 𝜎∈R𝑛×1
+are row-wise offsets and scales. We use log2 𝐾logical bits per weight to describe code precision; actual storage
+also depends on index packing and the storage of the codebook and row-wise affine parameters.
+Given calibration inputs 𝑋∈R𝑝×𝑡, layer-wise quantization minimizes the output reconstruction error (Nagel
+et al., 2020; Frantar et al., 2023)
+ℰ(̂︁𝑊) =⃦⃦⃦
+(𝑊−̂︁𝑊)𝑋⃦⃦⃦
+2
+𝐹= tr
+(︁
+(𝑊−̂︁𝑊)𝑆(𝑊−̂︁𝑊)⊤)︁
+,
+(2)
+where 𝑆= 𝑋𝑋⊤is the unnormalized second-moment matrix. Under a diagonal approximation to 𝑆, the
+objective reduces to ∑︀
+𝑖,𝑗𝑆𝑗𝑗(𝑊𝑖𝑗−̂︁𝑊𝑖𝑗)2, weighting each squared error by the activation energy of its input
+dimension. The off-diagonal entries capture interactions between input dimensions, which GPTQ-style error
+compensation uses to adjust the remaining weights after quantization.
+Loss Sensitivity for Mixed-Precision Quantization.
+Mixed-precision methods allocate precision under a
+budget according to the increase in task loss ℒcaused by quantization (Dong et al., 2019, 2020). Here, ℒis
+the model’s average next-token prediction loss, so sensitivity measures the effect on the model’s predictions
+beyond local reconstruction error. If quantizing a block changes its vectorized output ℎto ℎ+ 𝛿, a second-order
+Taylor expansion gives
+∆ℒ≈𝑔⊤𝛿+ 1
+2𝛿⊤𝐻𝛿,
+(3)
+where 𝑔= ∇ℎℒand 𝐻= ∇2
+ℎℒare evaluated at the original BF16 model. The quadratic term is commonly
+used as a sensitivity surrogate (Dong et al., 2019). In practice, the curvature can be approximated using the
+empirical Fisher matrix or its diagonal approximation (Martens, 2020; Kunstner et al., 2019). We adopt the
+diagonal approximation to obtain computationally tractable expert-wise sensitivity estimates.
+Reasoning Termination.
+Recent language models that support thinking mode (OpenAI, 2024; Guo et al.,
+2025; Yang et al., 2025b) can generate an explicit chain of thought before producing a final answer. For
+example, Qwen3 models (Yang et al., 2025a) enclose the reasoning trace between <think> and </think>,
+then generate the final answer followed by an end-of-sequence token. A response terminates if it emits the
+end-of-sequence token within the generation budget and is truncated otherwise.
+Low-bit quantization can degrade reasoning performance (Liu et al., 2025). At extreme bit-widths, we focus on
+reasoning non-termination, in which the reasoning trace loops or drifts until the generation budget is exhausted
+3
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+without emitting </think> or producing a final answer. This failure is related to overthinking observed in
+full-precision reasoning models, where reasoning continues beyond what the problem requires even when the
+response eventually terminates (Chen et al., 2024; Sui et al., 2025).
+3. RTAQ: Reasoning Termination-Aware Quantization for MoE
+We introduce RTAQ, a mixed-precision quantization framework for routed experts that preserves higher
+precision for termination-aware experts. First, we construct a codebook bank containing multiple quantization
+levels for each expert. Second, we allocate adaptive bit-widths across experts under a target budget while
+protecting termination-aware experts. Finally, we refine the selected quantized experts without changing their
+codebooks.
+3.1. Stage I: Activation-Weighted Codebook Bank
+We first construct a codebook bank for each routed-expert weight, covering multiple quantization levels (i.e.,
+codebook size) 𝐾∈{3, . . . , 8}. The bank is constructed once offline and subsequently reused for different
+target bit budgets. Given a matrix 𝑊∈R𝑛×𝑝, we first normalize each row as
+𝑍𝑖𝑗= 𝑊𝑖𝑗−𝜇𝑖
+𝜎𝑖
+,
+𝜇𝑖= 1
+𝑝
+𝑝
+∑︁
+𝑗=1
+𝑊𝑖𝑗,
+𝜎𝑖=
+⎯
+⎸
+⎸
+⎷1
+𝑝
+𝑝
+∑︁
+𝑗=1
+(︀
+𝑊𝑖𝑗−𝜇𝑖
+)︀2,
+(4)
+where 𝜇, 𝜎∈R𝑛×1 are the row-wise means and the standard deviations, respectively. These vectors incur only
+a small quantization overhead, as each (𝜇𝑖, 𝜎𝑖) is shared across all entries in row 𝑖.
+For each quantization level 𝐾∈{3, . . . , 8}, we obtain a codebook 𝑐∈R𝐾by applying weighted 𝐾-means
+clustering to vectorized 𝑍. Rather than weighting all coordinates equally, we utilize their expected contribution
+to the layer output through an activation-weighted mass. Formally, let 𝑋∈R𝑝×𝑡denote calibration activations
+and denote 𝑆= 𝑋𝑋⊤∈R𝑝×𝑝. For each normalized weight 𝑍𝑖𝑗for 𝑖∈[𝑛], 𝑗∈[𝑝], we assign the mass
+𝑚𝑖𝑗= 𝜎2
+𝑖𝑆𝑗𝑗where 𝑆𝑗𝑗measures the activation energy associated with input dimension 𝑗. The codebook and
+assignments are obtained by minimizing
+min
+𝑐∈R𝐾,𝑞∈[𝐾]𝑛×𝑝
+𝑛
+∑︁
+𝑖=1
+𝑝
+∑︁
+𝑗=1
+𝑚𝑖𝑗
+(︀
+𝑍𝑖𝑗−𝑐𝑞𝑖𝑗
+)︀2 .
+(5)
+We then refine the affine parameters 𝜇and 𝜎to further reduce the reconstruction error. Starting from the
+row-wise statistics in Equation (4) and the weighted 𝐾-means solution, we perform alternating optimization:
+with 𝜇fixed, we optimize 𝜎; with 𝜎fixed, we optimize 𝜇. After each update, we recompute the normalized
+weights and update their codeword assignments accordingly. We repeat these steps 5 times. After this offline
+stage, each routed expert is equipped with a codebook bank spanning log2 3 to 3 bits per weight, from which
+a codebook can later be selected according to the desired expert-wise bit allocation. Additional details are
+provided in Section C.
+3.2. Stage II: Termination-Aware Mixed-Precision Allocation
+Heavily quantized models often fail to terminate their reasoning at the appropriate time, resulting in excessive
+reasoning (overthinking) or repetitive loops (Sui et al., 2025; Lotfi et al., 2026). We find that in MoE models,
+the prediction of the end-of-reasoning token </think> is routed to a small and consistent subset of experts,
+which we call termination-aware experts. We first identify these experts via empirical activation rates and
+protect them from aggressive quantization and then allocate precision to the remaining experts under a global
+bit budget.
+Reasoning Termination-Aware Experts.
+Consider a MoE model with 𝐿layers and 𝐸routed experts per
+layer, where each router selects 𝑘experts for every token. Let ℰdenote the set of all routed experts across
+all layers, |ℰ| = 𝐿𝐸. We collect 𝑁sequences generated by the model, {𝑥(𝑖)}𝑁
+𝑖=1 where 𝑥(𝑖) = (𝑥(𝑖)
+1 , . . . , 𝑥(𝑖)
+𝑇𝑖)
+4
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Activation rate at closing positions ρe(Ωclose)
+101
+102
+103
+104
+Number of experts
+Threshold τ = 0.8
+Uniform (k/E)
+(a)
+AIME 2025+2026
+(n = 180)
+GPQA-Diamond
+(n = 594)
+LiveCodeBench
+(n = 393)
+0
+10
+20
+30
+40
+50
+60
+Average generation length (×103)
+31.7 32.7 33.4
+15.7
+18.3 17.1
+34.0
+37.5
+43.1
+Original (BF16)
+RTAQ (ours)
+w/o advantaging </think> token-speciﬁc experts
+(b)
+Figure 2: Emergence of termination-aware experts. (a) Distribution of routed-expert activation rates at closing positions
+for Qwen3-Next-80B-A3B on GPQA-Diamond. (b) Average generation length with and without termination-aware expert
+pinning. The effect of pinning is benchmark-dependent: it reduces generation length on tasks where reasoning non-
+termination is prevalent, while the effect is less pronounced or reversed on tasks where most responses already terminate.
+consists of the 𝑖-th prompt followed by the generated response. We keep only sequences that contain the closing
+token </think>. Let 𝒯𝑖,𝑡⊆ℰdenote the set of experts activated at position 𝑡of 𝑥(𝑖), collected over all layers.
+We call position 𝑡a closing position if the next token is </think>, i.e., 𝑥(𝑖)
+𝑡+1 = </think>. Thus, the closing
+position represents the state at which the model predicts the termination of its reasoning process. Let 𝑐𝑖∈[𝑇𝑖−1]
+denote the closing position of sequence 𝑖, and define
+Ωclose = {(𝑖, 𝑐𝑖) : 𝑖∈[𝑁]}.
+(6)
+For any set of token positions Ω, we define the activation rate of expert 𝑒∈ℰas
+𝜌𝑒(Ω) = 1
+|Ω|
+∑︁
+(𝑖,𝑡)∈Ω
+I[𝑒∈𝒯𝑖,𝑡] ∈[0, 1],
+(7)
+where I[·] denotes the indicator function. Given a threshold 𝜏∈(0, 1), we define the set of termination-aware
+experts as
+𝒫:= {𝑒∈ℰ: 𝜌𝑒(Ωclose) ≥𝜏} .
+(8)
+That is, an expert is termination-aware if it is activated on at least a fraction 𝜏of the closing positions.
+Figure 2 demonstrates the empirical evidence of termination-aware experts and statistics. Figure 2a shows that
+activation rates at closing positions are highly skewed across routed experts. Most experts are rarely selected,
+while a small subset is activated far more frequently than expected under uniform routing, where the expected
+rate is 𝑘/𝐸. This motivates preserving these termination-aware experts during quantization. In practice, we
+set 𝜏= 0.8. Figure 2b compares RTAQ with a variant that drops the 3-bit protection of 𝒫under the same
+bit budget. On LiveCodeBench, where non-termination is most frequent, dropping the protection lengthens
+generations from 37.5K to 43.1K tokens. On GPQA-Diamond, where about 95% of responses already terminate,
+the unprotected variant is slightly shorter (17.1K vs. 18.3K) but less accurate when it terminates (78.9% vs.
+81.9%). Protecting 𝒫thus matters most where termination is the bottleneck.
+We therefore assign these experts in 𝒫to a higher bit (i.e., 𝐾= 8 levels) and allocate the remaining bit budget
+adaptively across the other experts in ℰ∖𝒫.
+Loss-Aware Expert Sensitivity.
+To allocate adaptive bit-widths across experts, we quantify the sensitivity of
+expert 𝑒to 𝐾-level quantization through the loss-aware perturbation of its MoE block. Second-order sensitivity
+measures of this form have been widely used to guide mixed-precision quantization (Dong et al., 2020;
+Shen et al., 2020; Hooper et al., 2025; Chitty-Venkata et al., 2025b; NVIDIA). Given a calibration sequence
+5
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+𝑥= (𝑥1, . . . , 𝑥𝑇), let ℒ(𝑥) = 1
+𝑇
+∑︀𝑇
+𝑡=1 ℓ𝑡denote the average next-token prediction loss, and let ℎ𝑡be the output
+of the MoE block containing expert 𝑒at token position 𝑡. We define
+𝑔𝑡= 𝜕ℒ(𝑥)
+𝜕ℎ𝑡
+,
+𝛿𝑡(𝑒, 𝐾) = 𝑤𝑡,𝑒(𝑓𝑒,𝐾(𝑢𝑡) −𝑓𝑒(𝑢𝑡)) ,
+(9)
+where 𝑢𝑡is the input to the MoE layer, 𝑤𝑡,𝑒is the routing weight assigned to expert 𝑒, and 𝑓𝑒and 𝑓𝑒,𝐾denote
+the original and 𝐾-level quantized expert functions, respectively. We set 𝑤𝑡,𝑒= 0 when expert 𝑒is not selected.
+Thus, 𝛿𝑡(𝑒, 𝐾) represents the local perturbation to the MoE output induced by quantizing only expert 𝑒. Using
+the coordinate-wise diagonal of the empirical Fisher as the loss curvature, we define the sensitivity of the (𝑒, 𝐾)
+pair on sequence 𝑥as
+∆(𝑒, 𝐾; 𝑥) = 𝑇
+2
+𝑇
+∑︁
+𝑡=1
+𝛿𝑡(𝑒, 𝐾)⊤diag(𝑔𝑡⊙𝑔𝑡)𝛿𝑡(𝑒, 𝐾) = 𝑇
+2
+𝑇
+∑︁
+𝑡=1
+𝐷
+∑︁
+𝑑=1
+𝑔2
+𝑡,𝑑𝛿𝑡,𝑑(𝑒, 𝐾)2.
+(10)
+We approximate the curvature using the coordinate-wise diagonal of the empirical Fisher matrix, neglecting
+interactions between output dimensions. The factor 𝑇accounts for the normalization of the sequence-averaged
+loss ℒ(𝑥). Thus, each token-wise curvature block is approximated as 𝐻𝑡≈𝑇diag(𝑔𝑡⊙𝑔𝑡).
+Intuitively, ∆(𝑒, 𝐾; 𝑥) is large when quantizing expert 𝑒induces a perturbation along directions to which
+the prediction loss is highly sensitive, while ignoring tokens that are not routed to expert 𝑒, i.e., 𝑤𝑡,𝑒= 0.
+Given a calibration set {𝑥(𝑖)}𝑁
+𝑖=1, we estimate the sensitivity of each expert–level pair by averaging across
+sequences: ∆(𝑒, 𝐾) = 1
+𝑁
+∑︀𝑁
+𝑖=1 ∆
+(︀
+𝑒, 𝐾; 𝑥(𝑖))︀
+. Additional details on the curvature approximation are provided
+in Section D.1.
+Mixed-Precision Allocation via Lagrangian Relaxation.
+Let 𝒜= ℰ∖𝒫denote the set of non-termination-
+aware experts. Given a target average bit-width 𝑏target, we reserve the maximum codebook size 𝐾max = 8
+for termination-aware experts in 𝒫. The remaining bit budget for experts in 𝒜is therefore 𝐵= |ℰ|𝑏target −
+|𝒫| log2 𝐾max. The mixed-precision allocation problem is then formulated as
+min
+(𝐾𝑒)𝑒∈𝒜
+∑︁
+𝑒∈𝒜
+∆(𝑒, 𝐾𝑒)
+s.t.
+∑︁
+𝑒∈𝒜
+log2 𝐾𝑒≤𝐵,
+𝐾𝑒∈{3, . . . , 6}.
+(11)
+This problem is a multiple-choice knapsack problem (Sinha & Zoltners, 1979) which is NP-hard in general. A
+naïve approach is to greedily increase the precision of the expert that yields the largest sensitivity reduction
+per additional bit. However, it considers only local transitions between neighboring configurations and can be
+suboptimal when the sensitivity–precision tradeoff is non-convex. We instead use a Lagrangian relaxation that
+compares all candidate precisions for each expert simultaneously (Everett, 1963; Shoham & Gersho, 1988).
+Full details are provided in Section D.2.
+3.3. Stage III: Codebook and Scaling Correction
+After mixed-precision allocation, we further refine each selected quantized expert without changing its quanti-
+zation level, codebook, or storage format. Specifically, we improve the discrete codeword assignments using
+GPTQ-style error compensation, update the row-wise affine parameters and apply a scalar output correction to
+compensate for residual expert-level distortion. Importantly, the normalized codebook selected in the previous
+stage remains fixed throughout this stage.
+GPTQ-Style Error Correction within a Fixed Codebook.
+We first refine the codeword assignments using an
+OBS/GPTQ-style sequential compensation procedure. Unlike standard GPTQ, which quantizes weights onto a
+predefined uniform grid, we quantize each compensated weight to its nearest entry in the selected codebook.
+For a current compensated weight value 𝑤𝑗, row-wise affine parameters (𝜇, 𝜎), and a fixed normalized codebook
+𝑐∈R𝐾, we assign
+𝑞𝑗= arg min
+𝑞∈[𝐾]
+|𝑤𝑗−(𝜇+ 𝜎𝑐𝑞)| ,
+(12)
+and reconstruct it aŝ︀𝑤𝑗= 𝜇+ 𝜎𝑐𝑞𝑗, 𝜀𝑗= 𝑤𝑗−̂︀𝑤𝑗. As in GPTQ, the quantization error 𝜀𝑗is propagated to the
+remaining unprocessed weights using an inverse-curvature-based compensation update. Crucially, Equation (12)
+6
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+is applied to the current compensated value of 𝑤𝑗, rather than its original value, so each assignment accounts
+for errors introduced by previously quantized weights.
+This procedure does not construct a new codebook or alter the allocated quantization level. It only updates the
+discrete assignments within the fixed normalized codebook. Therefore, the corrected expert retains the same
+codebook size and storage format, while benefiting from GPTQ-style error compensation.
+Scalar Output Gain.
+Even after weight-level correction, residual error can remain in the expert output. In
+particular, quantization errors in the gate and up projections pass through the nonlinear SiLU gating and
+subsequently interact with the quantized down projection, which can introduce a systematic bias in the output
+magnitude. We correct this effect using a single scalar gain per expert.
+For a calibration token 𝑡, let 𝑞𝑡,𝑒= 𝑤𝑡,𝑒𝑓𝑒,𝐾(𝑥𝑡), 𝑟𝑡,𝑒= 𝑤𝑡,𝑒𝑓𝑒(𝑥𝑡) where 𝑓𝑒,𝐾and 𝑓𝑒denote the quantized
+expert and the original BF16 expert, respectively, and 𝑤𝑡,𝑒is the routing weight. We choose the gain 𝛾𝑒that
+best aligns the quantized expert output with its BF16 counterpart:
+𝛾𝑒= arg min
+𝛾∈R
+∑︁
+𝑡
+|𝛾𝑞𝑡,𝑒−𝑟𝑡,𝑒|2
+2 =
+∑︀
+𝑡⟨𝑞𝑡,𝑒, 𝑟𝑡,𝑒⟩
+∑︀
+𝑡|𝑞𝑡,𝑒|2
+2
+.
+(13)
+This scalar corrects systematic output shrinkage or amplification that is not captured by local weight recon-
+struction alone. We fold 𝛾𝑒into the affine scale and offset of the expert’s down projection, so it introduces no
+additional inference operation and requires no additional per-weight storage. Importantly, neither the discrete
+codes nor the codebook are modified. Further details are provided in Section E.1.
+4. Experiments
+Setup.
+We compare RTAQ against various post-training quantization baselines including GPTQ (Frantar
+et al., 2022) as a standard weight-only quantization method, MC-MOE (Huang et al., 2025) and TileQ (Gu
+et al., 2026) as MoE-specific quantization methods, and GSQ (Dadgarnia et al., 2026), a recent low-bit scalar
+quantization method. We evaluate these methods on three models spanning 30B to 80B parameters: Qwen3.6-
+35B-A3B, Nemotron-3-Nano-30B-A3B and Qwen3-Next-80B-A3B-Thinking. All models adopt sparse MoE
+architectures, with more than 97% of their parameters residing in the routed experts. We therefore quantize
+only the routed-expert parameters and choose method-specific hyperparameters such that each method uses
+approximately 2 bits per routed expert parameter on average.
+We evaluate the resulting quantized models on five benchmarks: GSM8K (Cobbe et al., 2021), AIME25/26 (Zhang
+& Math-AI, 2025; ?), GPQA-Diamond (Rein et al., 2023) and LiveCodeBench (Jain et al., 2025), spanning
+mathematical reasoning, scientific reasoning, and code generation. For GPQA-Diamond, we report results
+under two evaluation criteria, strict-match and flexible-extract. All experiments were conducted on NVIDIA
+RTX PRO 6000 GPUs (with 96 GB VRAM), using two GPUs for 30B-parameter models and four GPUs for the
+80B-parameter model.
+4.1. Accuracy Preservation under Near-2-Bit Quantization
+Table 1 summarizes accuracy on five benchmarks across three models under a near-2-bit routed-expert budget.
+Averaged over the benchmarks, RTAQ achieves the highest accuracy among all quantized methods on every
+model while using the fewest bits per routed-expert weight.Compared with the strongest baseline on each model
+(MC-MoE on Qwen3.6-35B-A3B and Nemotron-3-Nano-30B-A3B, TileQ on Qwen3-Next-80B-A3B-Thinking),
+RTAQ improves average accuracy by 2.74, 1.38, and 2.24 points, respectively. It also remains close to BF16,
+retaining 97.7% of the original average accuracy on both Qwen models. Moreover, we found that RTAQ is
+substantially more robust across individual model–benchmark pairs. While competing methods suffer large
+drops on challenging tasks such as GPQA-Diamond and LiveCodeBench, the largest BF16-relative degradation
+of RTAQ is only 7.4 points, compared with 16.5–35.4 points for the baselines. These results show that RTAQ
+preserves accuracy more consistently in the near-2-bit regime.
+7
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+Table 1: Performance comparison of various quantization methods across 3 models on math, reasoning and coding
+benchmarks. All reported results are accuracies (%; higher is better). “Bits” denotes the average number of bits per weight
+in the routed experts. Baseline denotes the original unquantized model in BF16 precision. Bold indicates the best result for
+each model and benchmark.
+Method
+Bits
+GSM8K
+AIME25
+AIME26
+GPQA-Diamond
+LCB
+Average
+Strict.
+Flex.
+Qwen3.6-35B-A3B
+Baseline
+16
+96.8
+91.1
+91.1
+82.3
+83.0
+77.6
+87.85
+GPTQ (Frantar et al., 2022)
+2.250
+95.7
+80.0
+81.1
+71.2
+72.9
+50.1
+75.79
+MC-MoE (Huang et al., 2025)
+2.358
+96.3
+88.9
+85.6
+71.9
+72.6
+72.3
+83.07
+GSQ (Dadgarnia et al., 2026)
+2.125
+96.0
+84.4
+86.7
+79.8
+80.6
+66.4
+82.74
+TileQ (Gu et al., 2026)
+2.320
+95.2
+82.2
+86.7
+73.7
+71.7
+49.4
+77.24
+RTAQ (Ours)
+2.022
+96.6
+90.0
+93.3
+78.6
+79.3
+70.2
+85.81
+Nemotron-3-Nano-30B-A3B
+Baseline
+16
+96.1
+87.8
+90.0
+72.7
+73.1
+66.2
+82.60
+GPTQ (Frantar et al., 2022)
+2.250
+94.7
+85.6
+80.0
+58.9
+59.4
+51.9
+74.27
+MC-MoE (Huang et al., 2025)
+2.358
+94.2
+81.1
+84.4
+63.8
+63.8
+58.0
+76.30
+GSQ (Dadgarnia et al., 2026)
+2.125
+93.6
+82.2
+82.2
+38.2
+37.7
+60.1
+71.21
+TileQ (Gu et al., 2026)
+2.301
+94.0
+81.1
+74.4
+60.6
+60.4
+52.2
+72.44
+RTAQ (Ours)
+2.025
+94.3
+81.1
+85.6
+67.2
+67.0
+60.3
+77.68
+Qwen3-Next-80B-A3B-Thinking
+Baseline
+16
+96.6
+85.6
+88.9
+75.6
+75.3
+68.2
+82.95
+GPTQ (Frantar et al., 2022)
+2.250
+96.1
+78.9
+87.8
+65.2
+63.3
+58.3
+77.07
+MC-MoE (Huang et al., 2025)
+2.358
+96.1
+84.4
+91.1
+59.6
+58.8
+57.8
+77.72
+GSQ (Dadgarnia et al., 2026)
+2.125
+96.4
+83.3
+84.4
+62.3
+58.2
+56.0
+76.07
+TileQ (Gu et al., 2026)
+2.307
+96.1
+80.0
+87.8
+68.2
+68.7
+61.6
+78.79
+RTAQ (Ours)
+2.016
+96.4
+84.4
+88.9
+72.2
+70.5
+64.1
+81.03
+22
+24
+26
+28
+Average Generation Length
+76
+78
+80
+82
+84
+86
+88
+Average Accuracy (%)
+×103
+Qwen3.6-35B-A3B
+Original
+GPTQ
+MC-MoE
+GSQ
+TileQ
+RTAQ
+20.0
+22.5
+25.0
+27.5
+Average Generation Length
+72
+74
+76
+78
+80
+82
+Average Accuracy (%)
+×103
+Nemotron-3-Nano-30B-A3B
+Original
+GPTQ
+MC-MoE
+GSQ
+TileQ
+RTAQ
+15.0
+15.5
+16.0
+16.5
+Average Generation Length
+76
+78
+80
+82
+84
+Average Accuracy (%)
+×103
+Qwen3-Next-80B-A3B
+Original
+GPTQ
+MC-MoE
+GSQ
+TileQ
+RTAQ
+Figure 3: Accuracy–length trade-off across three models. Each point reports the average accuracy and generation length
+across five benchmarks. The original BF16 model (black, star) is included as a reference. Higher accuracy and shorter
+generation length are preferred (upper left). RTAQ (red, circle) consistently provides a favorable trade-off, substantially
+preserving the accuracy of the original model while maintaining generation lengths close to the original.
+4.2. Accuracy–Generation Length Trade-off
+Low-bit quantization can also alter the reasoning behavior of MoE models, often causing excessively long
+reasoning traces or failure to emit </think> at an appropriate point. Figure 3 summarizes this quantization-
+induced overthinking through the accuracy–generation length trade-off, averaged over the five benchmarks.
+Across all three models, RTAQ better preserves BF16 accuracy while keeping generation length close to the
+original model. For example, on Qwen3-Next-80B-A3B-Thinking, RTAQ achieves 81.2% average accuracy versus
+8
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+Table 2: Inference efficiency of RTAQ (2.02 bits) on Qwen3.6-35B-A3B, measured on a single NVIDIA RTX PRO 6000 GPU.
+Metric
+RTAQ
+Relative to BF16
+Routed-expert memory
+10.3 GB
+6.3× smaller (64.4 GB)
+KV-cache capacity
+–
+3.8× larger
+MoE-layer latency (batch ≥16)
+–
+4.0–4.3× faster
+Decoding throughput (batch 48)
+3,182 tok/s
+2.09×
+Decoding throughput (batch 128)
+4,880 tok/s
+1.92×
+3
+4
+5
+6
+7
+8
+Quantization level K
+0
+20
+40
+60
+Share of routed experts (%)
+50.74%
+7.13% 8.79%
+31.16%
+0.00% 2.18%
+Qwen3.6-35B-A3B
+(btarget = 2.022, 10,240 experts)
+3
+4
+5
+6
+7
+8
+Quantization level K
+39.37%
+22.96%
+16.07%19.09%
+0.00% 2.51%
+Nemotron-3-Nano-30B-A3B
+(btarget = 2.025, 2,944 experts)
+3
+4
+5
+6
+7
+8
+Quantization level K
+50.57%
+8.78% 7.03%
+32.01%
+0.00% 1.61%
+Qwen3-Next-80B-A3B
+(btarget = 2.016, 24,576 experts)
+Figure 4: Percentage of routed experts assigned to each quantization level 𝐾∈{3, 4, 5, 6, 8} by RTAQ. The red bars indicate
+the termination-aware experts, which are fixed at 𝐾=8.
+76.5–77.8% for competing methods, with an average generation length of 15.4K tokens compared with 15.0K
+for BF16. These results indicate that RTAQ mitigates both accuracy degradation and quantization-induced
+overthinking.
+4.3. Inference Efficiency
+Low-bit routed experts reduce both memory footprint and decoding latency. Table 2 reports the inference
+efficiency of RTAQ on Qwen3.6-35B-A3B with a single RTX PRO 6000 GPU. RTAQ shrinks routed-expert
+memory from 64.4 GB to 10.3 GB, leaving 3.8× more memory for the KV cache. For batch sizes of 16 or more,
+the mixed-precision MoE layer runs 4.0–4.3× faster than BF16, and end-to-end decoding throughput improves
+by 2.09× at batch 48 and 1.92× at batch 128. The end-to-end gain is smaller than the MoE-layer gain because
+the non-expert components remain in BF16. Since RTAQ also keeps generation length close to BF16 (Figure 3),
+these per-token gains are not offset by longer reasoning traces. Per-level MoE-layer latencies are reported in
+Section F.
+5. Ablation Studies
+5.1. Bit Allocation Across Models
+Figure 4 shows the resulting bit allocation. Although the knapsack algorithm assigns each expert its own level,
+it consistently places the largest share at the lowest one, i.e., 𝐾=3 (1.58 bits): 50.7%, 39.4% and 50.6% of
+the routed experts of Qwen3.6-35B-A3B, Nemotron-3-Nano-30B-A3B and Qwen3-Next-80B-A3B, respectively.
+The next most common level on both Qwen models is 𝐾=6 (31.2% and 32.0%). Levels above this rarely
+provide meaningful benefits. On Qwen3.6-35B-A3B, allowing up to 𝐾=9 lowers the predicted cost but raises
+the held-out NLL (0.4707 vs. 0.4672). The termination-aware experts are the exception. They make up only
+2.18%, 2.51% and 1.61% of the routed experts and are held at 𝐾=8, which adds 0.016–0.025 bits to the 2-bit
+average of the remaining experts. Section 5.2 shows that conventional sensitivity criteria would not protect
+them, and Section H shows that protecting them, rather than other experts, is what improves termination.
+9
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+−50
+−40
+−30
+−20
+−10
+0
+Relative Position to Closing (t −c)
+0
+20
+40
+60
+80
+100
+Selected Experts in P (%)
+Closing position
+Other \n (same input token)
+(a)
+0
+20
+40
+60
+80
+100
+Percentile Rank among 10,240 Experts (100 = upgraded ﬁrst)
+Ours
+NLL
+(ﬁrst-order)
+Output error
+Hessian trace
+(HAWQ-V2)
+Fisher
+(b)
+Figure 5: </think>-token-specific experts 𝒫in Qwen3.6-35B-A3B. (a) Percentage of the experts in 𝒫selected by the
+router at each token. Red: tokens just before the model ends its reasoning with </think> (0 on the x-axis). Grey: tokens
+around ordinary line breaks in the middle of the reasoning, shown for comparison. Most of 𝒫is selected only at the
+end of reasoning (373 responses from AIME 2025+2026 and GPQA-Diamond; shading: 95% CI). (b) How important
+each sensitivity criterion considers the experts in 𝒫, as a rank among all 10,240 routed experts (100 = most important).
+Conventional criteria rank many of them in the middle or lower half, whereas Ours ranks all of them near the top. Dashed
+line: a random expert.
+5.2. Termination-Aware Experts and Conventional Sensitivity Criteria
+To verify that the </think>-token-specific experts 𝒫form a distinct set, we measure on Qwen3.6-35B-A3B
+the share of 𝒫selected at each position of a response, aligned to its closing position. As shown in Figure 5a,
+about 83% of 𝒫is selected at the closing position, against 5–7% during reasoning and 41% at other newlines,
+the input token at every closing position. Their activation thus follows the decision to stop rather than the
+input token.
+We then examine whether sensitivity criteria used in mixed-precision quantization would protect these experts.
+As shown in Figure 5b, the Hessian trace, output error and NLL rank 𝒫near the middle (medians 62–75), and
+even the Fisher, which ranks them higher (median 94), leaves 39% outside its top 10%. Averaged over ordinary
+tokens, these criteria see 𝒫only at the few positions where it is decisive, and so would leave many of these
+experts at low bit-widths. RTAQ instead identifies 𝒫directly from routing statistics and holds it at 𝐾=8.
+AI use statement
+We used generative AI tools to assist with figure and table editing, and routine coding. AI-assisted code was
+reviewed and tested by the authors, and all reported results were independently produced and verified by
+the authors. All AI-assisted text and figures were reviewed against the underlying experiments and data. The
+authors take full responsibility for the content of this paper.
+References
+Ekaterina Alimaskina, Darya Rudas, Denis Shveykin, Gleb Molodtsov, Pavel Vasiliev, and Aleksandr Beznosikov.
+Extreme low-bit inference in reasoning models: Failure modes and targeted recovery.
+arXiv preprint
+arXiv:2606.02011, 2026. 3
+Daniel Aloise, Amit Deshpande, Pierre Hansen, and Preyas Popat. NP-hardness of Euclidean sum-of-squares
+clustering. Machine Learning, 75(2):245–248, 2009. 15
+Richard Bellman. A note on cluster analysis and dynamic programming. Management Science, 19(11):
+1328–1329, 1973. 15
+Aili Chen, Aonian Li, Baichuan Zhou, Bangwei Gong, Binyang Jiang, Boji Dan, Changhao Zhang, Changqing
+Yu, Chao Wang, Cheng Ma, et al. The minimax-m2 series: Mini activations unleashing max real-world
+intelligence. arXiv preprint arXiv:2605.26494, 2026. 1
+10
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+Xingyu Chen, Jiahao Xu, Tian Liang, Zhiwei He, Jianhui Pang, Dian Yu, Linfeng Song, Qiuzhi Liu, Mengfei
+Zhou, Zhuosheng Zhang, Rui Wang, Zhaopeng Tu, Haitao Mi, and Dong Yu. Do NOT think that much for
+2+3=? On the overthinking of o1-like LLMs. arXiv preprint arXiv:2412.21187, 2024. 4
+Krishna Teja Chitty-Venkata, Jie Ye, and Murali Emani. Mopeq: Mixture of mixed precision quantized experts.
+In Proceedings of the IEEE/CVF International Conference on Computer Vision (ICCV) Workshops, pp. 4082–4091,
+October 2025a. 2
+Krishna Teja Chitty-Venkata, Jie Ye, and Murali Emani. Mopeq: Mixture of mixed precision quantized experts.
+In Proceedings of the IEEE/CVF International Conference on Computer Vision Workshops, pp. 4082–4091,
+2025b. 1, 5
+Mohammed Nowaz Rabbani Chowdhury, Kaoutar El Maghraoui, Hsinyu Tsai, Naigang Wang, Geoffrey W.
+Burr, Liu Liu, and Meng Wang. Efficient quantization of mixture-of-experts with theoretical generalization
+guarantees. arXiv preprint arXiv:2604.06515, 2026. 2
+Karl Cobbe, Vineet Kosaraju, Mohammad Bavarian, Mark Chen, Heewoo Jun, Lukasz Kaiser, Matthias Plappert,
+Jerry Tworek, Jacob Hilton, Reiichiro Nakano, et al. Training verifiers to solve math word problems. arXiv
+preprint arXiv:2110.14168, 2021. 7
+Alireza Dadgarnia, Soroush Tabesh, Mahdi Nikdan, Michael Helcig, Eldar Kurtic, Maximilian Kleinegger, and
+Dan Alistarh. Gsq: Highly-accurate low-precision scalar quantization for llms via gumbel-softmax sampling.
+arXiv preprint arXiv:2604.18556, 2026. 7, 8
+Jianing Deng, Song Wang, Dongwei Wang, Zijie Liu, Tianlong Chen, Huanrui Yang, and Jingtong Hu. GEMQ:
+Global expert-level mixed-precision quantization for moe LLMs. In Forty-third International Conference on
+Machine Learning, 2026. URL https://openreview.net/forum?id=5Q4ts0pr9T. 2
+Zhen Dong, Zhewei Yao, Amir Gholami, Michael W. Mahoney, and Kurt Keutzer. HAWQ: Hessian AWare
+quantization of neural networks with mixed-precision. In IEEE/CVF International Conference on Computer
+Vision (ICCV), 2019. 3, 17
+Zhen Dong, Zhewei Yao, Daiyaan Arfeen, Amir Gholami, Michael W. Mahoney, and Kurt Keutzer. HAWQ-V2:
+Hessian aware trace-weighted quantization of neural networks. In Advances in Neural Information Processing
+Systems (NeurIPS), 2020. 1, 3, 5, 17
+Haojie Duanmu, Xiuhong Li, Zhihang Yuan, Size Zheng, Jiangfei Duan, Xingcheng Zhang, and Dahua Lin.
+Mxmoe: Mixed-precision quantization for moe with accuracy and performance co-design. In International
+Conference on Machine Learning, 2025. 2
+Hugh Everett. Generalized Lagrange multiplier method for solving problems of optimum allocation of resources.
+Operations Research, 11(3):399–417, 1963. 6, 19
+William Fedus, Barret Zoph, and Noam Shazeer. Switch transformers: Scaling to trillion parameter models
+with simple and efficient sparsity. Journal of Machine Learning Research, 23(120):1–39, 2022. 3
+Walter D. Fisher. On grouping for maximum homogeneity. Journal of the American Statistical Association, 53
+(284):789–798, 1958. 15
+Elias Frantar and Dan Alistarh. Qmoe: Practical sub-1-bit compression of trillion-parameter models. arXiv
+preprint arXiv:2310.16795, 2023. 2
+Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. Gptq: Accurate post-training quantization for
+generative pre-trained transformers. arXiv preprint arXiv:2210.17323, 2022. 7, 8
+Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. GPTQ: Accurate post-training quantization
+for generative pre-trained transformers. In International Conference on Learning Representations (ICLR), 2023.
+3
+Allan Grønlund, Kasper Green Larsen, Alexander Mathiasen, Jesper Sindahl Nielsen, Stefan Schneider, and
+Mingzhou Song. Fast exact 𝑘-means, 𝑘-medians and Bregman divergence clustering in 1D. arXiv preprint
+arXiv:1701.07204, 2017. 15
+11
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+Hongyaoxing Gu, Xinzhe Chen, Lijuan Hu, and Fangfang Liu. Tileq: Efficient low-rank quantization of
+mixture-of-experts with 2d tiling. In Forty-third International Conference on Machine Learning, 2026. URL
+https://openreview.net/forum?id=ReSBUj2514. 7, 8
+Daya Guo et al. DeepSeek-R1: Incentivizing reasoning capability in LLMs via reinforcement learning. arXiv
+preprint arXiv:2501.12948, 2025. 3
+Song Han, Huizi Mao, and William J. Dally. Deep compression: Compressing deep neural networks with
+pruning, trained quantization and huffman coding. In International Conference on Learning Representations
+(ICLR), 2016. 23
+Coleman Hooper, Charbel Sakr, Ben Keller, Rangharajan Venkatesan, Kurt Keutzer, Sophia Shao, and Brucek
+Khailany. Fgmp: fine-grained mixed-precision weight and activation quantization for hardware-accelerated
+llm inference. arXiv preprint arXiv:2504.14152, 2025. 1, 5
+Wei Huang, Yue Liao, Jianhui Liu, Ruifei He, Haoru Tan, Shiming Zhang, Hongsheng Li, Si Liu, and XIAOJUAN
+QI. Mixture compressor for mixture-of-experts LLMs gains more. In The Thirteenth International Conference
+on Learning Representations, 2025. URL https://openreview.net/forum?id=hheFYjOsWO. 2, 7, 8
+Naman Jain, Alex Gu, Wen-Ding Li, Fanjia Yan, Tianjun Zhang, Sida Wang, Armando Solar-Lezama, Koushik
+Sen, and Ion Stoica. Livecodebench: Holistic and contamination free evaluation of large language models for
+code. In International Conference on Learning Representations, volume 2025, pp. 58791–58831, 2025. 7
+Sehoon Kim, Coleman Hooper, Amir Gholami, Zhen Dong, Xiuyu Li, Sheng Shen, Michael W. Mahoney, and
+Kurt Keutzer. SqueezeLLM: Dense-and-sparse quantization. In International Conference on Machine Learning
+(ICML), 2024. 23
+Young Jin Kim, Raffy Fahim, and Hany Hassan Awadalla. Mixture of quantized experts (moqe): Complementary
+effect of low-bit quantization and robustness. arXiv preprint arXiv:2310.02410, 2023. 2
+Frederik Kunstner, Lukas Balles, and Philipp Hennig. Limitations of the empirical Fisher approximation for
+natural gradient descent. In Advances in Neural Information Processing Systems (NeurIPS), 2019. 3, 17
+Fengfu Li, Bo Zhang, and Bin Liu. Ternary weight networks. arXiv preprint arXiv:1605.04711, 2016. 16, 23
+Pingzhi Li, Xiaolong Jin, Yu Cheng, and Tianlong Chen. Examining post-training quantization for mixture-of-
+experts: A benchmark, 2024. URL https://openreview.net/forum?id=sMwYn2lZjO. 2
+Xinyu Lian, Walid Krichene, Beichen Huang, Masahiro Tanaka, Olatunji Ruwase, Li Zhang, and Minjia Zhang.
+Quantization inflates reasoning: Token inflation as a hidden cost of low-bit reasoning models. arXiv preprint
+arXiv:2606.25519, 2026. 3
+Aixin Liu, Bei Feng, Bing Xue, Bingxuan Wang, Bochao Wu, Chengda Lu, Chenggang Zhao, Chengqi Deng,
+Chenyu Zhang, Chong Ruan, et al. Deepseek-v3 technical report. arXiv preprint arXiv:2412.19437, 2024. 1
+Ruikang Liu, Yuxuan Sun, Manyi Zhang, Haoli Bai, Xianzhi Yu, Tiezheng YU, Chun Yuan, and Lu Hou.
+Quantization hurts reasoning? an empirical study on quantized reasoning models. In Second Conference on
+Language Modeling, 2025. URL https://openreview.net/forum?id=BM192Ps5Nv. 3
+Stuart P. Lloyd. Least squares quantization in PCM. IEEE Transactions on Information Theory, 28(2):129–137,
+1982. 15
+Sanae Lotfi, Polina Kirichenko, Steven Li, and Zechun Liu. Quantized reasoning models think they need to
+think longer, but they do not. arXiv preprint arXiv:2606.00206, 2026. 1, 3, 4
+Shuming Ma, Hongyu Wang, Lingxiao Ma, Lei Wang, Wenhui Wang, Shaohan Huang, Li Dong, Ruiping Wang,
+Jilong Xue, and Furu Wei. The era of 1-bit LLMs: All large language models are in 1.58 bits. arXiv preprint
+arXiv:2402.17764, 2024. 23
+Meena Mahajan, Prajakta Nimbhorkar, and Kasturi Varadarajan. The planar 𝑘-means problem is NP-hard.
+Theoretical Computer Science, 442:13–21, 2012. 15
+12
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+James Martens. New insights and perspectives on the natural gradient method. Journal of Machine Learning
+Research, 21(146):1–76, 2020. 3, 17
+Markus Nagel, Rana Ali Amjad, Mart van Baalen, Christos Louizos, and Tijmen Blankevoort. Up or down?
+Adaptive rounding for post-training quantization. In International Conference on Machine Learning (ICML),
+2020. 3
+Model Optimizer Team NVIDIA. Autoquantize: A fast automatic mixed-precision assignment. URL https:
+//nvidia.github.io/Model-Optimizer/announcements/autoquantize.html. 5
+Yasuyuki Okoshi, Hikari Otsuka, Daichi Fujiki, and Masato Motomura. Towards quantization-aware training
+for ultra-low-bit reasoning LLMs. In The Fourteenth International Conference on Learning Representations,
+2026. URL https://openreview.net/forum?id=Azsd2qyK6C. 3
+OpenAI. OpenAI o1 system card. arXiv preprint arXiv:2412.16720, 2024. 3
+David Rein, Betty Li Hou, Asa Cooper Stickland, Jackson Petty, Richard Yuanzhe Pang, Julien Dirani, Julian
+Michael, and Samuel R Bowman. Gpqa: A graduate-level google-proof q&a benchmark. arXiv preprint
+arXiv:2311.12022, 2023. 7
+Noam Shazeer, Azalia Mirhoseini, Krzysztof Maziarz, Andy Davis, Quoc Le, Geoffrey Hinton, and Jeff Dean.
+Outrageously large neural networks: The sparsely-gated mixture-of-experts layer. In International Conference
+on Learning Representations (ICLR), 2017. 3
+Sheng Shen, Zhen Dong, Jiayu Ye, Linjian Ma, Zhewei Yao, Amir Gholami, Michael W Mahoney, and Kurt
+Keutzer. Q-bert: Hessian based ultra low precision quantization of bert. In Proceedings of the AAAI conference
+on artificial intelligence, volume 34, pp. 8815–8821, 2020. 1, 5
+Yair Shoham and Allen Gersho. Efficient bit allocation for an arbitrary set of quantizers. IEEE Transactions on
+Acoustics, Speech, and Signal Processing, 36(9):1445–1453, 1988. 6, 19
+Prabhakant Sinha and Andris A. Zoltners. The multiple-choice knapsack problem. Operations Research, 27(3):
+503–515, 1979. 6
+Yang Sui, Yu-Neng Chuang, Guanchu Wang, Jiamu Zhang, Tianyi Zhang, Jiayi Yuan, Hongyi Liu, Andrew Wen,
+Shaochen Zhong, Hanjie Chen, and Xia Hu. Stop overthinking: A survey on efficient reasoning for large
+language models. arXiv preprint arXiv:2503.16419, 2025. 1, 4
+Haizhou Wang and Mingzhou Song. Ckmeans.1d.dp: Optimal 𝑘-means clustering in one dimension by dynamic
+programming. The R Journal, 3(2):29–33, 2011. 15
+Kuan Wang, Zhijian Liu, Yujun Lin, Ji Lin, and Song Han. HAQ: Hardware-aware automated quantization with
+mixed precision. In IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), 2019. 17
+Shigeng Wang, Chao Li, Yangyuxuan Kang, Jiawei Fan, and Anbang Yao. Attend to your own thoughts: Breaking
+the barrier for post-training quantization of reasoning llms through the lens of 1.58-bit quantization. arXiv
+preprint arXiv:2608.01078, 2026. 3
+An Yang, Anfeng Li, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen Yu, Chang Gao, Chengen
+Huang, Chenxu Lv, et al. Qwen3 technical report. arXiv preprint arXiv:2505.09388, 2025a. 3
+An Yang et al. Qwen3 technical report. arXiv preprint arXiv:2505.09388, 2025b. 3
+Aohan Zeng, Xin Lv, Zhenyu Hou, Zhengxiao Du, Qinkai Zheng, Bin Chen, Da Yin, Chendi Ge, Chenghua Huang,
+Chengxing Xie, et al. Glm-5: from vibe coding to agentic engineering. arXiv preprint arXiv:2602.15763,
+2026. 1
+Nan Zhang, Eugene Kwek, Yusen Zhang, Ngoc-Hieu Nguyen, Prasenjit Mitra, and Rui Zhang. When reasoning
+meets compression: Understanding the effects of LLMs compression on large reasoning models. In The
+Fourteenth International Conference on Learning Representations, 2026. URL https://openreview.net/
+forum?id=2za3iNkwXn. 3
+Yifan Zhang and Team Math-AI. American invitational mathematics examination (aime) 2025, 2025. 7
+13
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+A. Appendix
+A.1. Calibration Sets
+Every stage of the method that touches data uses the same calibration corpus: the second moments of the
+codebook bank (Stage 1), the Fisher costs of the allocation (Stage 2), and the Hessians and held-out damping
+selection of the GPTQ refinement (Stage 3). The baselines we compare against are given the identical corpus,
+so a difference between methods is never a difference in calibration data.
+Stratified candidate pool.
+We first sample a candidate pool eight times larger than the final set, stratified by
+source so that the pool cannot drift toward whichever domain happens to be most numerous upstream. The
+pool holds 1,024 documents:
+Source
+Pool
+Selected
+openr1_math_verified
+256
+32
+nemotron_ptd_math
+128
+16
+nemotron_math_v3_verified
+128
+16
+nemotron_ptd_code
+128
+16
+nemotron_ptd_stem
+128
+16
+nemotron_ptd_chat
+64
+8
+nemotron_science
+64
+8
+nemotron_chat_reasoning_off
+64
+8
+cnn_dailymail_anchor
+64
+8
+Total
+1,024
+128
+Coverage-greedy selection.
+Which 128 of the 1,024 documents are kept is decided by routed-expert coverage
+rather than at random. We run a BF16 forward pass over the whole pool, recording for every document the
+number of times each (layer, expert) unit is selected by the router, and then fill the per-source quotas greedily
+under a concave utility. With 𝑐𝑑∈R𝐿×𝐸the routing counts of document 𝑑and 𝑡the counts accumulated by
+the documents already chosen, the next document from a source with quota remaining is
+𝑑⋆= arg max
+𝑑
+⟨︀
+𝑐𝑑, (𝑡+ 1)−1/2⟩︀
+.
+The (𝑡+ 1)−1/2 weighting makes an expert worth less once it is already well covered, so the selection spends its
+budget on rarely routed experts instead of re-sampling the popular ones. This matters because the cost sums
+over the tokens routed to an expert: an expert that no calibration token reaches has no cost estimate at all, and
+the knapsack would assign it a level on no evidence.
+Packing and the loss mask.
+Selected documents are concatenated into rows of exactly 2,048 tokens; the tail
+that does not fill a row is dropped. The Fisher gradients of Stage 2 are taken with respect to the mean loss
+over assistant tokens only (the reasoning and answer tokens of the assistant turn plus its closing turn token),
+computed under a full-context forward pass. Tokens preceding the first assistant turn have no determinable role
+and are excluded. The Fisher cost is estimated from the first 16 rows, which additionally carry the per-token
+gradient at each MoE block output, except where noted below.
+On-policy construction.
+The assistant turns of the source datasets were written by other models. Calibrating
+on that text measures the quantizer against states the target model does not itself visit, and it describes the
+target’s router poorly. The prompts of the same 1,024 documents are re-rendered with the target’s chat template
+and re-answered by the target model in BF16 under its own evaluation sampling protocol; thinking is enabled
+exactly where the source document had a thinking block, so a reasoning-off document stays reasoning-off.
+Document = prompt + response, truncated at 2,048 tokens, with the loss mask rebuilt over the new assistant
+span. Only then does the routing scan run, so both the text and the router that scores coverage belong to the
+model being quantized.
+14
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+Held-out split.
+A disjoint set of 128 documents, sampled from the same sources under the same quotas and
+capped at 4,096 tokens, is held out. It is used for the candidate comparison that picks the allocation (Stage 2),
+for the damping grid of Stage 3, and for convergence and rollback decisions; it is never used for computing the
+costs themselves, and never for evaluation. Benchmark numbers come from frozen checkpoints only.
+Sets used per model.
+Model
+On-policy
+Selected
+documents
+Packed rows
+Fisher rows
+Qwen3.6-35B-A3B
+–
+128
+115
+16
+Qwen3-Next-80B-A3B
+✓
+128
+120
+16
+Nemotron-3-Nano-30B-A3B
+✓
+128
+120
+120
+Every set is built by the same procedure from the same pool and the same quotas; only the model that writes the
+responses and scores the routing coverage differs. For Nemotron-3-Nano-30B-A3B the Fisher cost is estimated
+from all 120 rows: with 16 rows its expert ranking had a split-half rank reliability of only 0.47, which rose to
+0.69 with 120 rows.
+B. Supplementary Preliminaries
+B.1. Mixed-precision Quantization
+The objective in Equation (2) separates over rows,
+ℰ(̂︁𝑊) =
+∑︁
+𝑖
+(𝑤𝑖−̂︀𝑤𝑖)⊤𝑆(𝑤𝑖−̂︀𝑤𝑖),
+(14)
+where 𝑤𝑖and̂︀𝑤𝑖denote the 𝑖-th rows of 𝑊and̂︁𝑊. It is quadratic in̂︁𝑊but combinatorial in the discrete codes:
+exact minimization over all 𝐾𝑛𝑝code assignments is intractable. Practical methods therefore decompose the
+problem into codebook construction, code assignment, and affine-parameter optimization, or optimize the
+codes greedily (Section 3).
+B.2. Exact One-dimensional 𝐾-means Clustering
+Learning 𝐾quantization levels for a set of scalar values {𝑥𝑏} with associated masses {𝑚𝑏} can be formulated
+as the weighted 𝐾-means problem
+min
+𝑐1,...,𝑐𝐾∈R 𝐹(𝑐) =
+∑︁
+𝑏
+𝑚𝑏min
+1≤𝑘≤𝐾(𝑥𝑏−𝑐𝑘)2.
+(15)
+In general dimensions, 𝐾-means is NP-hard (Aloise et al., 2009; Mahajan et al., 2012), and Lloyd’s algorithm
+(Lloyd, 1982), which alternates nearest-centroid assignment with centroid updates, converges only to a local
+optimum that depends on its initialization. In one dimension, however, the problem admits an exact polynomial-
+time solution (Fisher, 1958; Bellman, 1973; Wang & Song, 2011; Grønlund et al., 2017), due to the following
+classical property.
+C. Quantization-Bank Details
+We pool all 𝑛𝑝normalized values of a matrix into a histogram of 𝐵= 2048 bins over their [10−4, 1 −10−4]
+quantile range (values outside are clamped), so that a few outliers cannot stretch the grid.
+Gauge fixing.
+Equation (1) has an affine redundancy: for any 𝑎̸ = 0 and 𝑏, the substitution 𝑐𝑘↦→𝑎𝑐𝑘+ 𝑏,
+𝛼𝑖↦→𝛼𝑖/𝑎, 𝜇𝑖↦→𝜇𝑖−𝑏𝛼𝑖/𝑎leaves every reconstructed weight unchanged. We remove this redundancy by
+15
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+standardizing the codebook according to its priors:
+¯𝑐=
+𝐾
+∑︁
+𝑘=1
+𝜋𝑘𝑐𝑘,
+𝑐𝑘←
+𝑐𝑘−¯𝑐
+√︁∑︀𝐾
+𝑟=1 𝜋𝑟(𝑐𝑟−¯𝑐)2
+.
+(16)
+This keeps the row scales comparable to the original row standard deviations and gives every 𝐾a consistent
+storage convention.
+The ternary case (𝐾= 3).
+For three levels, we retain the symmetric alphabet 𝑐= (−1, 0, +1). This
+representation is attractive because symmetric ternary codes can pack five weights into one byte, admit
+specialized kernels, and the per-row affine parameters already capture much of the flexibility of a learned
+three-level codebook.
+The ternary codes are initialized using the thresholding rule from ternary weight networks (Li et al., 2016)
+and alternated with the row-wise affine parameters for 15 iterations:
+𝑇𝑖𝑗= sign(𝑊𝑖𝑗−𝜇𝑖) I [|𝑊𝑖𝑗−𝜇𝑖| > ∆𝑖] ,
+(17)
+∆𝑖= 0.75
+𝑝
+𝑝
+∑︁
+𝑗=1
+|𝑊𝑖𝑗−𝜇𝑖|,
+(18)
+𝛼𝑖=
+∑︀
+𝑗𝑇𝑖𝑗(𝑊𝑖𝑗−𝜇𝑖)
+∑︀
+𝑗|𝑇𝑖𝑗|
+,
+(19)
+𝜇𝑖←𝜇𝑖+ 1
+𝑝
+𝑝
+∑︁
+𝑗=1
+(𝑊𝑖𝑗−𝜇𝑖−𝛼𝑖𝑇𝑖𝑗) .
+(20)
+The scale in Equation (19) is the least-squares fit over the non-zero support, while the offset update absorbs
+the residual mean. The ternary variant then proceeds directly to Step 3 with ℓ𝑖𝑗= 𝑇𝑖𝑗.
+C.1. Step 2: Code Assignment by Coordinate Descent
+For 𝐾> 3, after fixing the codebook, we jointly refine the discrete codes and the row-wise affine parameters
+by alternating two closed-form updates for 5 iterations, in the spirit of Lloyd’s algorithm.
+For fixed (𝜇𝑖, 𝛼𝑖), each weight is assigned to its nearest reconstruction level:
+𝑞𝑖𝑗= arg min
+1≤𝑘≤𝐾|𝑊𝑖𝑗−𝜇𝑖−𝛼𝑖𝑐𝑘| .
+(21)
+Let
+ℓ𝑖𝑗= 𝑐𝑞𝑖𝑗,
+¯ℓ𝑖= 1
+𝑝
+∑︁
+𝑗
+ℓ𝑖𝑗,
+¯𝑊𝑖= 1
+𝑝
+∑︁
+𝑗
+𝑊𝑖𝑗.
+(22)
+For fixed codes, the least-squares affine parameters are
+𝛼𝑖=
+∑︀
+𝑗(ℓ𝑖𝑗−¯ℓ𝑖)(𝑊𝑖𝑗−¯𝑊𝑖)
+∑︀
+𝑗(ℓ𝑖𝑗−¯ℓ𝑖)2
+,
+(23)
+𝜇𝑖= ¯𝑊𝑖−𝛼𝑖¯ℓ𝑖.
+(24)
+Each alternating step exactly minimizes the unweighted row reconstruction error
+∑︁
+𝑗
+(𝑊𝑖𝑗−𝜇𝑖−𝛼𝑖ℓ𝑖𝑗)2
+(25)
+with respect to one set of variables while holding the other fixed. The objective is therefore non-increasing, and
+the iteration converges to a fixed point.
+16
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+The assignment in Equation (21) is deliberately unweighted. Using the full activation-aware objective would
+couple all coordinates of a row through the off-diagonal entries of 𝑆, making independent nearest-level
+assignment invalid. Instead, activation information enters through the weighted histogram and the affine
+relocation. The fully coupled code assignment is deferred to Section 3.3, where it is handled with the OBS/GPTQ
+machinery after the precision of every expert has been selected.
+C.2. Step 3: Activation-Aware Relocation of the Row Affine Pair
+We freeze the discrete codes and re-optimize (𝜇𝑖, 𝛼𝑖) against the full second-moment matrix 𝑆.
+For row 𝑖, define
+𝐽𝑖(𝜇𝑖, 𝛼𝑖) = (𝑤𝑖−𝜇𝑖1 −𝛼𝑖ℓ𝑖)⊤𝑆(𝑤𝑖−𝜇𝑖1 −𝛼𝑖ℓ𝑖) .
+(26)
+This is a convex quadratic in the two unknowns 𝛼𝑖and 𝜇𝑖. Setting both partial derivatives to zero gives the
+normal equations
+[︂ℓ⊤
+𝑖𝑆ℓ𝑖
+ℓ⊤
+𝑖𝑆1
+1⊤𝑆ℓ𝑖
+1⊤𝑆1
+]︂[︂𝛼𝑖
+𝜇𝑖
+]︂
+=
+[︂ℓ⊤
+𝑖𝑆𝑤𝑖
+1⊤𝑆𝑤𝑖
+]︂
+.
+(27)
+The resulting 2 × 2 systems are solved for all rows at once. The required quantities can be formed from matrix
+products involving 𝑆ℓ𝑖, 𝑆1, and 𝑆𝑤𝑖.
+For numerical stability, we regularize the second-moment matrix as
+𝑆←𝑆+ 𝜀𝐼,
+𝜀= 𝜆mean (diag(𝑆)) ,
+𝜆= 10−4.
+(28)
+If the determinant of the 2 × 2 Gram matrix in Equation (27) is smaller than 𝜏= 10−8 times the product of its
+diagonal entries, the system is treated as numerically degenerate and the row retains its Step 2 values.
+The resulting affine parameters therefore minimize the expert’s activation-weighted output reconstruction error
+on its routed calibration inputs while accounting for correlations between input coordinates.
+D. Sensitivity and Allocation Details
+D.1. Sensitivity-Aware Mixed-Precision Allocation
+Mixed-precision allocation.
+Not all weights tolerate the same quantization precision. Mixed-precision
+methods (Dong et al., 2019, 2020; Wang et al., 2019) assign a bitwidth to each block by (i) estimating the
+increase in task loss ℒcaused by quantizing that block and (ii) solving a budget-constrained allocation problem.
+Second-order sensitivity.
+Consider a block whose quantization perturbs an intermediate quantity 𝑢, either
+its weights or its output, by 𝛿. A second-order Taylor expansion of the task loss gives
+∆ℒ≈𝑔⊤𝛿+ 1
+2𝛿⊤𝐻𝛿,
+𝑔= 𝜕ℒ
+𝜕𝑢,
+𝐻= 𝜕2ℒ
+𝜕𝑢2 .
+(29)
+Around a trained model the first-order term is dropped, on the grounds that the gradient vanishes at a stationary
+point of the training loss (Dong et al., 2019), and the quadratic term serves as the sensitivity. Since the exact
+Hessian is impractical to compute, mixed-precision methods replace it with tractable proxies such as the Hessian
+trace (Dong et al., 2020) or the empirical Fisher
+𝐹emp = E
+[︀
+𝑔𝑔⊤]︀
+,
+(30)
+which is constructed from squared gradients and, in practice, further reduced to its diagonal (Martens, 2020;
+Kunstner et al., 2019).
+Applying Equation (29) to 𝑢= (ℎ𝑡)𝑡and 𝛿= (𝛿𝑡)𝑡relies on the following three assumptions.
+We assume that the BF16 model is sufficiently close to a stationary point of the training objective such that
+E[𝑔𝑡] ≈0. Accordingly, the first-order Taylor term has approximately zero mean across calibration documents
+17
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+and behaves primarily as finite-sample noise. On our calibration set, the summed absolute magnitude of the
+first-order term is 2.4× that of the second-order term, while its signed mean is approximately zero. Retaining
+it would therefore tend to rank quantization levels according to sampling noise. We omit the first-order term.
+Anchoring every expert and every precision level to the same BF16 reference also places all sensitivity costs on
+a common scale.
+Assumption A5 (Diagonal empirical-Fisher curvature). Let
+𝑔Σ
+𝑡= 𝜕(∑︀
+𝑖ℓ𝑖)
+𝜕ℎ𝑡
+= 𝑇𝑟𝑔𝑡
+(31)
+denote the gradient of the summed loss. We approximate the curvature of the summed loss at token 𝑡by the
+empirical Fisher 𝑔Σ
+𝑡(𝑔Σ
+𝑡)⊤and retain only its diagonal. Because ℒ𝑟is an averaged loss, the corresponding curvature
+is divided by 𝑇𝑟.
+Assumption A6 (Additivity). We approximate the loss increase caused by jointly quantizing multiple experts
+as the sum of their individual loss increases. This assumption is what reduces mixed-precision assignment to the
+multiple-choice knapsack problem in Equation (11). It is valid only within the local second-order approximation,
+i.e., when the individual perturbations remain sufficiently small. The trust region introduced in Section D.2 is
+designed to enforce this condition.
+Substituting Assumption A5 into the second-order Taylor term gives
+1
+2
+∑︁
+𝑡
+𝛿⊤
+𝑡
+diag
+(︀
+𝑔Σ
+𝑡(𝑔Σ
+𝑡)⊤)︀
+𝑇𝑟
+𝛿𝑡= 𝑇𝑖
+2
+𝑇𝑖
+∑︁
+𝑡=1
+𝐷
+∑︁
+𝑑=1
+𝑔2
+𝑡,𝑑𝛿𝑡,𝑑(𝑒, 𝐾)2.
+(32)
+Averaging this quantity over 𝑅𝐹calibration documents yields the cost
+∆(𝑒, 𝐾) = 1
+𝑁
+𝑁
+∑︁
+𝑖=1
+𝑇𝑖
+2
+∑︁
+𝑡∈[𝑇𝑖]
+⟨𝑔𝑡, 𝛿𝑡⟩2 .
+(33)
+Calibration and Fisher-free alternative.
+We use 𝑁= 16 calibration documents, each containing at most
+2048 tokens, and apply the language-modeling loss only to assistant tokens. The gradients require one forward–
+backward pass per calibration document. Afterwards, ∆(𝑒, 𝐾) is evaluated for every 𝐾by decoding the
+corresponding bank entry and executing only the two matrix multiplications of expert 𝑒on its routed tokens.
+Thus, constructing the complete cost table is substantially cheaper than a fine-tuning epoch.
+Alongside Equation (33), we also record the plain routed-output reconstruction error
+∆out(𝑒, 𝐾) =
+∑︁
+𝑡
+‖𝛿𝑡‖2
+2 ,
+(34)
+which provides a Fisher-free alternative for the candidate allocations described in Section D.2.
+D.2. Knapsack Allocation
+For a Lagrange multiplier 𝜆≥0, the relaxed problem of Equation (11) decouples across experts, and each
+expert independently selects
+𝐾𝑒(𝜆) ∈argmin
+𝐾∈{3,...,6}
+∆(𝑒, 𝐾) + 𝜆𝐾.
+(35)
+The corresponding total quantization level budget is 𝐵(𝜆) = ∑︀
+𝑒∈𝒜𝐾𝑒(𝜆). As 𝜆increases, larger codebooks are
+penalized more heavily, and hence 𝐵(𝜆) is non-increasing in 𝜆. We therefore use bisection to find the smallest
+𝜆such that 𝐵(𝜆) ≤𝐵. The resulting allocation is optimal for the budget it attains. If a small amount of budget
+remains unused, we greedily spend it by increasing experts in decreasing order of sensitivity reduction per
+additional quantization level. Two classical properties of this relaxation underlie the allocation procedure of
+Section 3.2.
+18
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+Lemma 2 (Monotonicity; Shoham & Gersho, 1988). ¯𝑏(𝜆) is non-increasing in 𝜆.
+Proposition 1 (Lagrangian optimality; Everett, 1963). For any 𝜆⋆≥0, the allocation {𝐾𝑖(𝜆⋆)}𝑁
+𝑖=1 minimizes
+the total cost of Equation (11) among all allocations whose average bitwidth is at most ¯𝑏(𝜆⋆). In particular, it is
+feasible for Equation (11) whenever ¯𝑏(𝜆⋆) ≤¯𝑏.
+By Lemma D.2, a suitable 𝜆⋆is located by bisection (Shoham & Gersho, 1988), and Proposition 1 certifies
+optimality for the discrete budget the resulting allocation actually uses. Because the attainable average bitwidths
+are discrete, a small amount of budget may remain unused; Section 3.2 describes how this slack is closed.
+Trust region.
+The feasible set 𝒦𝑙,𝑒for an expert is not the entire set 𝒦. Equation (33) is a local second-order
+approximation whose reliability decreases as the quantization perturbation grows. Furthermore, its cost curve
+as a function of 𝐾is not necessarily convex. For approximately 6% of routed experts, the cost at the starting
+level lies above the chord connecting its two neighboring precision levels. An unrestricted knapsack solver
+could therefore move such experts toward extreme precisions based on artifacts of the local approximation.
+Outside-budget pinning.
+The pinned precision can be accounted for either inside or outside the nominal bit
+budget. When pinning is included inside the budget, the remaining 𝑁−|𝒫| experts are assigned a slightly
+lower average precision so that the global target ¯𝑏is preserved.
+Alternatively, the unpinned experts can retain average precision ¯𝑏. In this case, the resulting average precision
+over all routed experts is
+¯𝑏′ = (𝑁−|𝒫|)¯𝑏+ |𝒫| 𝑏𝐾pin
+𝑁
+.
+(36)
+For ¯𝑏= 2, 𝑁= 10,240, |𝒫| = 223, and 𝐾pin = 8, this gives ¯𝑏′ = 2.0218.
+E. Codebook-Constrained Error Correction Details
+We consider a Transformer where each block consists of layer normalization, attention and sparse Mixture-of-
+Experts (MoE) architecture with shared experts.
+Routing-weighted objective.
+The quantity consumed by the residual stream is the routing-weighted expert
+output 𝑤𝑡,𝑒𝑓𝑒(𝑥𝑡). For the fused gate/up projection, the squared change in this quantity over the calibration
+tokens routed to expert 𝑒is
+∑︁
+𝑡
+𝑤2
+𝑡,𝑒⃦⃦⃦
+(︁
+𝑊𝑒
+𝑔𝑢−̂︁𝑊𝑒
+𝑔𝑢
+)︁
+𝑥𝑡⃦⃦⃦
+2
+2 = tr
+[︂(︁
+𝑊𝑒
+𝑔𝑢−̂︁𝑊𝑒
+𝑔𝑢
+)︁
+𝐻𝑒
+𝑔𝑢
+(︁
+𝑊𝑒
+𝑔𝑢−̂︁𝑊𝑒
+𝑔𝑢
+)︁⊤]︂
+,
+(37)
+Thus, the curvature matrix for the row-wise reconstruction objective is the routing-weight-squared second
+moment of the expert inputs. A token with routing weight 0.5 contributes one quarter as much as a token with
+routing weight 1, reflecting the amount of the expert output that reaches the residual stream.
+Fixed-codebook objective.
+Consider one row 𝑤∈R𝑝with fixed affine parameters (𝜇, 𝛼) and an allocated
+𝐾-level codebook. The code-assignment problem is
+min
+𝑞∈{0,...,𝐾−1}𝑝(𝑤−̂︀𝑤(𝑞))⊤𝐻(𝑤−̂︀𝑤(𝑞)) ,̂︀
+𝑤𝑗(𝑞) = 𝜇+ 𝛼𝑐𝑞𝑗.
+(38)
+Step 2 of the quantization bank solved the corresponding problem with 𝐻= 𝐼, in which case the objective
+decouples into independent nearest-level assignments. With a full curvature matrix 𝐻, however, the columns
+interact: rounding one coordinate upward can be partly compensated by rounding a correlated coordinate
+downward.
+19
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+Proposition 3 (Format preservation). The output of the GPTQ sweep decodes using the same codebook {𝑐𝑘}𝐾−1
+𝑘=0 ,
+the same bitwidth, and the same storage layout as the bank variant selected during allocation.
+Proof. Every stored weight is generated by Equation (12) for some 𝑞𝑗∈{1, . . . , 𝐾} and therefore lies on the
+reconstruction grid {𝜇+ 𝛼𝑐𝑘}𝐾
+𝑘=1. The GPTQ compensation step modifies only columns that have not yet been
+quantized and stored. Hence, neither the code alphabet nor its storage representation is changed.
+□
+Three properties are useful in our setting. First, because Equation (12) is applied to the updated column values,
+a weight may legitimately move to a neighboring code level in response to errors introduced by previously
+quantized columns. This is precisely the coupled assignment that Step 2 cannot perform; in our experiments,
+approximately 13% of the codes change during this sweep.
+Second, when 𝐻= 𝐼, the off-diagonal compensation vanishes, and the procedure reduces to the independent
+nearest-level assignment of Equation (21). Step 2 can therefore be viewed as the special case that ignores
+activation correlations.
+Third, after the sweep we explicitly verify grid membership numerically. Consequently, the resulting codes can
+be consumed directly by the same packed inference kernels as the original bank representation.
+E.1. Choosing the damping strength 𝜂
+The damping parameter 𝜂trades fidelity to the calibration curvature against robustness to unseen inputs. Small
+values closely follow the empirical curvature matrix, whereas large values suppress its anisotropy and move the
+procedure toward the uncoupled nearest-level assignment in Equation (21).
+We select 𝜂using calibration data held out from the curvature fit. During selection, the final 15 sequences of
+the Stage-3 calibration stream are excluded when constructing 𝐻. We evaluate 𝜂∈{0.01, 0.03, 0.1, 0.3, 1}
+using the relative expert-output reconstruction error on these held-out sequences.
+To keep the search inexpensive, damping selection is performed using the 64 most frequently routed experts
+from layers 0, 13, 26, and 39. The selected value of 𝜂is then used to rebuild all experts using the full Stage-3
+calibration set.
+The Stage-3 calibration stream is constructed so that its five source domains remain approximately token-
+balanced throughout the stream. Its held-out tail therefore remains balanced, preventing the damping selection
+from disproportionately favoring any single domain.
+Affine refit.
+[︂ℓ⊤𝐻ℓ
+ℓ⊤𝐻1
+1⊤𝐻ℓ
+1⊤𝐻1
+]︂[︂𝛼
+𝜇
+]︂
+=
+[︂ℓ⊤𝐻𝑤
+1⊤𝐻𝑤
+]︂
+.
+(39)
+The resulting 𝜇and 𝛼are rounded to BF16, matching the storage format of the quantization bank. Thus, the
+deployed weights remain exactly representable by the packed codebook representation and Proposition 3
+continues to hold. Rows with a numerically degenerate system or a non-positive fitted scale retain their affine
+parameters from the bank.
+Scalar gain.
+In weight space, the least-squares fits in Equations 23, 27, and 39 make the reconstruction
+residual orthogonal to the fitted representation, leaving little room for an additional scalar correction at the
+weight level. At 𝐾= 4, we observe that the corrected expert outputs have, on average, approximately 84% of
+the norm of their BF16 counterparts. The router nevertheless combines these experts using routing weights
+computed under the BF16 model. The objective is a scalar quadratic,
+𝛾2 ∑︁
+𝑡
+‖𝑞𝑡‖2
+2 −2𝛾
+∑︁
+𝑡
+⟨𝑞𝑡, 𝑟𝑡⟩+ const,
+(40)
+whose minimizer is exactly Equation (13). Experts with fewer than 64 routed calibration tokens retain 𝛾𝑒= 1.
+Experts receiving no calibration tokens retain their original bank variant. The scalar gain primarily corrects
+output magnitude rather than direction; by itself it provides limited improvement, but becomes effective after
+the GPTQ reassignment has removed much of the directional reconstruction error.
+20
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+E.2. Computational Cost
+For each expert, this stage constructs two routing-weighted curvature matrices of size 2048×2048 and 512×512,
+respectively, and factorizes each matrix once. It then applies the GPTQ sweep to the 1024 rows of the fused
+gate/up projection and the 2048 rows of the down projection, solves one 2 × 2 affine system per row, and
+computes one scalar output gain.
+The resulting correction requires approximately 0.5–0.6 seconds per expert for the CPU-side optimization. No
+GPU is required for the per-expert code-reassignment and affine-fit steps. For the full Qwen 3.6 35B A3B model
+with 10,240 routed experts, including damping selection and the required calibration passes, the complete
+stage finishes in about half an hour on 112 CPU cores (calibration passes on GPU). Stage I takes 0.94 hours on
+four RTX PRO 6000 GPUs and is reused across bit budgets; the Stage II knapsack takes a few seconds on CPU.
+F. Inference Efficiency Details
+Table 3 reports the latency of one MoE layer of Qwen3.6-35B-A3B on a single RTX PRO 6000 GPU when every
+expert in the layer uses the same codebook size 𝐾. Every level is faster than BF16 at all batch sizes, with the
+largest speedups at 16–128 concurrent tokens.
+Table 3: Latency (𝜇s) of one MoE layer of Qwen3.6-35B-A3B on a single RTX PRO 6000 GPU, where every expert in the
+layer uses the same codebook size 𝐾. Parentheses: speedup over BF16.
+Concurrent tokens
+BF16
+𝐾= 4
+𝐾= 5
+𝐾= 6
+1
+41.3
+22.3 (1.85×)
+27.1 (1.52×)
+27.3 (1.51×)
+16
+420.8
+74.8 (5.63×)
+106.4 (3.95×)
+104.5 (4.03×)
+48
+788.9
+140.9 (5.60×)
+207.6 (3.80×)
+207.8 (3.80×)
+128
+1013.7
+183.5 (5.52×)
+264.7 (3.83×)
+263.4 (3.85×)
+256
+1053.2
+242.9 (4.34×)
+331.4 (3.18×)
+325.3 (3.24×)
+G. Non-Termination as the Main Failure Mode
+Table 4 tests the premise of RTAQ directly. When quantized models close their reasoning, they answer nearly
+as accurately as BF16: for GSQ and RTAQ, accuracy among terminated responses stays within 3 points of BF16
+on both benchmarks. Much of the accuracy loss instead comes from responses that never terminate, most of
+which end in verbatim repetition loops. Among the questions that BF16 answers correctly but a quantized
+baseline does not, 19–71% of the failures are non-terminated responses across LiveCodeBench, GPQA-Diamond
+and AIME 2026. Forcing termination confirms this: truncating the reasoning of a quantized model at the BF16
+reasoning length for the same question, appending </think>, and letting the same model answer recovers
+41% (GPTQ) and 55% (MC-MoE) of the non-terminated failures on LiveCodeBench. Termination failure is less
+pronounced on Nemotron-3-Nano-30B-A3B, where truncation stays at 1–10% for every method and the gap
+comes mostly from terminated responses; RTAQ still attains the highest accuracy among the quantized models
+on both benchmarks.
+H. Choice of Protected Experts
+To test whether the gain comes from which experts are protected rather than from the extra bits, we hold four
+different sets of 223 experts at 3 bits under the same budget (Table 5). Only 𝒫improves termination over the
+unprotected model (85.2% →90.1%) and reduces loops (14.0% →9.4%). Random, routing-frequency, and
+Fisher-selected sets stay near or below the unprotected model (81.4–86.3% termination) and produce longer
+outputs (41.3K–44.1K tokens vs. 37.0K). The termination gain of 𝒫is significant against the random and Fisher-
+selected sets (exact McNemar test, 𝑝< 10−3) but not against the frequency-selected set (𝑝= 0.06). The same
+specificity appears in the BF16 model: blocking routing to 𝒫lowers the termination rate on GPQA-Diamond
+from 98.0% to 60%, whereas blocking two random sets of 223 experts with matching routing frequency leaves
+it at 98.0–98.5%.
+21
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+Table 4: Termination statistics on Qwen3.6-35B-A3B (3 samples per problem; generation budget of 100K tokens for
+LiveCodeBench v6 and 70K for GPQA-Diamond, flexible extract). Term.: responses that emit </think> within the budget.
+Acc. | Term.: accuracy among these responses. Loops: responses that never emit </think> and end in verbatim repetition.
+All values in %.
+LiveCodeBench v6
+GPQA-Diamond
+Method
+Bits
+Acc.
+Term.
+Acc. | Term. Loops
+Acc.
+Term.
+Acc. | Term. Loops
+BF16
+16
+77.6
+97.2
+79.8
+1.5
+83.0
+98.7
+83.4
+0.7
+GPTQ
+2.250
+50.1
+75.3
+64.2
+23.2
+72.9
+87.5
+80.2
+12.5
+MC-MoE
+2.358
+72.3
+92.6
+76.1
+6.9
+72.6
+94.3
+76.1
+5.6
+GSQ
+2.125
+66.4
+84.0
+77.0
+14.0
+80.6
+96.8
+82.3
+3.0
+RTAQ
+2.022
+70.2
+90.1
+77.1
+9.4
+79.3
+95.1
+81.9
+4.7
+Table 5: Choice of the 223 experts held at 3 bits on Qwen3.6-35B-A3B (LiveCodeBench v6), all under the same budget of
+2.022 bits. None: the 223 experts are allocated by the knapsack like the others. Paired: number of responses that terminate
+only with 𝒫versus only with the alternative set.
+Protected experts
+Acc. (%)
+Term. (%)
+Loops (%)
+Length
+Paired
+None
+69.7
+85.2
+14.0
+42.1K
+–
+𝒫(ours)
+70.2
+90.1
+9.4
+37.0K
+–
+Random
+68.4
+81.4
+17.8
+43.9K
+55 : 21
+Top by routing frequency
+68.7
+86.3
+13.0
+41.3K
+36 : 21
+Top by Fisher sensitivity
+66.4
+82.2
+16.0
+44.1K
+51 : 20
+Lower bit budgets.
+The benefit of protecting 𝒫grows as the budget shrinks (Table 6). At 1.63 bits, holding
+𝒫at 3 bits raises accuracy from 22.7% to 34.6% and termination from 28.2% to 37.4%, compared with a gain
+of 0.5 points at 2.02 bits. With 𝒫protected, accuracy among terminated responses stays at 78.2%, close to the
+2.02-bit level, whereas without protection it falls to 61.3%: at this budget, the experts that decide when to
+stop are themselves heavily quantized.
+I. Sensitivity to 𝜏and Stability of 𝒫
+We re-identify termination-aware experts on seven datasets that are disjoint from all evaluation benchmarks,
+covering code (APPS, CodeContests), math (MATH, NuminaMath), and science (ARC, OpenBookQA, Nemotron-
+Science). On every dataset, 81–99% of the selected experts belong to 𝒫(Table 7), so 𝒫reflects the model rather
+than the data used to identify it. Raising 𝜏pushes this fraction toward 1.0, which indicates that 𝜏controls how
+many experts are selected rather than which ones. Accuracy is also insensitive to the size and precision of the
+protected set. Lowering 𝜏enlarges 𝒫from 223 to 336 experts and gives 69.0% on LiveCodeBench (70.2%
+at 𝜏=0.8), and protecting a larger set of 471 experts at 3 or 4 bits gives 71.3% and 70.5%. We therefore use
+𝜏=0.8 with 3-bit protection.
+J. Entire Quantization Algorithm
+Our pipeline consists of three stages: (i) quantization-bank construction, (ii) termination-aware mixed-precision
+allocation, and (iii) codebook-constrained error correction. Only the routed-expert weights are quantized; all
+remaining model components stay in BF16. Algorithms 1–3 summarize the full procedure.
+J.1. Guarantees
+The pipeline combines exact sub-problems with local approximations and greedy procedures. Table 8 sum-
+marizes which statements are guaranteed by the corresponding optimization problem and which depend on
+approximations.
+22
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+Table 6: Protecting 𝒫at two bit budgets on Qwen3.6-35B-A3B (LiveCodeBench v6). Acc. | Term.: accuracy among responses
+that emit </think>.
+Bits
+𝒫at 3 bits
+Acc. (%)
+Term. (%)
+Acc. | Term. (%)
+Loops (%)
+Length
+2.02
+✓
+70.2
+90.1
+77.1
+9.4
+37.0K
+2.02
+×
+69.7
+85.2
+77.6
+14.0
+42.1K
+1.63
+✓
+34.6
+37.4
+78.2
+61.8
+71.3K
+1.63
+×
+22.7
+28.2
+61.3
+71.5
+77.1K
+Table 7: Termination-aware experts re-identified on seven datasets disjoint from all evaluation benchmarks (Qwen3.6-35B-
+A3B, BF16 trajectories). Selected and In 𝒫use 𝜏=0.8. The last four columns give the fraction of the selected experts that
+belong to 𝒫for each threshold 𝜏.
+Dataset
+Positions
+Selected
+In 𝒫
+𝜏=0.6
+0.7
+0.8
+0.9
+APPS
+71
+181
+160
+0.75
+0.79
+0.88
+0.99
+CodeContests
+51
+177
+157
+0.74
+0.81
+0.89
+0.93
+MATH
+89
+163
+157
+0.80
+0.87
+0.96
+1.00
+NuminaMath
+87
+164
+162
+0.83
+0.92
+0.99
+1.00
+ARC
+95
+177
+164
+0.81
+0.87
+0.93
+0.98
+OpenBookQA
+96
+214
+174
+0.72
+0.76
+0.81
+0.87
+Nemotron-Science
+364
+149
+146
+0.85
+0.93
+0.98
+1.00
+J.2. Bits per Weight
+Non-uniform quantization learns the levels, typically using 𝑘-means over the weight values (Han et al., 2016;
+Kim et al., 2024), thereby allocating more levels to regions with greater probability mass; ternary quantization
+(Li et al., 2016; Ma et al., 2024) is the case 𝐾= 3 with 𝑐= (−1, 0, +1) and a per-row scale. The codes require
+log2 𝐾bits per weight, and the two affine parameters, each stored in BF16, contribute a further 32/𝑝. Ignoring
+the negligible codebook overhead, the effective bitwidth of Equation (1) is therefore
+𝑏eff = log2 𝐾+ 32
+𝑝.
+(41)
+For an expert matrix using a 𝐾-level codebook, the discrete code requires a logical 𝑏𝐾= log2 𝐾bits per weight.
+For non-power-of-two 𝐾, we report this logical precision when describing the mixed-precision allocation. The
+physical packing can differ slightly; for example, five ternary weights can be packed into one byte, corresponding
+to 1.6 physical bits per weight.
+Each matrix also stores one BF16 offset and one BF16 scale for every output row. For a matrix with 𝑝
+input columns, this contributes 𝑏affine = 32/𝑝bits per weight: 32/2048 = 0.015625 for the fused gate/up
+projection (𝑝= 2048) and 32/512 = 0.0625 for the down projection (𝑝= 512). Because an expert contains
+twice as many weights in 𝑊𝑔𝑢as in 𝑊𝑑, the parameter-weighted affine overhead over a complete expert is
+𝑏expert
+affine = (2 · 0.015625 + 0.0625)/3 = 0.03125 bits per routed-expert weight.
+The per-matrix codebook contains only 𝐾BF16 scalars and is negligible relative to the matrix itself. The expert
+gain 𝛾𝑒is folded into the down-projection scale and therefore adds no separate runtime or storage term.
+Unless explicitly stated otherwise, the reported average bitwidth refers to the logical code precision
+¯𝑏= 1
+𝑁
+∑︁
+𝑙,𝑒
+log2 𝐾𝑙,𝑒,
+(42)
+averaged over the 𝑁equally sized routed experts. Including the row-affine overhead, a reported 2.000-bit
+allocation occupies approximately 2.000 + 0.03125 = 2.03125 bits per routed-expert weight. Similarly, for
+the outside-budget pinned allocation in Equation (36), whose logical average precision is ¯𝑏′ = 2.0218, the
+corresponding storage precision is approximately 2.0218 + 0.03125 = 2.05305 bits per routed-expert weight.
+23
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+Algorithm 1 Stage 1: Quantization-Bank Construction
+Require: BF16 routed-expert matrices and routed calibration inputs
+Ensure: Bank ℬ= {𝑞𝐾, 𝑐𝐾, 𝜇𝐾, 𝛼𝐾} for all candidate 𝐾
+1: for each expert matrix 𝑊∈{𝑊𝑒
+𝑔𝑢, 𝑊𝑒
+𝑑} do
+2:
+Compute the routed-input second moment 𝑆←∑︀
+𝑡𝑥𝑡𝑥⊤
+𝑡
+3:
+Row-normalize 𝑊using Equation (4)
+4:
+Construct the activation-weighted histogram using 𝑚𝑖𝑗= (𝛼(0)
+𝑖)2𝑆𝑗𝑗
+5:
+Run one exact 1-D dynamic program up to 𝐾max
+6:
+Recover and gauge-fix the codebook 𝑐𝐾for every candidate 𝐾
+7:
+for each candidate 𝐾do
+8:
+if 𝐾= 3 then
+9:
+Obtain ternary codes using Equations 17–20
+10:
+else
+11:
+Refine (𝑞, 𝜇, 𝛼) by Step-2 coordinate descent
+12:
+end if
+13:
+Refit (𝜇, 𝛼) using the full 𝑆via Equation (27)
+14:
+Store {𝑞𝐾, 𝑐𝐾, 𝜇𝐾, 𝛼𝐾} in ℬ
+15:
+end for
+16: end for
+17: return ℬ
+Algorithm 2 Stage 2: Termination-Aware Mixed-Precision Allocation
+Require: Quantization bank ℬ, calibration documents, routing traces, target bitwidth ¯𝑏, pin level 𝐾pin
+Ensure: Allocated level 𝐾𝑙,𝑒for every routed expert
+Collect BF16 block-output gradients 𝑔𝑡= 𝜕ℒ𝑟/𝜕ℎ𝑡
+for each layer 𝑙, expert 𝑒, and candidate level 𝐾do
+Decode the corresponding bank variant
+Compute 𝛿𝑡= 𝑤𝑡,𝑒(𝑓𝐾
+𝑒(𝑥𝑡) −𝑓𝑒(𝑥𝑡))
+Compute Fisher sensitivity 𝐶[𝑙, 𝑒, 𝐾] using Equation (33)
+Compute the optional Fisher-free output cost 𝐶out[𝑙, 𝑒, 𝐾]
+end for
+Identify the termination-expert set 𝒫using Equation (8)
+Pin 𝐾𝑙,𝑒←𝐾pin for all (𝑙, 𝑒) ∈𝒫
+Restrict all remaining experts to the trust region 𝒦𝑙,𝑒
+Solve the multiple-choice knapsack by Lagrangian bisection
+Fill any remaining discrete budget greedily by the largest cost reduction per added bit
+Use the Fisher-cost allocation; the held-out calibration NLL is used only to choose the trust region 𝒦𝑙,𝑒
+return {𝐾𝑙,𝑒}
+K. Acknowledgment
+We thank Yelim Lee for her assistance in preparing the figures for this paper.
+24
+
+
+RTAQ: Reasoning Termination-Aware Quantization for Mixture-of-Experts Architecture
+Algorithm 3 Stage 3: Codebook-Constrained Error Correction
+Require: Bank ℬand allocated level 𝐾𝑙,𝑒for each expert
+Ensure: Final packed mixed-precision routed experts
+for each routed expert 𝑒at its allocated level 𝐾do
+Construct and damp 𝐻𝑒
+𝑔𝑢= ∑︀
+𝑡𝑤2
+𝑡,𝑒𝑥𝑡𝑥⊤
+𝑡
+Reassign 𝑊𝑒
+𝑔𝑢codes within the fixed codebook using GPTQ/OBS feedback
+Refit (𝜇, 𝛼)𝑔𝑢using Equation (39)
+Compute corrected intermediate activations̃︀ℎ𝑡
+Construct and damp 𝐻𝑒
+𝑑= ∑︀
+𝑡𝑤2
+𝑡,𝑒̃︀ℎ𝑡̃︀ℎ⊤
+𝑡
+Reassign 𝑊𝑒
+𝑑codes within the fixed codebook
+Refit (𝜇, 𝛼)𝑑
+Fit the scalar output gain 𝛾𝑒using Equation (13)
+Fold 𝛾𝑒into the down-projection scale
+Verify that all reconstructed weights remain on the allocated codebook grid
+end for
+return final quantized routed experts
+Table 8: Exact and approximate components of the proposed pipeline.
+STEP
+STATEMENT
+STATUS
+Codebook
+For every 𝐾, the dynamic program returns the global minimum
+of the weighted one-dimensional 𝑘-means objective defined on
+the histogram.
+Exact (Lemma 1, Propo-
+sition 2)
+Step-2 codes
+Alternating code assignment and affine fitting never increases
+the unweighted row reconstruction error and terminates at a
+fixed point.
+Monotone descent
+Affine relocation / refit
+For fixed codes, the 𝑆- or 𝐻-weighted row reconstruction error
+is minimized over (𝜇, 𝛼).
+Exact convex 2 × 2 solve
+Sensitivity cost
+Equation (33) estimates the loss increase using a BF16-
+anchored second-order expansion and diagonal empirical-
+Fisher curvature.
+Approximate (A4–A6)
+Bit allocation
+For a fixed 𝜆, the Lagrangian allocation is optimal among allo-
+cations whose average bitwidth does not exceed the discrete
+bitwidth that it actually attains. Remaining budget slack is
+filled greedily.
+Proposition 1 + greedy
+slack
+Code reassignment
+At each processed column, OBS gives the minimum-curvature
+compensation subject to the current rounding decision; the
+full sweep is greedy over the column order and preserves the
+allocated codebook format.
+Exact per step; greedy
+globally
+Output gain
+For fixed corrected expert outputs, 𝛾𝑒minimizes the summed
+squared output mismatch with the BF16 expert.
+Exact
+scalar
+least
+squares
+25

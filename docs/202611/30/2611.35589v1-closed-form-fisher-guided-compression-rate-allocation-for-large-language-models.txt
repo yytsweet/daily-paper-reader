@@ -1,0 +1,4092 @@
+Closed-Form Fisher-Guided Compression-Rate Allocation for
+Large Language Models
+Hai-Long Nguyen1, Sebastiaan B.H.C. Hofstee2, Trung Thanh Nguyen3,
+Son Minh Nguyen4, Faizan Ahmed1, and Duc V. Le1
+1University of Twente, The Netherlands
+2Rosenxt, The Netherlands
+3Nagoya University, Japan
+4Huawei Technologies Ltd., Finland
+Abstract
+Most existing compression methods default to
+a uniform compression rate across all layers, ig-
+noring the strong heterogeneity of layer impor-
+tance in large models. Meanwhile, current al-
+location algorithms are divided into cheap-but-
+unjustified heuristics and principled-but-costly
+optimization methods. Thus, no method is both
+cheap to compute and mathematically tied to
+the task loss. In this paper, we propose closed-
+form compression-rate allocation grounded in
+the empirical Fisher information: a smooth fair
+rule (DIFWFair) and a knapsack formulation
+(DTFMW), computed from a single backward
+pass and provably near-optimal under a second-
+order approximation of the task loss. Applied
+on top of low-rank (SVD-based), sparsity, and
+quantization compressors on LLaMA-2 and
+LLaMA-3, the proposed allocation matches or
+beats uniform, searched (Bolaco), and gradient-
+proportional (FLRC) allocation at the same
+compression rate in all but one setting. Most
+notably, Fisher-guided mixed precision rescues
+3-bit quantization of LLaMA-3, where uni-
+form allocation collapses in both perplexity and
+reasoning (402 PPL, near-chance reasoning)
+while the HAWQ-style instantiation of our loss
+bound remains usable (19.3 PPL, +10.8 zero-
+shot points); at 4 bits it still restores near-dense
+perplexity (9.4 vs. 1497, +3.9 points).
+1
+Introduction
+State-of-the-art AI models deliver remarkable capa-
+bilities but typically contain billions of parameters,
+such as the LLaMA family with 7B to 405B pa-
+rameters (Touvron et al., 2023; Dubey et al., 2024),
+which makes them difficult to deploy on private or
+resource-constrained hardware; this gap between
+capability and local deployability motivates effi-
+cient model compression research.
+Existing compression methods for large Trans-
+former models fall into three main families, each
+built on a different compression primitive, that is,
+the basic operation applied to each weight ma-
+trix. Low-rank factorization decomposes weight
+matrices into products of smaller ones, from Fisher-
+Weighted SVD (FWSVD) (Hsu et al., 2022) and
+its numerically optimized variant TFWSVD (Hua
+et al., 2022) to activation-aware operators such
+as SVD-LLM (Wang et al., 2025b).
+Sparsity-
+based pruning removes weights by magnitude-
+or activation-based saliency (SparseGPT (Frantar
+and Alistarh, 2023), Wanda (Sun et al., 2024)) or
+deletes entire dimensions (SliceGPT (Ashkboos
+et al., 2024)). Post-training quantization lowers
+weight precision (GPTQ (Frantar et al., 2023),
+AWQ (Lin et al., 2024)). These compressors are
+highly engineered at the intra-layer level, deciding
+which singular directions, weights, or quantization
+grids to keep via Fisher weighting, whitening, or
+Hessian-based updates. At the inter-layer level,
+they assign a uniform compression rate to all lay-
+ers, ignoring the heterogeneity of layer importance.
+Recognizing this, a growing body of work al-
+locates per-layer rates non-uniformly, but existing
+allocators fall into two camps. On one side, cheap
+heuristics score layers with hand-crafted signals:
+activation-outlier ratios in OWL (Yin et al., 2024),
+zeroth-order global scores in ECoFLaP (Sung
+et al., 2024), and gradient-proportional ranks in
+FLRC (Lu et al., 2025); these run in minutes
+but offer no formal connection between the score
+and the task loss. On the other side, principled-
+but-costly methods optimize an explicit objec-
+tive: Bayesian search over per-projection ratios
+in Bolaco (Ji et al., 2024), gradient-trained trunca-
+tion in Dobi-SVD (Wang et al., 2025a), training-
+time rank adaptation by the TFWSVD authors’
+group (RankDyna (Hua et al., 2023); adaptive
+rank selection (Gao et al., 2024)), evolutionary
+discovery of allocation functions in DSA (Li
+et al., 2024), Hessian-trace integer programming
+in HAWQ (Dong et al., 2020; Yao et al., 2021),
+and closed-form surrogate optimization in MoD-
+arXiv:2611.35589v1  [cs.CL]  26 Nov 2026
+
+
+eGPT (Lin et al., 2025); these cost hours of search
+or training per model, or guarantee only surro-
+gate objectives disconnected from the end-task loss.
+Thus, no existing allocation is both cheap to com-
+pute and mathematically tied to the task loss.
+We close this gap with closed-form compression-
+rate allocation grounded in the empirical Fisher
+information: a smooth fair rule (DIFWFair) that as-
+signs each layer a ratio according to its share of
+task-loss curvature, and a knapsack formulation
+(DTFMW) that maximizes retained Fisher informa-
+tion under the global budget, where both are com-
+puted from a single backward pass and provably
+near-optimal under a second-order approximation
+of the task loss. The contributions of this study are
+as follows:
+• We propose two FI-guided allocation methods,
+a closed-form fair rule (DIFWFair) and a knap-
+sack (DTFMW), and prove a second-order
+loss bound that explains why the smooth rule
+is robust while the extremal knapsack needs
+structural regularization.
+• We show the allocator is base-agnostic: ap-
+plied on top of the identical base compres-
+sor at matched size, the closed-form Fisher
+rule matches or beats uniform, searched (Bo-
+laco), and proportional (FLRC) allocation in
+all but one setting across three base com-
+pressors, namely low-rank (SVD-LLM), spar-
+sity (Wanda), and quantization (GPTQ), on
+LLaMA-2-7B and LLaMA-3-8B, at the cost
+of a single backward pass.
+• We delimit when each allocation signal
+wins: external baselines (OWL, MoDeGPT)
+each specialize to their home primitive, the
+strongest quantization allocator is the HAWQ-
+style instantiation of our own bound, and
+the Fisher rule is the only signal that fails
+nowhere; a bound-driven sparsity experiment
+empirically confirms the validity region of the
+second-order theory. Controlled BERT/GLUE
+ablations map the three allocation regimes;
+headline comparisons carry paired multi-seed
+error bars.
+2
+Theoretical Analysis
+In this section, we characterize how much task
+performance degrades as a function of retained
+Fisher Information (FI) under layer-wise compres-
+sion, instantiated explicitly for low-rank truncation.
+We show that maximizing retained FI minimizes a
+second-order estimate of the task loss degradation
+(an upper bound up to a cubic remainder), state
+precisely when a scalar Fisher rule is optimal, and
+test that condition empirically — providing both
+the justification for and the limits of our FI-guided
+compression strategies.
+2.1
+Notation and Setup
+Consider
+a
+pre-trained
+Transformer
+model
+with
+L
+layers
+parameterized
+by
+θ∗
+=
+{W∗
+1, W∗
+2, . . . , W∗
+L}, where W∗
+ℓ
+∈
+Rmℓ×nℓ
+denotes the weight matrix of layer ℓ. Let L(θ)
+denote the task-specific loss function (e.g., cross-
+entropy) evaluated on a dataset D = {(xi, yi)}N
+i=1,
+and let pθ(y | x) denote the model’s predictive
+distribution.
+For a model trained to a local
+minimum, the gradient vanishes: ∇θL(θ∗) = 0.
+Given any compression scheme that replaces
+W∗
+ℓwith a compressed weight f
+Wℓ, whether by
+low-rank truncation, sparsification, or quantiza-
+tion, we define the layer-wise weight perturbation
+as δWℓ= f
+Wℓ−W∗
+ℓand the vectorized pertur-
+bation as δθ = [vec(δW1)⊤, . . . , vec(δWL)⊤]⊤.
+Throughout, δ denotes a finite change, not an in-
+finitesimal differential; all bounds below are stated
+in terms of δθ and hold for all three primitives, with
+low-rank structure entering only in Lemma 1.
+2.2
+Observed Fisher Information
+Fisher Information (FI) measures how sensitive a
+likelihood is to its parameters. Because the true
+data distribution is unknown, we work with the
+observed FI, the empirical average over a calibra-
+tion set D; writing the training loss as L(di; θ) =
+−log f(di; θ), it is the mean squared loss gradient:
+eIθ =
+1
+|D|
+|D|
+X
+i=1
+∂L(di; θ)
+∂θ
+2
+.
+(1)
+Parameters with larger loss gradients are more sen-
+sitive to perturbation, so eIθ is a practical, task-
+aware importance measure available from a single
+backward pass; it is the quantity our allocators con-
+sume (Section 3), previously used to guide pruning
+and bit assignment (Tu et al., 2016; Theis et al.,
+2018).
+The loss bound derived in the next section re-
+quires FI in matrix form and three approximations
+that make it computable, separable across layers,
+and expressible on the input side of each weight
+matrix. Collecting the per-sample score vectors
+
+
+∇θ log pθ∗(y | x) into their expected outer product
+gives the Fisher Information Matrix (FIM) F(θ∗)
+(Appendix A.1), whose diagonal is estimated by
+Equation (1).
+Under standard regularity condi-
+tions, and when the model is well-specified (i.e.,
+pθ is close to the true data distribution), the FIM
+is equivalent to the Hessian of the negative log-
+likelihood (Martens, 2020):
+F(θ∗) ≈H(θ∗) = ∇2
+θL(θ∗).
+(2)
+For layer-wise compression, we adopt the standard
+block-diagonal approximation of the FIM (Martens
+and Grosse, 2015; Singh and Alistarh, 2020), as-
+suming that cross-layer parameter interactions are
+negligible:
+F(θ∗) ≈diag (F1, F2, . . . , FL) ,
+(3)
+where Fℓdenotes the block of the FIM correspond-
+ing to the parameters of layer ℓ.
+Finally, for a linear map y = Wℓx each layer
+block factorizes in Kronecker form into an in-
+put second-moment factor Aℓ∈Rnℓ×nℓand an
+output-gradient factor Bℓ(K-FAC) (Martens and
+Grosse, 2015; Grosse and Martens, 2016). Follow-
+ing FWSVD’s row-sum simplification (Hsu et al.,
+2022), we absorb the output factor into a global
+scale, Bℓ∝I; the observed FI of Equation (1),
+aggregated over output rows, is then a diagonal
+estimate of Aℓup to that scale, which affects no
+allocation decision. Throughout, F1/2
+ℓ
+≜A1/2
+ℓ
+de-
+notes this nℓ× nℓinput-side factor, which makes
+every product δWℓF1/2
+ℓ
+below well-defined.
+2.3
+Loss Degradation Bound via
+Second-Order Taylor Expansion
+Theorem 1 (Fisher-Weighted Loss Degradation
+Bound). Let θ∗be a local minimum of L(θ) such
+that ∇θL(θ∗) = 0. Let eθ denote the compressed
+parameters obtained by replacing each layer’s
+weight matrix W∗
+ℓwith a compressed weight f
+Wℓ,
+produced by any compression primitive.
+Un-
+der Assumptions 1–4 of Appendix A.8 — treat-
+ing the Fisher–Hessian equivalence (2), the block-
+diagonal structure (3), and the input-side factoriza-
+tion of Section 2.2 as equalities — the increase in
+task loss satisfies:
+∆L ≜L(eθ) −L(θ∗)
+≤1
+2
+L
+X
+ℓ=1
+δWℓF1/2
+ℓ
+
+2
+F + O
+ ∥δθ∥3
+,
+(4)
+where ∥· ∥F denotes the Frobenius norm and
+F1/2
+ℓ
+is the input-side Fisher factor defined in Sec-
+tion 2.2.
+Proof in Appendix A.2. At second order, (4) is an
+equality; the inequality absorbs the cubic remainder
+(see Limitations and Appendix A.8).
+2.4
+Fisher-Guided Allocation for Any
+Primitive
+Theorem 1 bounds the damage of a given perturba-
+tion but does not yet choose rates. Let sℓ= mℓnℓ
+denote the size of layer ℓ, and write f
+Wℓ(r) for
+the weight the primitive returns when layer ℓis
+compressed to a kept fraction r ∈(0, 1] of its pa-
+rameter budget: a rank fraction for low-rank trun-
+cation, a weight density for pruning, or a relative
+bit-width for quantization. The resulting perturba-
+tion δWℓ(r) defines a distortion curve
+Dℓ(r) ≜
+δWℓ(r) F1/2
+ℓ
+
+2
+F ,
+(5)
+non-increasing in r with Dℓ(1) = 0. Writing rℓfor
+the rate assigned to layer ℓand combining (5) with
+Theorem 1, spending a global budget B amounts
+to
+min
+r1,...,rL
+L
+X
+ℓ=1
+Dℓ(rℓ)
+s.t.
+L
+X
+ℓ=1
+sℓrℓ≤B.
+(6)
+For discrete primitives each Dℓis a staircase; the
+propositions apply to its convex relaxation, and the
+greedy solver of Section 3 handles the discrete case
+directly.
+Proposition 1 (Optimal allocation for any primi-
+tive). If every Dℓis convex, differentiable and non-
+increasing on [0, 1], then a solution of (6) equalizes
+the marginal damage per parameter across layers:
+there exists λ ≥0 such that −D′
+ℓ(r∗
+ℓ)/sℓ= λ
+for every layer whose r∗
+ℓis interior (not pinned at
+r = 1 or at an imposed floor).
+Proposition 2 (Fisher sufficiency under distortion
+homogeneity). Suppose the layers share a dis-
+tortion shape, that is, Dℓ(r) = FIℓ· d(r) for a
+common strictly convex non-increasing d, where
+FIℓ= ∥W∗
+ℓF1/2
+ℓ
+∥2
+F is the layer’s total Fisher en-
+ergy. Then the optimal rates satisfy
+r∗
+ℓ= φ(FIℓ/sℓ)
+(7)
+for a single increasing function φ determined by d
+and the budget: the optimum depends on a layer
+only through its Fisher density.
+
+
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+(r)
+BERTbase (CoLA Fisher), 72 matrices
+attn.out
+key
+query
+value
+ffn.up
+ffn.down
+median
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+kept rank fraction r
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+(r)
+LLaMA-2-7B (WikiText Fisher), 224 matrices
+down
+gate
+up
+k
+o
+q
+v
+median
+Figure 1: Testing distortion homogeneity (Proposi-
+tion 2). Normalized retained-FI curves ρℓ(r) per target
+matrix (colored by projection type; black dashed: me-
+dian). Homogeneity holds approximately on BERTbase
+(left) but fails on LLaMA-2-7B (right); the Limitations
+section quantifies the spread and its consequences.
+Proofs in Appendices A.3 and A.4.
+Proposition 2 states precisely when a scalar
+Fisher rule can be optimal. DIFWFair (Section 3)
+is a closed-form rule of this monotone family, de-
+liberately keyed to the Fisher share pW rather than
+the density — trading exactness under homogene-
+ity for robustness when it fails — while DTFMW
+solves (6) directly from the measured spectra.
+Empirically, homogeneity roughly holds on
+BERTbase but fails on LLaMA-2-7B (Figure 1; con-
+sequences in Limitations), so at scale no scalar rule
+can reproduce the optimum of (6); this smooth-
+but-inexact versus exact-but-brittle tension orga-
+nizes Section 4. For low-rank truncation the dis-
+tortion is the sum of discarded Fisher-weighted
+singular values, and rank allocation becomes a frac-
+tional knapsack solved exactly by greedy selection
+(Proposition 3), which DTFMW implements (Sec-
+tion 3); the bound also extends to classification
+error (Theorem 2), with all statements, proofs, and
+assumptions in Appendix A.
+3
+Proposed Method
+We separate how each layer is compressed (the base
+compressor) from how much each layer is com-
+pressed (the ratio allocation). Given any layer-wise
+base compressor and a global compression target
+c, the proposed methods allocate per-layer budgets
+from a single diagonal Fisher estimate, obtained
+with one backward pass over calibration data. We
+propose two allocation methods. DIFWFair is a
+closed-form rule that assigns each layer a compres-
+sion ratio according to its share of the network’s
+total FI; the resulting allocation is smooth, keeping
+every ratio close to the global target. DTFMW
+maximizes the total retained FI under the param-
+eter budget by solving a knapsack problem over
+the Fisher-weighted singular-value spectrum; the
+resulting allocation is extremal, concentrating the
+budget on the most informative directions.
+Granularity. Both methods operate at two gran-
+ularities: layer, one ratio per weight matrix, and
+block, one shared ratio for all projections of a Trans-
+former block. Block granularity averages Fisher
+noise over the members of a block and caps the
+spread of per-layer ratios; as shown in Section 4, it
+is the more robust choice on large models.
+3.1
+Dynamic Inter-layer Fisher Information
+Weighted Compression (DIFWFair)
+Given a target global compression ratio c, DIFWFair
+assigns layer-specific ratios by computing each
+layer’s contribution to the total network FI. For
+each weight matrix W ∈Q (the set of all target
+matrices, W ∈Rm×n), we sum the observed FI
+over its entries, eIθW = P
+i,j eIθWij, and normal-
+ize by the network total eITotal = P
+W ′∈Q eIθW ′ to
+obtain the layer’s FI share:
+pW = eIθW / eITotal,
+X
+W∈Q
+pW = 1.
+(8)
+Each layer then receives the compression ratio
+cW = α(1 −pW ), where α is a scalar shared
+across all W ∈Q: a higher pW (i.e., higher layer
+importance) leads to a smaller compression ratio.
+Throughout, cW ≥1 denotes a layer’s compression
+ratio and its reciprocal yW = 1/cW ∈(0, 1] the
+layer’s kept fraction, so a larger cW means stronger
+compression. DIFWFair chooses α such that the
+average ratio across layers equals the global target
+c, by minimizing the loss:
+LFair(α) =
+
+c −1
+|Q|
+X
+W∈Q
+α(1 −pW )
+
+
+2
+. (9)
+Given that P
+W∈Q pW = 1 and 0 ≤pW ≤1, min-
+imizing Equation 9 yields the closed-form solution:
+α =
+c
+1 −
+1
+|Q|
+.
+(10)
+
+
+Although α itself is independent of pW , the re-
+sulting per-layer compression ratio α(1 −pW )
+still reflects the relative importance of each layer
+through its FI contribution. A size-weighted vari-
+ant (DIFWTotal), which matches the total parameter
+count exactly rather than the average ratio, is de-
+scribed in Appendix B; it performs on par with
+DIFWFair in our ablations.
+For a low-rank base compressor, the ratio
+cW = mW nW / (rW (mW + nW )) determines the
+retained rank:
+rW =
+mW nW
+cW (mW + nW ),
+(11)
+so each W is factored into mW ×rW and rW ×nW
+matrices.
+3.2
+Dynamic Total Fisher Information
+Maximizing Weighted Compression
+(DTFMW)
+While DIFWFair distributes the budget proportion-
+ally, DTFMW allocates it optimally with respect to
+the loss-degradation bound of Section 2, by maxi-
+mizing the total retained FI.
+Setup. For a layer W ∈RmW ×nW with a diago-
+nal Fisher estimate ˆFW over its input dimensions,
+FWSVD computes the SVD of the reweighted ma-
+trix W ˆF 1/2
+W , yielding Fisher-weighted singular val-
+ues σW,1 ≥σW,2 ≥· · · ≥0. By Lemma 1, retain-
+ing rank rW preserves the FI value
+VW (rW ) =
+rW
+X
+i=1
+σ2
+W,i,
+(12)
+and discards P
+i>rW σ2
+W,i, which directly upper-
+bounds the layer’s contribution to the task-loss in-
+crease.
+Problem. Retaining rank rW costs rW (mW +nW )
+parameters. With total size Stotal = P
+W mW nW
+and global target c, DTFMW solves:
+max
+{rW }
+X
+W∈Q
+VW (rW )
+(13)
+s.t.
+X
+W∈Q
+rW (mW + nW ) ≤Stotal
+c
+,
+rW ∈{rmin, . . . , min(mW , nW )}
+∀W ∈Q.
+This is exactly the allocation problem of Propo-
+sition 3, with the budget measured in parameters
+rather than ranks and with a rank floor rmin (dis-
+cussed below).
+Exact greedy solution. Raising rW from i −1 to i
+adds value σ2
+W,i at fixed cost mW + nW ; since the
+σ2
+W,i are non-increasing, every VW is concave and
+greedily buying the densest remaining increment is
+provably optimal for the continuous relaxation (a
+fractional knapsack (Korte and Vygen, 2012)), co-
+inciding with the top-K selection of Proposition 3;
+the integer-case gap is at most one increment per
+layer, negligible at LLM budgets. Algorithm 1
+(Appendix A) implements the greedy with a max-
+heap: with N = P
+W min(mW , nW ) candidate
+increments it runs in O(N log N) time, i.e., sec-
+onds even for billion-parameter models, since each
+spectrum is computed once per layer.
+Block granularity. At block granularity, all mem-
+bers of a Transformer block b share one kept frac-
+tion yb ∈(0, 1]. We precompute per-block value
+and cost curves
+Vb(y) =
+X
+W∈b
+VW (rW (y)) ,
+Cb(y) =
+X
+W∈b
+rW (y) (mW + nW ),
+(14)
+with rW (y) = ⌊y mW nW /(mW + nW )⌉, on a dis-
+crete grid of y, and run the same greedy over block-
+level increments ranked by ∆Vb/∆Cb. Sharing one
+fraction per block bounds the ratio spread inside
+each block; this is the variant used in our large-
+model experiments.
+Rank floor as structural regularization. The op-
+timum of Equation 13 is extremal: layers with a
+flat Fisher spectrum receive almost no rank. On
+billion-parameter models this “bang-bang” allo-
+cation can push individual layers into a regime
+where the second-order expansion behind The-
+orem 1 no longer holds (the fourth assumption
+in Appendix A.8), and the model collapses even
+though the predicted bound is small. The floor
+rmin (a minimum kept density for sparsity budgets)
+bounds each layer’s perturbation and restores sta-
+bility; block granularity acts in the same direction
+(studied in Section 4).
+Beyond low-rank budgets. Both allocators output
+a per-layer kept fraction yW = 1/cW that any bud-
+geted compressor can consume: a retained rank,
+a kept weight density, or an integer bit-width; for
+DTFMW under non-low-rank primitives, the spec-
+trum in Equation 12 is replaced by the primitive’s
+per-weight saliency curve, keeping the same greedy
+solver.
+
+
+Table 1: Allocation battle on the SVD-based compressor (SVD-LLM whitening operator), WikiText-2 PPL↓,
+mean ± std over 5 seeds (Fisher + calibration varied); all rows size-matched to within 2.5% (rank-rounding residual
+quantified in Appendix H). Cells: PPL ±std / 7-task zero-shot accuracy; best per column in bold by PPL; column
+headers give the parameters remaining at each kept ratio; “–” = zero-shot not evaluated for collapsed models.
+LLaMA-2, kept
+LLaMA-3, kept
+Allocation
+0.4 (2.9B)
+0.6 (4.1B)
+0.8 (5.4B)
+0.4 (3.8B)
+0.6 (5.2B)
+0.8 (6.6B)
+Baselines
+uniform
+81.52 ±2.10 / 30.2 16.05 ±0.15 / 35.2
+8.37 ±0.04 / 42.3 577.8 ±58.1 / 29.7 73.02 ±2.20 / 30.9 15.49 ±0.08 / 42.8
+Bolaco (Ji et al., 2024)
+87.59 ±1.52 / 30.4 17.88 ±0.14 / 35.3
+8.43 ±0.03 / 45.6 665.5 ±52.8 / 30.0 64.15 ±2.49 / 33.5 16.71 ±0.09 / 46.2
+FLRC (Lu et al., 2025)
+147.9 ±5.3 / 30.7 35.84 ±0.43 / 32.4
+15.23 ±0.12 / 37.0
+2239 ±216 / 30.3
+191.2 ±8.4 / 30.5 31.92 ±0.78 / 35.9
+BI (MoDeGPT) (Lin et al., 2025) 83.85 ±2.38 / 30.2 16.50 ±0.22 / 35.4
+8.46 ±0.04 / 43.0 582.2 ±59.9 / 29.8 71.03 ±2.61 / 31.7 15.49 ±0.09 / 43.5
+Ours (Fisher-guided)
+DIFWFair (L)
+78.51 ±2.57 / 30.4 15.77 ±0.17 / 35.4
+8.33 ±0.04 / 42.5 571.4 ±55.0 / 29.7 71.66 ±2.15 / 31.2 15.32 ±0.06 / 43.0
+DIFWFair (B)
+72.58 ±1.50 / 30.6 15.78 ±0.16 / 35.8
+8.46 ±0.06 / 42.6 553.7 ±48.4 / 29.7 71.34 ±2.13 / 30.8 15.33 ±0.13 / 43.1
+DTFMW (L)
+collapse (non-finite)
+6629 ±307 / –
+20200 ±11814 / –
+12063 ±4705 / –
+DTFMW (B)
+3602 ±354 / 29.5
+6245 ±2285 / 29.1 56.80 ±22.75 / 32.3
+1277 ±107 / 29.5 407.5 ±46.6 / 29.7 30.83 ±1.30 / 35.7
+4
+Experiments
+4.1
+Experimental Setup
+Models and base compressors.
+Our main
+experiments compress LLaMA-2-7B (Touvron
+et al., 2023) with three base compressors, one
+per primitive:
+whitening-based low-rank de-
+composition (SVD-LLM (Wang et al., 2025b)),
+one-shot activation-aware pruning (Wanda (Sun
+et al., 2024)), and post-training quantization
+(GPTQ (Frantar et al., 2023), per-layer integer
+bit-widths in [2, 8]). The full matrix is replicated
+on LLaMA-3-8B (Dubey et al., 2024). A fourth
+base compressor, FWSVD (Hsu et al., 2022) on
+BERTbase (Devlin et al., 2019), drives the con-
+trolled ablations of Section 4.3 (full tables in Ap-
+pendices D–F). All allocations are applied on top
+of the identical base compressor at matched pa-
+rameter count, so differences are attributable to the
+allocation alone; “kept” denotes the kept parameter
+fraction.
+Allocation baselines. We compare against (i) uni-
+form allocation, the default of all base compres-
+sors; (ii) Bolaco (Ji et al., 2024), Bayesian search
+over per-projection ratios (50 full-model evalua-
+tions), rescaled to our budget; and (iii) FLRC (Lu
+et al., 2025), a gradient-proportional rule; (iv)
+OWL (Yin et al., 2024) outlier ratios and (v) MoD-
+eGPT’s Block Influence (BI) (Lin et al., 2025);
+all are transplanted onto the identical base so that
+only the allocation differs. On Wanda and GPTQ
+we also report the bound-driven knapsack of The-
+orem 1 (Fisher trace × measured per-layer distor-
+tion; HAWQ-style for bits, BDS for sparsity).
+Metrics and protocol. For language models we
+report WikiText-2 (Merity et al., 2017) perplex-
+ity (PPL↓, sequence length 2048) and the aver-
+age accuracy over seven zero-shot commonsense-
+reasoning tasks (ZS↑, lm-evaluation-harness v0.4);
+ZS cells are 5-seed means where seeded, single-
+calibration otherwise. The Fisher estimate requires
+one backward pass over 128 WikiText-2 calibration
+sequences of length 2048; the allocation itself takes
+seconds. Allocation cost: on a single 48 GB GPU
+the Fisher pass takes minutes and is shared across
+all rates and primitives, whereas in our runs Bo-
+laco’s Bayesian search requires 50 compress-and-
+evaluate rounds (∼4.5 GPU-hours) and FLRC a full
+gradient-accumulation pass (∼1.5 GPU-hours); at
+matched parameter count the compressed architec-
+tures are identical across allocations, so inference
+runtime and memory do not depend on the alloca-
+tion method. Seed protocol: headline comparisons
+are repeated over five seeds (n = 5; n = 4 where
+marked) that vary both the Fisher estimate and the
+compression calibration; we report mean ± std
+and the paired per-seed difference ∆(DIFW −
+uniform), since both allocations share each seed’s
+calibration.
+4.2
+Allocator Battle on LLMs
+Results. Table 1 is the low-rank battle: eight al-
+locations on the identical SVD-based compressor
+at matched size. The closed-form Fisher pair is
+best in five of six columns — ahead of Bolaco’s
+50-round Bayesian search and every heuristic — at
+the cost of one backward pass; block granularity
+wins the aggressive rates, layer the mild ones, and
+Bolaco takes a single LLaMA-3 cell. LLaMA-3 is
+drastically more brittle to low-rank than LLaMA-2
+(kept 0.6: 71–73 vs. 16 PPL). Recovery preserves
+
+
+Table 2: Allocation battle on Wanda (sparsity), one-shot, WikiText-2 PPL↓, mean ± std over 5 seeds. Cells:
+PPL ±std / ZS; best per column in bold by PPL. DTFMW floored at 0.5·kept; BDS = the bound-driven knapsack of
+Finding (v), which tests the validity region of Theorem 1.
+LLaMA-2, kept
+LLaMA-3, kept
+Allocation
+0.4 (2.9B)
+0.6 (4.1B)
+0.8 (5.4B)
+0.4 (3.8B)
+0.6 (5.2B)
+0.8 (6.6B)
+Baselines
+uniform
+10.80 ±0.07 / 46.3
+6.07 ±0.01 / 54.5 5.59 ±0.00 / 55.8 28.46 ±0.20 / 44.8
+9.39 ±0.02 / 57.4
+8.31 ±0.01 / 60.0
+Bolaco (Ji et al., 2024)
+125.3 ±1.6 / 32.6 15.85 ±0.11 / 44.7 7.58 ±0.01 / 50.2 81.88 ±1.17 / 35.5 14.26 ±0.04 / 51.9
+9.88 ±0.02 / 56.8
+FLRC (Lu et al., 2025)
+58.29 ±0.83 / 33.0 13.30 ±0.03 / 41.8 8.48 ±0.01 / 48.2 455.9 ±25.4 / 30.4 42.79 ±0.11 / 42.1 13.26 ±0.01 / 52.6
+OWL (Yin et al., 2024)
+9.19 ±0.03 / 48.3
+6.10 ±0.01 / 54.6 5.59 ±0.00 / 55.3 22.70 ±0.15 / 47.2
+9.73 ±0.02 / 57.5
+8.39 ±0.00 / 60.1
+BI (MoDeGPT) (Lin et al., 2025)
+11.61 ±0.21 / 46.2
+6.11 ±0.00 / 54.4 5.59 ±0.00 / 55.5 30.02 ±0.15 / 44.6
+9.73 ±0.02 / 57.7
+8.36 ±0.01 / 59.7
+Ours (Fisher-guided)
+DIFWFair (L)
+10.51 ±0.10 / 46.7
+6.06 ±0.01 / 54.4 5.59 ±0.00 / 55.6 28.32 ±0.64 / 44.6
+9.38 ±0.00 / 57.3
+8.32 ±0.00 / 59.9
+DIFWFair (B)
+10.42 ±0.11 / 47.0
+6.10 ±0.01 / 54.3 5.60 ±0.00 / 55.4 28.60 ±0.40 / 44.6
+9.42 ±0.01 / 57.5
+8.32 ±0.01 / 59.8
+DTFMW (L, floored)
+158.2 ±7.5 / 30.4
+8.95 ±0.56 / 49.5 6.06 ±0.01 / 54.4
+184.7 ±5.6 / 31.4 15.91 ±0.18 / 50.6
+9.01 ±0.04 / 58.2
+DTFMW (B, floored)
+89.55 ±51.27 / 31.8
+6.81 ±0.09 / 52.8 5.59 ±0.00 / 55.5 57.97 ±2.16 / 35.4 10.82 ±0.12 / 53.9
+8.25 ±0.01 / 59.8
+BDS (bound-driven, ours)
+52.57 ±20.66 / 38.1
+6.89 ±0.13 / 51.6 5.60 ±0.01 / 54.9 65.71 ±3.10 / 38.5 10.16 ±0.02 / 56.4
+8.36 ±0.01 / 59.7
+the ranking: after SVD-LLM’s closed-form update
+DIFWFair (block) still leads (48.82 vs. 53.20 at kept
+0.4; Appendix Table 14).
+Table 2 moves the battle to sparsity, where the
+picture is regime-dependent: DIFWFair wins or
+ties the mild cells, but OWL’s outlier ratio owns
+the aggressive kept-0.4 cells (9.19 vs. 10.42 on
+LLaMA-2; 22.70 vs. 28.60 on LLaMA-3; outliers,
+not loss sensitivity, drive damage under heavy re-
+moval) while OWL falls below uniform at mild
+LLaMA-3 rates and Bolaco/FLRC trail everywhere
+(Findings (iv)–(v) analyze DTFMW and BDS).
+Table 3 completes the triad on quantization,
+where per-layer distortion is most heterogeneous
+(budget axis: average bits; 3-bit ≈kept 0.19, 4-bit
+≈0.25). The bound-driven knapsack — our Fisher
+trace times each layer’s measured quantization er-
+ror — is best in all four columns: on LLaMA-2 it
+beats every alternative (8.46 / 5.94); on LLaMA-3
+it rescues 3-bit outright (19.34 PPL and +10.8 zero-
+shot points vs. uniform’s collapse to 402 PPL at
+near-chance reasoning), and at 4-bit restores near-
+dense perplexity (9.38 vs. 1497, +3.9 points; this
+collapse is perplexity-dominant: uniform still rea-
+sons at 53.8); OWL does not transfer to bits at all.
+Paired per-seed statistics and seed-robust zero-
+shot versions of all headline cells (the LLaMA-3
+rescue is worth +10.8 reasoning points at 3-bit) are
+in Appendices G–H.
+4.3
+Controlled Ablations on BERT
+The BERT ablations isolate where allocation helps:
+FWSVD on BERTbase lets every allocation vari-
+ant be swept across the full compression range
+(tables in Appendix D). The sweep (Figure 2) ex-
+2
+4
+6
+8
+10
+compression rate c
+45
+50
+55
+60
+65
+70
+75
+80
+GLUE 4-task average
++13.7 (LP)
+uniform suffices
+smooth Fisher leads
+extremal knapsack dominates
+uniform
+DIFWFair (B)
+DTFMW (B)
+DTFMW-LP (B)
+Figure 2:
+The three allocation regimes on the
+BERTbase rate sweep (FWSVD base, four-task GLUE
+average after fine-tuning; full sweep in Table 5).
+poses three regimes: below 2× compression uni-
+form is near-lossless; from 2× to 3.65× Fisher-
+guided allocation leads modestly (+1.5 to +2.5;
+DIFWFair 79.5 vs. 78.1 at c ≈2, block DTFMW
+from c = 2.65); and from 4.65× to 9.65× the
+extremal knapsack family (DTFMW and its lin-
+ear relaxation DTFMW-LP) dominates by +9.0
+to +13.7 points, with DTFMW-LP still reaching
+54.9 vs. 44.1 at an extreme ∼11.5× budget. Layer-
+granularity DTFMW is unstable at every rate (an-
+ticipating Finding (iv)); a one-shot Wanda-BERT
+study replicates the block advantage under sparsity
+(Appendix E).
+4.4
+Findings
+(i) A closed-form Fisher rule beats searched and
+proportional allocation — and the win is seed-
+robust where compression bites. On the identical
+base at matched size, DIFWFair (at its better gran-
+
+
+Table 3: Allocation battle on GPTQ (quantization), per-layer mixed precision, WikiText-2 PPL↓, mean ± std
+over 5 seeds (n = 4 for the LLaMA-2 non-profile rows). Cells: PPL ±std / ZS; best per column in bold. “≡unif.” =
+provably identical integer bit maps on LLaMA-2 (GQA breaks the degeneracy on LLaMA-3); 2-bit breaks for every
+allocation and is omitted.
+LLaMA-2
+LLaMA-3
+Allocation
+3-bit
+4-bit
+3-bit
+4-bit
+Baselines
+uniform
+10.59 ±0.72 / 46.0
+6.10 ±0.02 / 53.8
+401.6 ±317.7 / 34.6
+1497 ±797 / 53.8
+Bolaco (Ji et al., 2024)
+123.8 ±94.5 / 42.2
+16.23 ±9.24 / 54.3
+352.6 ±143.6 / 40.6
+1508 ±784 / 49.7
+FLRC (Lu et al., 2025)
+42.83 ±2.69 / 50.0
+10.51 ±0.12 / 55.9
+803.4 ±65.2 / 30.0
+15.59 ±0.19 / 50.2
+OWL (Yin et al., 2024)
+10.84 ±0.79 / 45.7
+6.32 ±0.02 / 54.3
+551.7 ±422.2 / 33.3
+1540 ±895 / 51.9
+BI (MoDeGPT) (Lin et al., 2025)
+14.02 ±1.85 / 44.1
+6.18 ±0.03 / 53.3
+2411 ±1594 / 33.5
+25.33 ±6.93 / 56.6
+Ours (Fisher-guided)
+DIFWFair (L)
+≡unif.
+≡unif.
+171.8 ±117.8 / 41.9
+21.06 ±8.86 / 56.0
+DIFWFair (B)
+10.49 ±1.07 / 46.6
+6.08 ±0.03 / 53.7
+1065 ±1576 / 40.3
+13.02 ±8.11 / 56.4
+DTFMW (L)
+1585 ±1928 / 33.2
+79.83 ±60.60 / 38.8
+11681 ±8430 / 29.6
+1580 ±1421 / 31.0
+DTFMW (B)
+306.9 ±243.4 / 33.7
+7.43 ±0.50 / 54.9
+1332 ±867 / 32.0
+250.8 ±503.0 / 50.1
+HAWQ-style (bound-driven) (Dong et al., 2020)
+8.46 ±0.37 / 47.2
+5.94 ±0.09 / 53.9
+19.34 ±0.38 / 45.4
+9.38 ±0.06 / 57.7
+ularity) outperforms Bolaco’s search, FLRC, and
+uniform in all but one column (Table 1; Bolaco
+takes LLaMA-3 kept 0.6) at the cost of one back-
+ward pass; the paired protocol (Table 15) shows the
+advantage holds on every seed where compression
+bites.
+(ii) The value of allocation grows with compres-
+sion aggressiveness — and vanishes at satura-
+tion. On SVD-LLM the advantage over uniform
+grows from a tie at kept 0.8 to −8.9 PPL one-shot
+(−4.4 after the update; both seed-robust) at kept
+0.4, and the same pattern holds for Wanda and the
+BERT sweep; at near-lossless rates there is nothing
+to reallocate (Wanda 0.6/0.8: exact ties, Table 15).
+(iii) Block granularity is the robust choice where
+compression bites. At aggressive rates block beats
+layer on the seeded battles: SVD-LLM at kept 0.4
+(72.58 vs. 78.51) and Wanda at kept 0.4 (10.42
+vs. 10.51). On GPTQ, only block granularity can
+express the allocation on LLaMA-2 (the layer rule
+is provably identical to uniform under integer bits);
+GQA breaks this degeneracy on LLaMA-3, where
+block is the stronger 4-bit rescue (13.02 vs. 21.06).
+At mild rates layer edges block; one shared ratio
+per block averages Fisher noise and bounds ratio
+spread.
+(iv) The extremal knapsack family is the
+strongest allocator at small scale and high com-
+pression, but needs structural regularization at
+large scale. On BERT, the block-granularity knap-
+sack family dominates for c ≥2.65, peaking at
++13.7 points over uniform via the linear relaxation
+DTFMW-LP (Figure 2); on billion-parameter mod-
+els the unregularized extremal solution collapses
+under every primitive (Tables 1–3), exactly as the
+bound predicts: the bang-bang optimum leaves
+its validity region (Appendix A.8). The floor and
+block granularity of Section 3.2 restore stability but
+not the lead: floored DTFMW (B) swings ±51 PPL
+at LLaMA-2 Wanda 0.4, yet is the seed-robust best
+where the approximation holds (LLaMA-3 Wanda
+0.8: 8.25 ± 0.01).
+(v) Allocation signals specialize; the Fisher fam-
+ily is the only one that fails nowhere.
+Each
+modern baseline wins at most its home primitive
+(Tables 2–3): OWL owns aggressive sparsity but
+trails uniform in every GPTQ column, while the
+full second-order objective (Fisher trace × mea-
+sured distortion) is best in all four quantization
+columns — our Theorem 1 instantiated exactly,
+with DIFWFair as its distortion-agnostic simplifica-
+tion. A bound-driven sparsity experiment (BDS)
+delimits the boundary: the same bound-driven
+knapsack applied to sparsity fails (52.6 vs. 10.8
+PPL at LLaMA-2 kept 0.4, n = 5), because deep
+per-layer pruning leaves the quadratic validity re-
+gion while moderate bit-width perturbations do not.
+Practical rule: the knapsack for bits, OWL for ag-
+gressive sparsity, DIFWFair otherwise.
+5
+Conclusion
+We proposed FI-guided strategies that allocate
+layer-wise compression ratios from one backward
+pass and showed they are base-compressor ag-
+nostic: at matched size, DIFWFair beats uniform,
+
+
+searched, and proportional allocation across three
+base compressors, while DTFMW is strongest at
+small scale and high compression but needs struc-
+tural regularization at LLM scale.
+6
+Limitations
+While the proposed allocation improves on uniform
+and searched alternatives across three compression
+primitives on LLM backbones, several limitations
+remain.
+First, using FI as a guiding metric, though effec-
+tive, may not capture all forms of layer importance;
+future work could explore alternative signals for
+compression sensitivity.
+Second, the loss bound of Theorem 1 is a con-
+trolled second-order estimate rather than a strict
+one-sided bound: the Fisher–Hessian equivalence,
+the block-diagonal structure, and the input-side
+factorization are approximations without a defi-
+nite sign — dropping cross-layer blocks of a posi-
+tive semi-definite matrix does not by itself produce
+an upper bound — and the cubic remainder is ab-
+sorbed into the inequality. Appendix A.8 discusses
+when each step is accurate; empirically, the esti-
+mate predicts the relative ordering of allocations
+only within its validity region (Section 4).
+Third, the closed-form rule is provably optimal
+only under distortion homogeneity (Proposition 2),
+and this condition fails at scale.
+Figure 1 (Section 2.4) measures the condition on
+our two testbeds, using the Fisher-weighted spectra
+the allocators actually consume. On BERTbase the
+normalized retained-FI curves form a reasonably
+tight band (maximum vertical spread 0.70 overall,
+0.28 within a projection type), so the homogeneous
+regime is a fair approximation and the share-based
+closed form inherits most of the guarantee. On
+LLaMA-2-7B homogeneity fails outright (0.93 /
+0.66): the curves span nearly the full unit range,
+and the spread persists even within a single projec-
+tion type. In this regime no scalar rule — share- or
+density-based — can reproduce the optimum of the
+allocation problem; yet trusting the measured spec-
+tra exactly is precisely what makes the extremal
+solution fragile once the quadratic model degrades
+(Assumption 4, Appendix A.8). DIFWFair therefore
+trades exactness under homogeneity for robustness
+when it fails, and the experiments show where each
+side of that trade wins.
+Fourth, the proposed intra-layer approach relies
+on row-wise FI aggregation, which may impose
+structural constraints that limit flexibility, and be-
+cause the fair rule’s governing equation ignores the
+original layer’s size, it can over-compress a small
+layer; the rank floor mitigates but does not remove
+this risk.
+Finally, we evaluate on language models up to
+8B parameters; extending the allocation across
+modalities in vision-language models, where gra-
+dient scales differ between components, is left for
+future work.
+References
+Saleh Ashkboos, Maximilian L. Croci, Marcelo Gen-
+nari do Nascimento, Torsten Hoefler, and James
+Hensman. 2024. SliceGPT: Compress large language
+models by deleting rows and columns. In Proceed-
+ings of the 12th International Conference on Learn-
+ing Representations (ICLR).
+Richard H Byrd, Mary E Hribar, and Jorge Nocedal.
+1999. An interior point algorithm for large-scale non-
+linear programming. SIAM Journal on Optimization,
+9(4):877–900.
+Qingqing Cao, Harsh Trivedi, Aruna Balasubrama-
+nian, and Niranjan Balasubramanian. 2020.
+De-
+Former: Decomposing pre-trained transformers for
+faster question answering. In Proceedings of the 58th
+Annual Meeting of the Association for Computational
+Linguistics, pages 4487–4497. Association for Com-
+putational Linguistics.
+Daniel Cer, Mona Diab, Eneko Agirre, Iñigo Lopez-
+Gazpio, and Lucia Specia. 2017.
+SemEval-2017
+task 1: Semantic textual similarity multilingual and
+crosslingual focused evaluation. In Proceedings of
+the 11th International Workshop on Semantic Evalu-
+ation (SemEval-2017), pages 1–14. Association for
+Computational Linguistics.
+Hyunjin Choi,
+Judong Kim,
+Seongho Joe,
+and
+Youngjune Gwon. 2021. Evaluation of BERT and
+ALBERT sentence embedding performance on down-
+stream NLP tasks. In Proceedings of the 25th Inter-
+national Conference on Pattern Recognition (ICPR),
+pages 5482–5487. IEEE.
+Thomas M Cover and Joy A Thomas. 2006. Elements
+of Information Theory, 2nd edition. John Wiley &
+Sons.
+Jacob Devlin, Ming-Wei Chang, Kenton Lee, and
+Kristina Toutanova. 2019. BERT: Pre-training of
+deep bidirectional transformers for language under-
+standing. In Proceedings of the 2019 Conference of
+the North American Chapter of the Association for
+Computational Linguistics: Human Language Tech-
+nologies, Volume 1 (Long and Short Papers), pages
+4171–4186. Association for Computational Linguis-
+tics.
+
+
+Luc Devroye, László Györfi, and Gábor Lugosi. 1996. A
+Probabilistic Theory of Pattern Recognition. Stochas-
+tic Modelling and Applied Probability. Springer.
+William B. Dolan and Chris Brockett. 2005. Automati-
+cally constructing a corpus of sentential paraphrases.
+In Proceedings of the Third International Workshop
+on Paraphrasing (IWP2005).
+Zhen Dong, Zhewei Yao, Daiyaan Arfeen, Amir Gho-
+lami, Michael W. Mahoney, and Kurt Keutzer. 2020.
+HAWQ-V2: Hessian aware trace-weighted quanti-
+zation of neural networks. In Advances in Neural
+Information Processing Systems 33 (NeurIPS).
+Abhimanyu Dubey et al. 2024. The Llama 3 herd of
+models. arXiv preprint arXiv:2407.21783.
+Carl Eckart and Gale Young. 1936. The approximation
+of one matrix by another of lower rank. Psychome-
+trika, 1(3):211–218.
+Elias Frantar and Dan Alistarh. 2022. SPDY: Accurate
+pruning with speedup guarantees. In Proceedings
+of the 39th International Conference on Machine
+Learning (ICML), pages 6726–6743. PMLR.
+Elias Frantar and Dan Alistarh. 2023. SparseGPT: Mas-
+sive language models can be accurately pruned in
+one-shot. In Proceedings of the 40th International
+Conference on Machine Learning (ICML).
+Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and
+Dan Alistarh. 2023. GPTQ: Accurate post-training
+quantization for generative pre-trained transformers.
+In Proceedings of the 11th International Conference
+on Learning Representations (ICLR).
+Shangqian Gao, Ting Hua, Yen-Chang Hsu, Yilin Shen,
+and Hongxia Jin. 2024. Adaptive rank selections
+for low-rank approximation of language models. In
+Proceedings of the 2024 Conference of the North
+American Chapter of the Association for Computa-
+tional Linguistics: Human Language Technologies
+(Volume 1: Long Papers), pages 227–241. Associa-
+tion for Computational Linguistics.
+Roger Grosse and James Martens. 2016. A Kronecker-
+factored approximate Fisher matrix for convolution
+layers. In Proceedings of the 33rd International Con-
+ference on Machine Learning (ICML), pages 573–
+582. PMLR.
+Babak Hassibi and David G Stork. 1993. Optimal brain
+surgeon and general network pruning. In Proceed-
+ings of the IEEE International Conference on Neural
+Networks, pages 293–299. IEEE.
+Yen-Chang Hsu, Ting Hua, Sungen Chang, Qian Lou,
+Yilin Shen, and Hongxia Jin. 2022. Language model
+compression with weighted low-rank factorization.
+In Proceedings of the 10th International Conference
+on Learning Representations (ICLR).
+Ting Hua, Yen-Chang Hsu, Felicity Wang, Qian Lou,
+Yilin Shen, and Hongxia Jin. 2022. Numerical opti-
+mizations for weighted low-rank estimation on lan-
+guage models. In Proceedings of the 2022 Confer-
+ence on Empirical Methods in Natural Language
+Processing, pages 1404–1416. Association for Com-
+putational Linguistics.
+Ting Hua, Xiao Li, Shangqian Gao, Yen-Chang Hsu,
+Yilin Shen, and Hongxia Jin. 2023. Dynamic low-
+rank estimation for transformer-based language mod-
+els. In Findings of the Association for Computational
+Linguistics: EMNLP 2023, pages 9275–9287. Asso-
+ciation for Computational Linguistics.
+Yixin Ji, Yang Xiang, Juntao Li, Qingrong Xia, Zi Ye,
+Xinyu Duan, Zhefeng Wang, Kehai Chen, and Min
+Zhang. 2024. Adaptive feature-based low-rank com-
+pression of large language models via Bayesian op-
+timization. In Findings of the Association for Com-
+putational Linguistics: EMNLP 2024, pages 4152–
+4168. Association for Computational Linguistics.
+Xiaoqi Jiao, Yichun Yin, Lifeng Shang, Xin Jiang, Xiao
+Chen, Linlin Li, Fang Wang, and Qun Liu. 2020.
+TinyBERT: Distilling BERT for natural language un-
+derstanding. In Findings of the Association for Com-
+putational Linguistics: EMNLP 2020, pages 4163–
+4174. Association for Computational Linguistics.
+Ashish Khetan and Zohar S. Karnin. 2020. schuBERT:
+Optimizing elements of BERT. In Proceedings of the
+58th Annual Meeting of the Association for Compu-
+tational Linguistics, pages 2807–2818. Association
+for Computational Linguistics.
+Diederik P. Kingma and Jimmy Ba. 2015. Adam: A
+method for stochastic optimization. In Proceedings
+of the 3rd International Conference on Learning Rep-
+resentations (ICLR).
+Bernhard Korte and Jens Vygen. 2012. Combinatorial
+Optimization: Theory and Algorithms, 5th edition.
+Algorithms and Combinatorics. Springer.
+Solomon Kullback and Richard A Leibler. 1951. On
+information and sufficiency. The Annals of Mathe-
+matical Statistics, 22(1):79–86.
+Frederik Kunstner, Philipp Hennig, and Lukas Balles.
+2019. Limitations of the empirical Fisher approxima-
+tion for natural gradient descent. In Advances in Neu-
+ral Information Processing Systems 32 (NeurIPS).
+Eldar Kurtic, Daniel Campos, Tuan Nguyen, Elias Fran-
+tar, Mark Kurtz, Benjamin Fineran, Michael Goin,
+and Dan Alistarh. 2022. The optimal BERT surgeon:
+Scalable and accurate second-order pruning for large
+language models. In Proceedings of the 2022 Con-
+ference on Empirical Methods in Natural Language
+Processing, pages 4163–4181. Association for Com-
+putational Linguistics.
+Yann LeCun, John S Denker, and Sara A Solla. 1989.
+Optimal brain damage. In Advances in Neural In-
+formation Processing Systems 2 (NeurIPS), pages
+598–605.
+
+
+Lujun Li, Peijie Dong, Zhenheng Tang, Xiang Liu,
+Qiang Wang, Wenhan Luo, Wei Xue, Qifeng Liu,
+Xiaowen Chu, and Yike Guo. 2024. Discovering
+sparsity allocation for layer-wise pruning of large
+language models. In Advances in Neural Information
+Processing Systems 37 (NeurIPS).
+Chi-Heng Lin, Shangqian Gao, James Seale Smith, Ab-
+hishek Patel, Shikhar Tuli, Yilin Shen, Hongxia Jin,
+and Yen-Chang Hsu. 2025. MoDeGPT: Modular de-
+composition for large language model compression.
+In Proceedings of the 13th International Conference
+on Learning Representations (ICLR).
+Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-
+Ming Chen, Wei-Chen Wang, Guangxuan Xiao,
+Xingyu Dang, Chuang Gan, and Song Han. 2024.
+AWQ: Activation-aware weight quantization for on-
+device LLM compression and acceleration. In Pro-
+ceedings of Machine Learning and Systems (MLSys).
+Yu-Chen Lu, Chong-Yan Chen, Chi-Chih Chang, Yu-
+Fang Hu, and Kai-Chiang Wu. 2025. FLRC: Fine-
+grained low-rank compressor for efficient LLM in-
+ference. In Proceedings of the 2025 Conference on
+Empirical Methods in Natural Language Processing,
+pages 14945–14955. Association for Computational
+Linguistics.
+James Martens. 2020. New insights and perspectives
+on the natural gradient method. Journal of Machine
+Learning Research, 21(146):1–76.
+James Martens and Roger Grosse. 2015. Optimizing
+neural networks with Kronecker-factored approxi-
+mate curvature. In Proceedings of the 32nd Inter-
+national Conference on Machine Learning (ICML),
+pages 2408–2417. PMLR.
+Brian W Matthews. 1975.
+Comparison of the pre-
+dicted and observed secondary structure of T4 phage
+lysozyme. Biochimica et Biophysica Acta (BBA)-
+Protein Structure, 405(2):442–451.
+Stephen Merity, Caiming Xiong, James Bradbury, and
+Richard Socher. 2017. Pointer sentinel mixture mod-
+els. In Proceedings of the 5th International Confer-
+ence on Learning Representations (ICLR).
+Quora. 2012. First Quora dataset release: Question
+pairs.
+Pranav Rajpurkar, Jian Zhang, Konstantin Lopyrev, and
+Percy Liang. 2016. SQuAD: 100,000+ questions for
+machine comprehension of text. In Proceedings of
+the 2016 Conference on Empirical Methods in Nat-
+ural Language Processing, pages 2383–2392. The
+Association for Computational Linguistics.
+Victor Sanh, Lysandre Debut, Julien Chaumond, and
+Thomas Wolf. 2019. DistilBERT, a distilled version
+of BERT: smaller, faster, cheaper and lighter. arXiv
+preprint arXiv:1910.01108.
+Victor Sanh, Thomas Wolf, and Alexander Rush. 2020.
+Movement pruning: Adaptive sparsity by fine-tuning.
+In Advances in Neural Information Processing Sys-
+tems 33 (NeurIPS), pages 20378–20389.
+Oliver Sieberling, Denis Kuznedelev, Eldar Kurti´c, and
+Dan Alistarh. 2025. EvoPress: Accurate dynamic
+model compression via evolutionary search. In Pro-
+ceedings of the 42nd International Conference on
+Machine Learning (ICML), pages 55556–55590.
+Sidak Pal Singh and Dan Alistarh. 2020. WoodFisher:
+Efficient second-order approximation for neural net-
+work compression. In Advances in Neural Informa-
+tion Processing Systems 33 (NeurIPS), pages 18098–
+18109.
+Richard Socher, Alex Perelygin, Jean Wu, Jason
+Chuang, Christopher D Manning, Andrew Y Ng, and
+Christopher Potts. 2013. Recursive deep models for
+semantic compositionality over a sentiment treebank.
+In Proceedings of the 2013 Conference on Empiri-
+cal Methods in Natural Language Processing, pages
+1631–1642. Association for Computational Linguis-
+tics.
+Mingjie Sun, Zhuang Liu, Anna Bair, and J. Zico Kolter.
+2024. A simple and effective pruning approach for
+large language models. In Proceedings of the 12th In-
+ternational Conference on Learning Representations
+(ICLR).
+Yi-Lin Sung, Jaehong Yoon, and Mohit Bansal. 2024.
+ECoFLaP: Efficient coarse-to-fine layer-wise pruning
+for vision-language models. In Proceedings of the
+12th International Conference on Learning Represen-
+tations (ICLR).
+Lucas Theis, Iryna Korshunova, Alykhan Tejani, and
+Ferenc Huszár. 2018.
+Faster gaze prediction
+with dense networks and Fisher pruning.
+CoRR,
+abs/1801.05787.
+Tijmen
+Tieleman
+and
+Geoffrey
+Hinton.
+2012.
+Lecture 6.5 – RMSProp:
+Divide the gradient
+by a running average of its recent magnitude.
+http://www.cs.toronto.edu/~tijmen/csc321/
+slides/lecture_slides_lec6.pdf.
+Coursera
+Lecture Notes.
+Hugo Touvron et al. 2023. Llama 2: Open founda-
+tion and fine-tuned chat models.
+arXiv preprint
+arXiv:2307.09288.
+Alexandre B Tsybakov. 2009.
+Introduction to Non-
+parametric Estimation. Springer Series in Statistics.
+Springer.
+Ming Tu, Visar Berisha, Martin Woolf, Jae-sun Seo, and
+Yu Cao. 2016. Ranking the parameters of deep neural
+networks using the Fisher information. In Proceed-
+ings of the 2016 IEEE International Conference on
+Acoustics, Speech and Signal Processing (ICASSP),
+pages 2647–2651. IEEE.
+
+
+Alex Wang, Amanpreet Singh, Julian Michael, Felix
+Hill, Omer Levy, and Samuel R. Bowman. 2019.
+GLUE: A multi-task benchmark and analysis plat-
+form for natural language understanding. In Proceed-
+ings of the 7th International Conference on Learning
+Representations (ICLR). OpenReview.net.
+Naigang Wang, Chi-Chun Charlie Liu, Swagath
+Venkataramani,
+Sanchari Sen,
+Chia-Yu Chen,
+Kaoutar El Maghraoui, Vijayalakshmi Viji Srini-
+vasan, and Leland Chang. 2022.
+Deep compres-
+sion of pre-trained transformer models.
+In Ad-
+vances in Neural Information Processing Systems
+35 (NeurIPS), pages 14140–14154.
+Qinsi Wang, Jinghan Ke, Masayoshi Tomizuka, Kurt
+Keutzer, and Chenfeng Xu. 2025a. Dobi-SVD: Dif-
+ferentiable SVD for LLM compression and some
+new perspectives. In Proceedings of the 13th Inter-
+national Conference on Learning Representations
+(ICLR).
+Wenhui Wang, Hangbo Bao, Shaohan Huang, Li Dong,
+and Furu Wei. 2021. MiniLMv2: Multi-head self-
+attention relation distillation for compressing pre-
+trained transformers. In Findings of the Association
+for Computational Linguistics: ACL-IJCNLP 2021,
+pages 2140–2151. Association for Computational
+Linguistics.
+Xin Wang, Yu Zheng, Zhongwei Wan, and Mi Zhang.
+2025b. SVD-LLM: Truncation-aware singular value
+decomposition for large language model compres-
+sion. In Proceedings of the 13th International Con-
+ference on Learning Representations (ICLR).
+Alex Warstadt, Amanpreet Singh, and Samuel R Bow-
+man. 2019. Neural network acceptability judgments.
+Transactions of the Association for Computational
+Linguistics, 7:625–641.
+Adina Williams, Nikita Nangia, and Samuel R. Bow-
+man. 2018. A broad-coverage challenge corpus for
+sentence understanding through inference. In Pro-
+ceedings of the 2018 Conference of the North Amer-
+ican Chapter of the Association for Computational
+Linguistics: Human Language Technologies, Volume
+1 (Long Papers), pages 1112–1122. Association for
+Computational Linguistics.
+Svante Wold, Kim Esbensen, and Paul Geladi. 1987.
+Principal component analysis. Chemometrics and
+intelligent laboratory systems, 2(1-3):37–52.
+Zhewei Yao, Zhen Dong, Zhangcheng Zheng, Amir
+Gholami, Jiali Yu, Eric Tan, Leyuan Wang, Qijing
+Huang, Yida Wang, Michael W. Mahoney, and Kurt
+Keutzer. 2021. HAWQ-V3: Dyadic neural network
+quantization. In Proceedings of the 38th Interna-
+tional Conference on Machine Learning (ICML).
+Lu Yin, You Wu, Zhenyu Zhang, Cheng-Yu Hsieh,
+Yaqing Wang, Yiling Jia, Gen Li, Ajay Jaiswal,
+Mykola Pechenizkiy, Yi Liang, et al. 2024. Out-
+lier weighed layerwise sparsity (OWL): A missing
+secret sauce for pruning LLMs to high sparsity. In
+Proceedings of the 41st International Conference on
+Machine Learning (ICML).
+
+
+A
+Proofs and Extended Theoretical
+Analysis
+This section collects the proofs of the results stated
+in Section 2, together with the retained-FI form of
+the bound, its rank-budget optimality, the accuracy
+extension, and a discussion of assumptions.
+A.1
+The Fisher Information Matrix
+Writing s(x, y) = ∇θ log pθ∗(y | x) for the per-
+sample score vector, the Fisher Information Matrix
+used in Section 2.2 is
+F(θ∗) = E(x,y)∼D
+h
+s(x, y) s(x, y)⊤i
+,
+(15)
+whose diagonal is estimated on D by the observed
+FI of Equation (1).
+A.2
+Proof of Theorem 1
+Proof. We perform a second-order Taylor expan-
+sion of L around θ∗:
+L(eθ) = L(θ∗) + ∇θL(θ∗)⊤δθ
+|
+{z
+}
+= 0 (local minimum)
++ 1
+2δθ⊤H(θ∗) δθ + O
+ ∥δθ∥3
+.
+(16)
+Since θ∗is a local minimum, the first-order term
+vanishes. This is a standard assumption in the prun-
+ing literature, used in Optimal Brain Damage (Le-
+Cun et al., 1989) and Optimal Brain Surgeon (Has-
+sibi and Stork, 1993), and is well-justified for fine-
+tuned models.
+Applying the Fisher–Hessian equivalence (2),
+we obtain:
+∆L ≈1
+2 δθ⊤F(θ∗) δθ + O
+ ∥δθ∥3
+.
+(17)
+Under the block-diagonal approximation (3), the
+quadratic form decomposes across layers:
+δθ⊤F(θ∗) δθ =
+L
+X
+ℓ=1
+vec(δWℓ)⊤Fℓvec(δWℓ).
+(18)
+We now reduce each layer’s quadratic form to
+the input side. Under the Kronecker factorization
+of Section 2.2, the layer block is Fℓ≈Aℓ⊗Bℓ
+with Aℓthe input second-moment factor and Bℓthe
+output-gradient factor; using (A ⊗B) vec(X) =
+vec(BXA⊤) and the symmetry of both factors,
+vec(δWℓ)⊤(Aℓ⊗Bℓ) vec(δWℓ) =
+B1/2
+ℓ
+δWℓA1/2
+ℓ
+
+2
+F .
+(19)
+Taking the identity output factor Bℓ∝I (Assump-
+tion 3; FWSVD’s row-sum simplification, with the
+scale absorbed into Aℓ) gives
+vec(δWℓ)⊤Fℓvec(δWℓ) =
+δWℓF1/2
+ℓ
+
+2
+F ,
+(20)
+with F1/2
+ℓ
+= A1/2
+ℓ
+the nℓ× nℓinput-side factor.
+We note that without the identity-output-factor step,
+the correct expression is the two-sided form (19);
+the one-sided form is exactly the simplification
+that makes the input-side spectra of Definition 1
+computable. Combining (17), (18), and (20) yields
+the result.
+A.3
+Proof of Proposition 1
+Proof. Each Dℓextends continuously to r = 0
+with the finite value Dℓ(0) = FIℓ, so Problem (6)
+minimizes a separable convex objective over the
+compact convex set {r ∈[0, 1]L : P
+ℓsℓrℓ≤B}
+(or [rmin, 1]L when a floor is imposed); a mini-
+mizer therefore exists, and since all constraints are
+affine, the KKT conditions are both necessary and
+sufficient. Writing the Lagrangian P
+ℓDℓ(rℓ) +
+λ (P
+ℓsℓrℓ−B) with multiplier λ ≥0, station-
+arity in rℓgives D′
+ℓ(r∗
+ℓ) + λsℓ= 0 whenever r∗
+ℓ
+lies in the interior of (0, 1], that is, −D′
+ℓ(r∗
+ℓ)/sℓ=
+λ. Since each Dℓis non-increasing, −D′
+ℓ≥0
+and hence λ ≥0; the budget constraint is tight
+whenever the budget actually forces compression
+(B < P
+ℓsℓ) and at least one Dℓis strictly decreas-
+ing.
+A.4
+Proof of Proposition 2
+Proof. Substituting Dℓ= FIℓ· d into the station-
+arity condition of Proposition 1 yields FIℓd′(r∗
+ℓ) +
+λsℓ= 0, hence
+d′(r∗
+ℓ) = −λ sℓ
+FIℓ
+.
+(21)
+Because d is strictly convex, d′ is strictly in-
+creasing and therefore invertible,
+so r∗
+ℓ
+=
+(d′)−1(−λ sℓ/FIℓ).
+Writing uℓ= FIℓ/sℓand
+φ(u) = (d′)−1(−λ/u) gives (7). The map u 7→
+−λ/u is increasing for λ > 0 and (d′)−1 is increas-
+ing, so φ is increasing. The multiplier λ is deter-
+mined by the budget P
+ℓsℓr∗
+ℓ= B and is shared
+by all layers, so φ does not depend on ℓ.
+A.5
+Low-Rank Instantiation of the Bound
+For low-rank truncation, the Fisher-weighted norm
+of Theorem 1 reduces to the discarded Fisher-
+weighted singular values. Here Fisher-weighted
+
+
+SVD refers to the operation SVD(W∗
+ℓF1/2
+ℓ
+) that
+DTFMW ranks directions by, rather than to any par-
+ticular compressor. Throughout we assume Fℓ≻0,
+so that F−1/2
+ℓ
+exists and the truncation is recover-
+able in the original coordinates; in practice, zero
+Fisher entries are clamped to a small floor.
+Lemma 1 (Fisher-Weighted Reconstruction Error).
+Let W∗
+ℓhave the Fisher-weighted SVD W∗
+ℓF1/2
+ℓ
+=
+PRℓ
+i=1 eσi,ℓui,ℓv⊤
+i,ℓ, where eσ1,ℓ≥eσ2,ℓ≥· · · ≥
+eσRℓ,ℓ≥0 are the Fisher-weighted singular values
+and Rℓ= min(mℓ, nℓ). If f
+Wℓis the best rank-
+kℓapproximation under the Fisher-weighted norm,
+then:
+δWℓF1/2
+ℓ
+
+2
+F =
+Rℓ
+X
+i=kℓ+1
+eσ2
+i,ℓ.
+(22)
+Proof. By
+the
+Eckart–Young–Mirsky
+theo-
+rem (Eckart and Young, 1936), the optimal rank-kℓ
+approximation of W∗
+ℓF1/2
+ℓ
+in the Frobenius norm
+is obtained by retaining the top kℓsingular value
+components. The corresponding approximation
+f
+WℓF1/2
+ℓ
+= Pkℓ
+i=1 eσi,ℓui,ℓv⊤
+i,ℓyields a residual
+whose squared Frobenius norm equals the sum of
+the squared discarded singular values.
+Substituting Lemma 1 into Theorem 1, we ob-
+tain:
+Corollary 1 (Loss Bound in Terms of Discarded
+Fisher-Weighted Singular Values). Under the as-
+sumptions of Theorem 1, the increase in task loss
+satisfies:
+∆L ≤1
+2
+L
+X
+ℓ=1
+Rℓ
+X
+i=kℓ+1
+eσ2
+i,ℓ+ O
+ ∥δθ∥3
+.
+(23)
+For low-rank truncation the bound becomes
+concrete.
+Writing eσi,ℓfor the singular values
+of W∗
+ℓF1/2
+ℓ
+, the Fisher-weighted spectrum that
+DTFMW ranks directions by, the per-layer norm
+in Theorem 1 equals the sum of the discarded eσ2
+i,ℓ
+(Lemma 1 and Corollary 1, Appendix A.5). We
+now express that bound in terms of the fraction of
+retained Fisher Information.
+Definition 1 (Layer-wise Fisher Information and
+Retention Ratio). Let Rℓ= min(mℓ, nℓ) denote
+the full rank of layer ℓ(we reserve lowercase r
+for kept fractions). The total Fisher Information at
+layer ℓis defined as:
+FIℓ≜
+Rℓ
+X
+i=1
+eσ2
+i,ℓ=
+W∗
+ℓF1/2
+ℓ
+
+2
+F .
+(24)
+The retained Fisher Information after rank-kℓcom-
+pression is FIret
+ℓ
+= Pkℓ
+i=1 eσ2
+i,ℓ, and the FI retention
+ratio is:
+ρℓ≜FIret
+ℓ
+FIℓ
+=
+Pkℓ
+i=1 eσ2
+i,ℓ
+PRℓ
+i=1 eσ2
+i,ℓ
+∈[0, 1].
+(25)
+Using Definition 1, the discarded FI at layer ℓ
+equals (1−ρℓ)·FIℓ. Substituting into the low-rank
+form of the bound (Corollary 1):
+Corollary 2 (Loss Bound via FI Retention Ratio).
+∆L ≤1
+2
+L
+X
+ℓ=1
+(1 −ρℓ) · FIℓ+ O
+ ∥δθ∥3
+.
+(26)
+Interpretation. Equation (26) reveals that the task
+loss degradation is controlled by a weighted sum
+of the discarded FI fractions across layers, where
+each layer’s contribution is weighted by its total FI
+magnitude FIℓ. This provides a direct theoretical
+justification for our proposed layer-wise allocation
+strategies:
+• Layers with larger FIℓcontribute more heav-
+ily to the bound and should receive higher
+ranks (less compression), as even a small frac-
+tion of discarded FI results in a large absolute
+contribution.
+• For a fixed global rank budget K = PL
+ℓ=1 kℓ,
+the optimal allocation minimizes P
+ℓ(1 −
+ρℓ) · FIℓ, which is equivalent to maximizing
+P
+ℓρℓ· FIℓ(the total retained FI).
+A.6
+Optimality of FI-Guided Rank Allocation
+We now formalize the optimal rank allocation prob-
+lem and connect it to our proposed methods.
+Proposition 3 (Optimal Rank Allocation under
+Global Budget). Given a global rank budget K =
+PL
+ℓ=1 kℓand layer-wise FI spectra {eσi,ℓ}i,ℓ, the
+rank allocation {k∗
+ℓ}L
+ℓ=1 that minimizes the loss
+bound (23) is:
+{k∗
+1, . . . , k∗
+L} = arg min
+k1,...,kL≥0
+P
+ℓkℓ=K
+L
+X
+ℓ=1
+Rℓ
+X
+i=kℓ+1
+eσ2
+i,ℓ. (27)
+This is equivalent to selecting the top-K Fisher-
+weighted singular values across all layers, which
+corresponds to a global greedy allocation.
+Remark. The two methods proposed in Section 3
+sit at opposite ends of the design space that (27)
+defines. DTFMW solves (27) directly via the same
+
+
+greedy selection, with the budget measured in pa-
+rameters. DIFWFair is not an approximation of this
+extremal optimum but a smooth surrogate moti-
+vated by the monotonicity of Corollary 2: it moves
+every layer’s rate a bounded distance from uniform,
+in the direction the bound prescribes. Section 4
+shows this distinction is not cosmetic — the ex-
+tremal optimum is the stronger allocator exactly
+while the quadratic model remains valid (small
+models, moderate rates), and the smooth surro-
+gate is the robust one when it does not (billion-
+parameter models, aggressive rates).
+Proof.
+Proof. The objective in (27) can be rewritten as:
+L
+X
+ℓ=1
+Rℓ
+X
+i=kℓ+1
+eσ2
+i,ℓ=
+L
+X
+ℓ=1
+FIℓ
+| {z }
+constant
+−
+L
+X
+ℓ=1
+kℓ
+X
+i=1
+eσ2
+i,ℓ.
+(28)
+Since P
+ℓFIℓis constant with respect to {kℓ},
+minimizing (28) is equivalent to maximizing
+P
+ℓ
+Pkℓ
+i=1 eσ2
+i,ℓ. Because the Fisher-weighted singu-
+lar values within each layer are sorted in decreasing
+order, this is a fractional knapsack problem (Frantar
+and Alistarh, 2022): we assign rank by iteratively
+selecting the next-largest eσ2
+i,ℓacross all layers until
+the budget K is exhausted. The greedy solution
+is provably optimal for fractional knapsack (Korte
+and Vygen, 2012).
+A.7
+Accuracy Degradation Bound via KL
+Divergence
+We now extend the loss degradation bound to
+a bound on classification accuracy using the
+information-theoretic relationship between FI and
+KL divergence.
+Theorem 2 (FI–KL–Accuracy Degradation Chain).
+Let pθ∗(y | x) denote the output distribution of the
+original model and peθ(y | x) the output distribu-
+tion of the compressed model. Under the second-
+order local approximation and the block-diagonal
+Fisher assumption, the expected classification error
+degradation satisfies:
+Ex
+h
+|Perr(eθ; x) −Perr(θ∗; x)|
+i
+≤
+v
+u
+u
+t1
+4
+L
+X
+ℓ=1
+(1 −ρℓ) · FIℓ+ O
+
+∥δθ∥3/2
+,
+(29)
+where Perr(θ; x) = 1 −maxy pθ(y | x) is the per-
+sample misclassification probability.
+Proof in Appendix A.7.
+Interpretation. Theorem 2 establishes that maxi-
+mizing total retained FI minimizes an upper bound
+on classification accuracy degradation. This pro-
+vides a formal justification for both proposed allo-
+cation strategies: any allocation {kℓ} that increases
+P
+ℓρℓ· FIℓprovably tightens the accuracy bound.
+Moreover, the bound reveals a diminishing returns
+structure: because of the square root, doubling
+the discarded FI increases the accuracy bound by
+only a factor of
+√
+2, suggesting robustness to mod-
+erate compression. Two caveats scope the result.
+First, Perr is the model’s own confidence-based
+error; it tracks the true task error under the well-
+specification of Assumption 2 (and then with an
+additional factor of two via the standard argmax-
+switching argument). Second, the chain inherits the
+second-order caveats of Theorem 1, including the
+distinction between the model Fisher used in the
+KL expansion and the observed FI our allocators
+consume (Appendix A.7).
+Proof of Theorem 2.
+Proof. The proof proceeds in three steps.
+Step 1: Local FI–KL equivalence.
+By a
+second-order Taylor expansion of the KL diver-
+gence around θ∗(Kullback and Leibler, 1951;
+Cover and Thomas, 2006), for a small perturba-
+tion δθ = eθ −θ∗:
+DKL
+ pθ∗(· | x) ∥peθ(· | x)
+
+≈1
+2 δθ⊤Fx(θ∗) δθ,
+(30)
+where
+Fx(θ∗)
+=
+Ey∼pθ∗(·|x)
+
+∇θ log pθ∗(y | x) ∇θ log pθ∗(y | x)⊤
+is the per-sample Fisher matrix. Note that this is
+the model Fisher, with labels drawn from pθ∗; it
+coincides with the observed FI of Equation (1)
+that our allocators consume only under the
+well-specification of Assumption 2 (Kunstner et al.,
+2019).
+Taking expectation over x and applying the
+block-diagonal and input-side approximations of
+Section 2.2:
+Ex
+
+DKL
+ pθ∗∥peθ
+
+≈1
+2 δθ⊤F(θ∗) δθ
+= 1
+2
+L
+X
+ℓ=1
+(1 −ρℓ) · FIℓ,
+(31)
+where the last equality follows from Corollary 2.
+Step 2: Pinsker’s inequality. By Pinsker’s in-
+equality (Tsybakov, 2009), the total variation dis-
+tance between two distributions is bounded by the
+
+
+KL divergence:
+TV
+ pθ∗(· | x), peθ(· | x)
+
+≤
+r
+1
+2 DKL
+ pθ∗(· | x) ∥peθ(· | x)
+
+.
+(32)
+Step 3: TV–Error coupling. For any two dis-
+tributions P, Q over a discrete label space, the dif-
+ference in misclassification probabilities under the
+argmax decision rule is bounded by the total varia-
+tion distance (Devroye et al., 1996):
+|Perr(Q) −Perr(P)| ≤TV(P, Q).
+(33)
+Combining (31), (32), and (33), and applying
+Jensen’s inequality:
+Ex
+h
+|Perr(eθ; x) −Perr(θ∗; x)|
+i
+≤Ex
+"r
+1
+2 DKL
+ pθ∗∥peθ
+
+#
+≤
+r
+1
+2 Ex
+
+DKL
+ pθ∗∥peθ
+
+(34)
+≤
+v
+u
+u
+t1
+4
+L
+X
+ℓ=1
+(1 −ρℓ) · FIℓ,
+where (34) uses Jensen’s inequality (√· is concave).
+A.8
+Discussion of Assumptions
+We summarize the key assumptions underlying
+our theoretical results and discuss their validity.
+1. Local minimum assumption. We assume
+that the model is fine-tuned to a local mini-
+mum of L, so the gradient vanishes, and that
+L has bounded third derivatives in a neighbor-
+hood of θ∗, so the cubic remainder in the Tay-
+lor expansion is controlled. This is standard
+in the OBD/OBS pruning literature (LeCun
+et al., 1989; Hassibi and Stork, 1993) and is
+well-justified for fine-tuned BERT models.
+2. Fisher–Hessian equivalence.
+This holds
+exactly when the model is well-specified,
+and approximately when training loss is
+small (Martens, 2020; Kunstner et al., 2019).
+For well-trained BERT models on GLUE
+tasks, this is a reasonable assumption. We
+note that WoodFisher (Singh and Alistarh,
+2020) and the Optimal BERT Surgeon (Kurtic
+et al., 2022) successfully apply this equiva-
+lence in practice.
+Algorithm 1 DTFMW: greedy Fisher knapsack
+(layer level)
+Require: spectra {σ2
+W,i}W∈Q,
+budget B
+=
+Stotal/c, floor rmin
+1: rW
+←
+rmin
+for
+all
+W;
+s
+←
+P
+W rmin(mW + nW )
+2: H
+←
+max-heap
+of
+
+σ2
+W,rW +1/(mW + nW ), W
+
+over
+Q
+3: while H is not empty do
+4:
+pop the densest increment (·, W) from H
+5:
+if s + (mW + nW ) ≤B then
+6:
+rW ←rW + 1;
+s ←s + (mW + nW )
+7:
+if rW < min(mW , nW ) then
+8:
+push
+
+σ2
+W,rW +1/(mW + nW ), W
+
+onto H
+9:
+end if
+10:
+end if
+11: end while
+12: return ranks {rW }, i.e., cW =
+mW nW
+rW (mW +nW )
+3. Block-diagonal and Kronecker Fisher
+structure. Following KFAC (Martens and
+Grosse, 2015; Grosse and Martens, 2016), we
+assume cross-layer interactions are negligi-
+ble. Within a layer we additionally use the
+Kronecker factorization with an identity out-
+put factor (Section 2.2) — FWSVD’s row-
+sum simplification — which is what makes
+the input-side spectra of Definition 1 well-
+defined; the resulting importance estimates
+are accurate in practice (Hsu et al., 2022). We
+note that EvoPress (Sieberling et al., 2025)
+observed violations of error monotonicity (the
+assumption that total model error is the sum of
+layer-wise errors) in LLMs at high compres-
+sion ratios. However, for BERT-scale mod-
+els at moderate compression levels, the block-
+diagonal assumption and error monotonicity
+are well-supported empirically (Frantar and
+Alistarh, 2022).
+4. Second-order sufficiency. The Taylor ex-
+pansion truncation neglects third- and higher-
+order terms. This is valid when the pertur-
+bation δθ is small, i.e., when the compres-
+sion is moderate. For aggressive compression,
+higher-order effects may become significant;
+however, the second-order bound remains a
+useful approximation and correctly predicts
+
+
+the relative ordering of allocation strategies.
+A.9
+Greedy Implementation of DTFMW
+Algorithm 1 implements the greedy knapsack of
+Section 3.2 with a max-heap over per-layer rank
+increments, ranked by Fisher value per parameter;
+with N = P
+W min(mW , nW ) candidate incre-
+ments it runs in O(N log N) time.
+B
+Alternative Allocation Variants
+Besides DIFWFair and DTFMW (Section 3), we
+developed and evaluated four alternative allocation
+variants. They are competitive in specific regimes
+but are dominated overall by the two main methods;
+we summarize them here and report a controlled
+comparison in Table 4.
+B.1
+DIFWTotal
+DIFWTotal is the size-weighted counterpart of
+DIFWFair: instead of matching the average com-
+pression ratio, it matches the total parameter count
+exactly, accounting for the dimensions mW × nW
+of each weight matrix. It minimizes the loss:
+LTotal(α) =
+
+STotal
+c
+−
+X
+W∈Q
+mW × nW
+α(1 −pW )
+
+
+2
+,
+(35)
+where α is a shared scalar and STotal is the total
+number of parameters subject to compression, with
+the analytical solution:
+α =
+c
+STotal
+X
+W∈Q
+mW × nW
+1 −pW
+.
+(36)
+Per-layer
+ranks
+follow
+from
+Equation
+11.
+DIFWTotal performs on par with DIFWFair in our
+BERT ablations (e.g., a four-task average of 78.8
+vs. 79.5 at c ≈2) and never clearly above it, so we
+report DIFWFair in the main paper.
+B.2
+FPIFW
+Fixed Percentage Intra-layer Fisher-weighted Com-
+pression (FPIFW) retains, within each layer, the
+smallest number of Fisher-weighted spectral com-
+ponents whose cumulative FI reaches a fixed reten-
+tion threshold, so the per-layer compression ratio
+is inferred rather than assigned. Concretely, the
+row-summed FI vector ˜IWReduced, with ˜IWReducedi =
+P
+j eIθWi,j, is projected onto the right singular-
+vector space as ˜IWProjected = V ⊤DIAG(˜IWReduced) V ;
+the singular values are reweighted element-wise,
+ΣWeighted = Σ ⊙˜IWProjected; and the top-k compo-
+nents whose cumulative sum meets the threshold
+are retained. Because FPIFW offers no direct con-
+trol over the resulting global compression ratio,
+size-matched comparisons require model-specific
+tuning of the threshold, and its GLUE results trail
+the inter-layer methods (Table 8).
+B.3
+DTFMW-LP: The Linear Relaxation of
+DTFMW
+The precursor of the DTFMW knapsack replaces
+the true retained-FI value VW (rW ) of Equation 12
+with the linear proxy eIW /cW , i.e., it assumes each
+layer’s FI is retained in proportion to its kept frac-
+tion:
+min
+C
+L(C) = eITotal −
+X
+W∈Q
+eIW
+cW
+(37)
+s.t. cW ≥1
+∀W ∈Q,
+X
+W∈Q
+mW nW
+cW
+= Stotal
+c
+.
+In the kept-fraction variable yW = 1/cW , both
+the objective and the budget constraint are linear,
+so DTFMW-LP is a fractional knapsack solved
+exactly by spending the budget on layers in de-
+creasing order of the Fisher-per-parameter density
+eIW /(mW nW ); it is precisely the DTFMW ob-
+jective of Equation 13 with VW linearized. (An
+interior-point solver (Byrd et al., 1999) reaches the
+same optimum but is far slower.) Because a linear
+program on a box attains its optimum at a vertex,
+DTFMW-LP assigns almost every layer either its
+maximum or its minimum kept fraction; this bang-
+bang behavior is even more pronounced than in
+DTFMW, whose decaying spectra yield interior
+solutions.
+B.4
+DTFMW-MC
+DTFMW-MC solves the DTFMW-LP objective by
+Monte Carlo search instead of exactly: it samples
+candidate configurations C, enforces the budget
+through rescaling with a tolerance of c±0.3%, and
+keeps the best-scoring feasible sample (100,000
+samples in our experiments). Appendix C visu-
+alizes the sampled solution space. DTFMW-MC
+approaches, but does not reach, the exact LP opti-
+mum, and adds considerable cost.
+B.5
+DTFMW-pos
+DTFMW-pos augments DTFMW-LP with a depth
+prior g(d) = exp(−β d/(L −1)) with β = 1,
+
+
+Table 4: Allocation-variant comparison on BERTbase
+with the FWSVD base at c ≈2.02; average primary met-
+ric over seven GLUE tasks, after fine-tuning. DTFMW
+denotes the knapsack of Section 3.2; DTFMW-LP its
+linear relaxation. DTFMW (layer) fails (CoLA drops
+to 0) without block structure — the same fragility ob-
+served at the 7B scale.
+Variant
+7-task Avg
+DIFWFair
+82.7
+DTFMW (block)
+82.4
+DTFMW-LP (block)
+82.2
+DTFMW-pos (block)
+82.0
+DTFMW-pos (layer)
+81.9
+uniform
+81.9
+DTFMW-LP (layer)
+80.6
+DTFMW (layer)
+71.4
+which favors retaining earlier blocks. The prior
+rescues layer granularity (81.9 vs. 80.6 without
+it, Table 4) but is redundant at block granularity,
+where the block structure already regularizes the
+allocation.
+C
+Monte Carlo Sampling of Compression
+Configurations
+The feasible space of compression configurations
+for a given target compression ratio c is defined
+over |Q| dimensions, where each layer W ∈Q
+is assigned its own compression ratio cW . To bet-
+ter understand this space, we simulate a compres-
+sion scenario using Monte Carlo sampling over a
+synthetic set of 12 layers ˜W ∈˜Q. Each simu-
+lated layer ˜W has randomly sampled dimensions
+mW , nW ∈[1, 100], drawn uniformly. Addition-
+ally, each layer is assigned a simulated observed FI
+value ˜˜I ∈[0.1, 10.0], also sampled from a uniform
+distribution. For each simulation, a compression
+configuration ˜C = {˜cW }, with ˜cW ∈[1, 10], is
+sampled uniformly. A sample is considered accept-
+able if it results in a total compression ratio ˜c within
+±5% of the target c, where the total compression
+is defined as:
+˜c =
+X
+W∈Q
+˜mW × ˜nW
+˜cW · ˜Stotal
+,
+˜cW ∈˜C, ˜W ∈˜Q. (38)
+Since uniformly sampling ˜C often fails to yield
+configurations satisfying the constraint ˜c ≈c, we
+introduce a correction mechanism. After each sam-
+ple, if ˜c̸ = c, we rescale all ˜cW ∈˜C by a factor
+z = c
+˜c. If ˜c > c, the factor z < 1 increases the
+compression (reduces ranks), and if ˜c < c, then
+z > 1 relaxes compression (increases ranks).
+Figure 3: Principal Component Analysis projection of
+Monte Carlo sampled compression configurations, vi-
+sualizing compression ratios versus total information
+retention.
+This sampling procedure generates a large collec-
+tion of feasible compression configurations. To vi-
+sualize the structure of the solution space, we apply
+Principal Component Analysis (PCA) (Wold et al.,
+1987) to reduce the sampled high-dimensional vec-
+tors to two dimensions. Figure 3 illustrates the
+complexity of the compression landscape. The
+presence of numerous local optima makes it diffi-
+cult for standard optimizers such as Adam (Kingma
+and Ba, 2015) or RMSProp (Tieleman and Hinton,
+2012) to reliably find globally optimal solutions.
+This motivates our use of sampling-based strategies
+to both explore the space and guide the search to-
+ward solutions that preserve maximal information
+under a fixed compression ratio.
+D
+Compression-Rate Sweep on BERT
+Table 5 sweeps the global compression rate c
+from 1.63 to 10.65 on BERTbase with the FWSVD
+base (average primary metric over MRPC, STS-
+B, CoLA, and SST-2, after fine-tuning). Three
+regimes emerge, and the value of allocation grows
+with compression aggressiveness:
+• c < 2: uniform allocation is already near-
+lossless; there is nothing to reallocate.
+• c ≈2–3.65: DIFWFair and DTFMW (block)
+lead by +1.5 to +2.5 points.
+• c ≈4.65–9.65: block-granularity knapsack
+variants (DTFMW and DTFMW-LP) domi-
+nate by +9.0 to +13.7 points (peak at c = 7.65,
+reached by DTFMW-LP); at c = 10.65 a satu-
+ration floor (∼45) is reached, which DTFMW
+(block) still breaks by +4.5.
+Layer-granularity DTFMW variants are unstable
+at every rate, confirming that the extremal alloca-
+tion needs block structure. At an extreme ∼11.5×
+
+
+Table 5: Compression-rate sweep on BERTbase with the FWSVD base; average primary metric over MRPC/STS-
+B/CoLA/SST-2 after fine-tuning. L/B = layer/block granularity. DTFMW = knapsack (Section 3.2); DTFMW-LP =
+linear relaxation (Appendix B.3). The last column reports the margin of the best allocation over uniform.
+c
+Uniform
+DIFWFair (L)
+DIFWFair (B)
+DTFMW-LP (L)
+DTFMW-LP (B)
+DTFMW (L)
+DTFMW (B)
+best −unif.
+1.63
+80.8
+80.7
+80.4
+80.0
+80.7
+67.3
+79.8
++0.0
+2.02
+78.1
+79.5
+78.9
+77.5
+79.3
+63.5
+79.1
++1.5
+2.65
+73.0
+73.3
+74.3
+61.9
+74.8
+61.9
+75.2
++2.1
+3.65
+68.5
+69.2
+69.3
+43.8
+64.7
+44.9
+71.0
++2.5
+4.65
+58.2
+52.7
+58.1
+42.4
+62.5
+43.0
+67.3
++9.0
+5.65
+52.0
+45.4
+54.8
+44.6
+61.7
+51.7
+62.0
++10.0
+6.65
+48.3
+46.3
+48.1
+43.0
+61.2
+45.6
+58.1
++12.9
+7.65
+46.1
+48.4
+46.5
+43.4
+59.7
+45.5
+55.8
++13.7
+8.65
+46.0
+44.9
+46.7
+43.5
+53.1
+44.0
+56.7
++10.7
+9.65
+45.9
+45.3
+45.4
+43.2
+58.3
+44.3
+49.8
++12.4
+10.65
+45.3
+44.6
+45.1
+42.9
+44.3
+44.2
+49.8
++4.5
+Table 6: Extreme compression below 10M parameters on BERTbase (∼11.5×; word-embedding factorized
+ALBERT-style at rank 64, remaining budget at c ≈13.3). Four-task average and two representative tasks. CoLA
+collapses to 0 for every method at this rate. Takeaway: at the extreme, aggressive block allocation wins decisively
+(+10.8 average, driven by STS-B).
+Allocation
+4-task Avg
+STS-B (PCC)
+SST-2 (Acc)
+uniform
+44.1
+∼13
+–
+DTFMW-LP (block)
+54.9
+54.9
+83.6
+Table 7: Wanda sparsity on BERTbase (primary metric per task: CoLA MCC, MRPC F1, SST-2 accuracy, STS-B
+Pearson). DTFMW uses the per-weight saliency curve with a density floor. Dense fine-tuned baselines: CoLA 0.55,
+MRPC 0.87, SST-2 0.93, STS-B 0.88.
+One-shot (no fine-tuning)
+After fine-tuning (mask preserved)
+Task
+kept
+uniform
+DIFWF (L)
+DIFWF (B)
+DTFMW (L)
+DTFMW (B)
+uniform
+DIFWF (L)
+DIFWF (B)
+DTFMW (L)
+DTFMW (B)
+CoLA
+0.5
+0.533
+0.535
+0.539
+0.253
+0.546
+0.552
+0.545
+0.537
+0.516
+0.535
+CoLA
+0.3
+0.170
+0.151
+0.188
+0.024
+0.207
+0.472
+0.458
+0.467
+0.135
+0.478
+CoLA
+0.1
+0.000
+0.000
+0.000
+0.000
+0.000
+0.000
+0.000
+0.000
+0.000
+0.000
+MRPC
+0.5
+0.875
+0.880
+0.874
+0.584
+0.828
+0.873
+0.878
+0.878
+0.888
+0.878
+MRPC
+0.3
+0.007
+0.021
+0.035
+0.808
+0.000
+0.869
+0.865
+0.870
+0.827
+0.859
+MRPC
+0.1
+0.812
+0.812
+0.812
+0.812
+0.812
+0.812
+0.812
+0.812
+0.812
+0.812
+SST-2
+0.5
+0.917
+0.919
+0.920
+0.811
+0.922
+0.927
+0.922
+0.927
+0.919
+0.924
+SST-2
+0.3
+0.740
+0.761
+0.758
+0.743
+0.701
+0.914
+0.909
+0.912
+0.891
+0.912
+SST-2
+0.1
+0.509
+0.509
+0.509
+0.509
+0.509
+0.815
+0.818
+0.825
+0.821
+0.818
+STS-B
+0.5
+0.869
+0.868
+0.870
+0.843
+0.864
+0.881
+0.881
+0.880
+0.879
+0.881
+STS-B
+0.3
+0.642
+0.633
+0.667
+0.170
+0.697
+0.866
+0.866
+0.869
+0.858
+0.873
+STS-B
+0.1
+−0.053
+−0.057
+−0.060
+0.060
+−0.056
+0.106
+0.108
+0.106
+0.222
+0.141
+Avg
+0.5
+0.799
+0.800
+0.800
+0.623
+0.790
+0.808
+0.806
+0.805
+0.800
+0.805
+Avg
+0.3
+0.390
+0.392
+0.412
+0.436
+0.401
+0.780
+0.775
+0.779
+0.678
+0.780
+Avg
+0.1
+0.317
+0.316
+0.315
+0.345
+0.316
+0.433
+0.434
+0.436
+0.464
+0.443
+budget (below 10M parameters, with the word-
+embedding matrix factorized ALBERT-style at
+rank 64), DTFMW-LP (block) reaches a four-task
+average of 54.9 vs. 44.1 for uniform (+10.8), driven
+by STS-B (54.9 Pearson correlation vs. ∼13 for all
+alternatives); CoLA collapses to 0 for every method
+at this rate (Table 6).
+E
+Wanda Sparsity on BERT
+Table 7 applies the allocations to Wanda sparsity
+on BERTbase across four GLUE tasks and three
+kept fractions, one-shot and after mask-preserved
+fine-tuning. One-shot, block-granularity allocation
+beats uniform on most tasks at kept 0.5/0.3 (e.g.,
+STS-B at kept 0.3: DTFMW (block) 0.697 vs. uni-
+form 0.642), while DTFMW (layer) collapses —
+the same block-over-layer theme as in the low-rank
+experiments. Fine-tuning washes the gaps out on
+this small model: at kept 0.5/0.3 all allocations
+land within noise, consistent with allocation being
+a one-shot phenomenon at mild rates. At kept 0.1
+(90% sparsity) all methods collapse.
+F
+Additional Experimental Results
+F.1
+BERT Experimental Setup
+Language tasks and datasets.
+We evaluate
+the compression methods on the GLUE bench-
+mark (Wang et al., 2019), a widely used suite
+
+
+Input Embedding
+Linear
+Linear
+Linear
+Scaled Dot-Product Attention
+Add & Norm
+Concatenation
+Linear
+=
+"
+Feed Forward
+=
+"
+=
+"
+=
+"
+Linear
+=
+"
+Add & Norm
+Q
+K
+V
+FWSVD Baseline
+TFWSVD Baseline
+DIFWFair
+Dynamic Inter-Layer Fair Compression
+DIFWTotal
+Dynamic Inter-layer Total Compression
+FPIFW
+Fixed Intra-layer Compression
+DTFMW
+Fixed Extra-layer Compression
+DTFMWMC
+with Monte Carlo Sampling
+12 ×
+⨁
+Figure 4: Overview of the BERT experimental setup.
+Linear layers within the 12-layer Transformer encoder
+are subject to compression.
+for assessing pretrained language models under
+compression (Khetan and Karnin, 2020).
+Our
+evaluation covers seven tasks across three cate-
+gories: classification, similarity, and inference.
+The single-sentence classification tasks include
+CoLA (Warstadt et al., 2019) (evaluated us-
+ing Matthews correlation (Matthews, 1975)) and
+SST-2 (Socher et al., 2013) (accuracy).
+The
+sentence similarity and paraphrase tasks com-
+prise MRPC (Dolan and Brockett, 2005) and
+QQP (Quora, 2012) (both using F1 score), and
+STS-B (Cer et al., 2017) (evaluated using Pearson
+correlation). For natural language inference, we
+use MNLI (Williams et al., 2018) (accuracy, av-
+eraged over matched and mismatched sets) and
+QNLI (Rajpurkar et al., 2016) (accuracy).
+Base model and layers to compress. We use the
+standard 12-layer BERT (Devlin et al., 2019) as
+the base model. BERT is a widely adopted bench-
+mark for evaluating model compression due to its
+strong performance across diverse natural language
+tasks (Devlin et al., 2019; Choi et al., 2021) and
+its prevalence in prior compression studies (Khetan
+and Karnin, 2020; Wang et al., 2022; Sanh et al.,
+2020; Cao et al., 2020). All linear layers are sub-
+jected to low-rank compression using the allocation
+methods of Section 3 or the variants of Appendix B.
+Following Hsu et al. (2022), the embedding layer
+is left uncompressed for consistency with related
+work. As shown in Figure 4, compression is ap-
+plied to the query, key, value, and output projection
+layers in the attention mechanism, as well as the
+intermediate and output linear layers within each
+of the 12 Transformer encoder blocks; task-specific
+heads are not compressed.
+Training and compression setup. To establish an
+uncompressed performance baseline, we fine-tune
+the standard BERTbase (Devlin et al., 2019) without
+any compression. For each task, the model is fine-
+tuned for 3 epochs using a batch size of 32, a learn-
+ing rate of 2e-5, and a maximum sequence length of
+512 tokens. All GLUE tasks (Wang et al., 2019) are
+used to evaluate the compression strategies under
+the FWSVD (Hsu et al., 2022) and TFWSVD (Hua
+et al., 2022) frameworks, based on our implemen-
+tation. To enable a fair comparison, we adopt the
+same target total compression rate as in the original
+FWSVD configuration (Hsu et al., 2022). For the
+DTFMW-MC variant, the compression constraint
+is enforced via a Lagrangian penalty term; since
+this yields a soft constraint, the final compression
+ratio is allowed a tolerance of up to c ± 0.3%, us-
+ing the Adam optimizer (Kingma and Ba, 2015)
+(learning rate 0.01, 1000 steps) and 100,000 Monte
+Carlo samples (Appendix C).
+F.2
+GLUE Results at Compression Rate 1.63
+Table 8 reports the performance of the FI-guided
+allocation variants on the GLUE benchmark using
+BERTbase at a compression rate of 1.63. The un-
+compressed BERTbase model has 108.3M parame-
+ters and achieves a G-Avg of 84.25; the compressed
+models reduce the parameter count to 66.55M
+while maintaining competitive performance. Com-
+pared to the uniform-allocation FWSVD and
+TFWSVD baselines, DIFW yields superior per-
+formance: without fine-tuning, DIFWFair improves
+FWSVD from 41.17 to 42.96 and TFWSVD by
+4.50 points; with fine-tuning, DIFWFair reaches
+82.64, outperforming FWSVD + ft. at 82.34. Under
+the same compression rate, DIFWFair + ft. also out-
+performs knowledge-distillation-based compressed
+models including DistilBERT, MiniLMv2, and
+TinyBERT6. Tasks such as CoLA, MRPC, and
+STS-B exhibit high sensitivity to compression
+when fine-tuning is not applied; fine-tuning enables
+the compressed models to recover most of the lost
+performance.
+In addition to the pruning method utilizing SVD
+decomposition, there are several other language
+model compression techniques, such as knowledge
+distillation (e.g., MiniLMv2 (Wang et al., 2021),
+DistilBERT (Sanh et al., 2019)). Experiments have
+been conducted to evaluate the applicability of
+the proposed SVD–based methods on these com-
+
+
+Table 8: GLUE benchmark results using BERTbase model with compression rate of 1.63. G-Avg denotes the
+average performance across all tasks. “ft.” denotes the application of post-compression fine-tuning. A score of 0
+indicates complete task failure. The values in parentheses indicate the performance change compared to the base
+method. The best result is emphasized using bold. The results on GLUE benchmark of other compression method
+with same number of parameters including distilBERT (Sanh et al., 2019), miniLMv2 (Wang et al., 2021) and
+TinyBERT6 (Jiao et al., 2020) are also presented.
+Approach
+#Param
+CoLA
+MNLI
+MRPC
+QNLI
+QQP
+SST-2
+STS-B
+G-Avg
+(MCC)
+(Acc)
+(F1)
+(Acc)
+(F1)
+(Acc)
+(PCC)
+BERTbase (Devlin et al., 2019)
+108.3M
+56.00
+84.67
+89.04
+91.32
+87.36
+92.55
+88.31
+84.25
+distilBERT (Sanh et al., 2019)
+67.00M
+49.80
+82.20
+88.70
+89.30
+86.70
+90.40
+86.10
+81.90
+miniLMv2 (Wang et al., 2021)
+67.00M
+43.30
+84.00
+89.10
+90.60
+86.70
+91.40
+88.10
+81.90
+TinyBERT6 (Jiao et al., 2020)
+67.00M
+41.20
+83.90
+90.60
+90.60
+87.00
+92.10
+89.40
+82.10
+FWSVD-based methods
+FWSVD (Base) (Hsu et al., 2022)
+66.55M
+2.07
+49.12
+0.00
+49.46
+63.05
+81.07
+43.40
+41.17
+w DIFWFair
+66.55M
+6.15
+53.56
+0.00
+49.46
+65.07
+78.90
+47.59
+42.96 (+1.79)
+w DIFWTotal
+66.55M
+6.92
+53.54
+0.00
+49.50
+64.66
+80.85
+44.18
+42.81 (+1.64)
+w FPIFW
+66.55M
+0.00
+48.55
+0.00
+49.50
+55.97
+80.50
+0.00
+33.50 (−7.67)
+w DTFMW-LP
+66.55M
+12.90
+47.94
+0.71
+49.64
+62.97
+78.44
+24.60
+39.60 (−1.57)
+w DTFMW-MC
+66.55M
+0.00
+49.46
+0.00
+49.48
+50.48
+79.24
+13.08
+34.53 (−6.64)
+FWSVD + ft. (Base) (Hsu et al., 2022)
+66.55M
+48.67
+83.27
+89.19
+89.80
+87.56
+90.71
+87.21
+82.34
+w DIFWFair + ft.
+66.55M
+49.75
+83.45
+88.47
+90.13
+87.48
+91.97
+87.25
+82.64 (+0.30)
+w DIFWTotal + ft.
+66.55M
+48.34
+83.34
+88.19
+90.24
+87.46
+91.63
+87.23
+82.35 (+0.01)
+w FPIFW + ft.
+66.55M
+45.13
+83.14
+86.43
+90.13
+87.45
+91.86
+85.32
+81.35 (−0.99)
+w DTFMW-LP + ft.
+66.55M
+46.94
+83.12
+88.16
+90.15
+87.78
+90.94
+87.54
+82.09 (−0.25)
+w DTFMW-MC + ft.
+66.55M
+39.82
+82.66
+89.24
+89.05
+87.75
+90.37
+87.44
+80.90 (−1.44)
+TFWSVD-based methods
+TFWSVD (Base) (Hua et al., 2022)
+66.55M
+13.76
+45.16
+40.77
+49.48
+64.02
+82.00
+46.86
+48.86
+w DIFWFair
+66.55M
+20.55
+54.40
+55.00
+49.48
+62.96
+82.34
+48.82
+53.36 (+4.50)
+w DIFWTotal
+66.55M
+21.02
+54.63
+64.49
+49.83
+63.20
+83.49
+34.84
+53.07 (+4.21)
+w FPIFW
+66.55M
+0.00
+48.56
+0.00
+49.50
+55.97
+80.50
+0.00
+33.50 (−15.36)
+w DTFMW-LP
+66.55M
+20.79
+53.45
+20.89
+49.99
+65.97
+80.96
+36.60
+46.95 (−1.91)
+w DTFMW-MC
+66.55M
+3.99
+47.70
+1.42
+49.42
+62.19
+80.39
+9.62
+36.39 (−12.47)
+TFWSVD + ft. (Base) (Hua et al., 2022)
+66.55M
+46.80
+83.64
+89.27
+89.90
+87.50
+91.86
+86.98
+82.28
+w DIFWFair + ft.
+66.55M
+50.04
+82.95
+88.66
+90.46
+87.74
+90.60
+87.26
+82.53 (+0.25)
+w DIFWTotal + ft.
+66.55M
+50.06
+83.09
+87.30
+90.28
+87.57
+90.60
+87.37
+82.32 (+0.04)
+w FPIFW + ft.
+66.55M
+45.13
+83.14
+86.43
+90.13
+87.45
+91.86
+85.32
+81.35 (−0.93)
+w DTFMW-LP + ft.
+66.55M
+45.96
+83.09
+90.43
+90.06
+87.57
+90.02
+87.65
+82.11 (−0.17)
+w DTFMW-MC + ft.
+66.55M
+41.43
+83.01
+87.54
+89.20
+87.14
+90.37
+87.13
+80.83 (−1.45)
+pressed models. The experimental setup follows
+the same configuration as that used for the BERT
+model experiments.
+Tables 9 and 10 present the results of compress-
+ing DistilBERT and MiniLMv2, respectively. It be-
+comes evident that the proposed SVD-based meth-
+ods can be effectively applied to families of mod-
+els compressed using knowledge distillation tech-
+niques. Notably, DIFWFair and DIFWTotal, when
+applied to FWSVD and TFWSVD, achieved higher
+G-Avg scores than the baselines in 15 of 16 settings
+(the exception is FWSVD w DIFWFair on Distil-
+BERT without fine-tuning, −0.84). Furthermore,
+the successful application of SVD to already com-
+pressed models opens a new avenue for combining
+compression techniques to achieve the highest com-
+pression ratios while still retaining a reasonable
+level of accuracy.
+F.3
+Rank–Information Ablation on CoLA
+We analyze the behavior of the FI-guided alloca-
+tion under varying levels of retained rank and re-
+tained information. Figure 5 demonstrates that
+DIFWFair and DIFWTotal consistently outperform
+their respective baselines, FWSVD and TFWSVD,
+across nearly all compression levels: for the same
+average retained rank or retained information, the
+FI-guided variants achieve higher Matthews Cor-
+relation Coefficient (MCC) scores on CoLA. The
+performance gap is particularly significant at lower
+ranks, where the baseline methods tend to fail or
+degrade sharply, while the FI-guided variants main-
+tain reasonable accuracy.
+
+
+Table 9: GLUE benchmark results using DistilBERTbase model with compression rate 1.55. G-Avg denotes the
+average performance across all tasks. “ft.” denotes the application of post-compression fine-tuning. A score of 0
+indicates complete task failure. The best result is emphasized using bold.
+Approach
+#Param
+CoLA
+MNLI
+MRPC
+QNLI
+QQP
+SST-2
+STS-B
+G-Avg
+(MCC)
+(Acc)
+(F1)
+(Acc)
+(F1)
+(Acc)
+(PCC)
+DistilBERTbase (Sanh et al., 2019)
+67.00M
+56.00
+84.67
+89.04
+91.32
+87.36
+92.55
+88.31
+84.25
+FWSVD-based methods
+FWSVD (Base) (Hsu et al., 2022)
+43.30M
+10.24
+44.22
+75.23
+59.77
+68.55
+79.59
+64.82
+57.49
+w DIFWFair
+43.30M
+13.59
+41.82
+82.19
+62.99
+68.20
+79.01
+48.75
+56.65 (−0.84)
+w DIFWTotal
+43.30M
+14.98
+43.76
+82.26
+64.27
+70.97
+79.47
+56.84
+58.94 (+1.45)
+w FPIFW
+43.30M
+1.80
+42.53
+5.54
+50.58
+67.14
+79.36
+38.40
+40.76 (−16.73)
+w DTFMW-LP
+43.30M
+3.52
+44.18
+81.13
+55.98
+68.21
+79.70
+27.70
+51.49 (−6.00)
+w DTFMW-MC
+43.30M
+9.06
+38.83
+80.06
+66.32
+69.30
+80.96
+38.43
+50.33 (−7.16)
+FWSVD + ft. (Base) (Hsu et al., 2022)
+43.30M
+37.92
+81.18
+88.73
+87.83
+86.55
+89.33
+85.73
+79.61
+w DIFWFair + ft.
+43.30M
+40.82
+81.31
+87.52
+87.70
+86.49
+89.45
+86.21
+79.93 (+0.32)
+w DIFWTotal + ft.
+43.30M
+39.33
+81.28
+88.35
+87.68
+86.51
+90.25
+86.24
+79.95 (+0.34)
+w FPIFW + ft.
+43.30M
+36.89
+81.36
+86.51
+86.64
+86.63
+89.11
+86.58
+79.10 (−0.51)
+w DTFMW-LP + ft.
+43.30M
+33.92
+81.27
+84.91
+87.13
+86.34
+89.56
+84.30
+78.20 (−1.41)
+w DTFMW-MC + ft.
+43.30M
+34.62
+80.97
+86.21
+87.11
+86.56
+90.14
+85.52
+78.73 (−0.88)
+TFWSVD-based methods
+TFWSVD (Base) (Hua et al., 2022)
+43.30M
+12.24
+42.30
+80.67
+57.37
+63.67
+83.26
+14.13
+50.52
+w DIFWFair
+43.30M
+15.32
+39.79
+82.86
+68.41
+63.22
+81.54
+29.52
+54.38 (+3.86)
+w DIFWTotal
+43.30M
+16.90
+40.95
+82.33
+66.23
+66.61
+81.88
+44.38
+57.04 (+6.52)
+w FPIFW
+43.30M
+5.29
+43.38
+30.86
+61.54
+62.26
+81.77
+0.00
+40.73 (−9.79)
+w DTFMW-LP
+43.30M
+11.63
+42.84
+80.13
+66.30
+67.33
+79.82
+0.00
+49.72 (−0.80)
+w DTFMW-MC
+43.30M
+18.67
+43.85
+77.76
+60.26
+67.44
+81.54
+18.00
+52.50 (+1.98)
+TFWSVD + ft. (Base) (Hua et al., 2022)
+43.30M
+36.34
+80.14
+87.59
+86.66
+85.72
+89.56
+85.11
+78.73
+w DIFWFair + ft.
+43.30M
+37.97
+81.01
+87.65
+87.24
+86.71
+90.14
+85.70
+79.49 (+0.76)
+w DIFWTotal + ft.
+43.30M
+39.23
+81.01
+87.26
+86.89
+86.64
+89.56
+85.61
+79.46 (+0.73)
+w FPIFW + ft.
+43.30M
+34.84
+80.79
+86.47
+86.69
+86.60
+88.53
+85.49
+78.49 (−0.24)
+w DTFMW-LP + ft.
+43.30M
+34.71
+80.30
+84.43
+86.66
+86.24
+89.33
+83.70
+77.91 (−0.82)
+w DTFMW-MC + ft.
+43.30M
+36.53
+80.98
+87.06
+87.02
+86.46
+90.25
+84.96
+79.04 (+0.31)
+Table 10: GLUE benchmark results using MiniLM-v2 model with compression rate 1.35. G-Avg denotes the
+average performance across all tasks. “ft.” denotes the application of post-compression fine-tuning. A score of 0
+indicates complete task failure. The best result is emphasized using bold.
+Approach
+#Param
+CoLA
+MNLI
+MRPC
+QNLI
+QQP
+SST-2
+STS-B
+G-Avg
+(MCC)
+(Acc)
+(F1)
+(Acc)
+(F1)
+(Acc)
+(PCC)
+MiniLM-v2 (Wang et al., 2021)
+22.71M
+14.58
+79.25
+82.65
+87.42
+86.14
+89.11
+80.83
+74.28
+FWSVD-based methods
+FWSVD (Base) (Hsu et al., 2022)
+16.80M
+1.05
+42.01
+74.93
+49.61
+46.29
+72.29
+9.20
+42.20
+w DIFWFair
+16.80M
+0.00
+43.28
+74.60
+52.50
+51.76
+74.43
+12.30
+44.12 (+1.92)
+w DIFWTotal
+16.80M
+0.00
+39.31
+74.64
+54.88
+50.14
+71.22
+9.03
+42.75 (+0.75)
+w FPIFW
+16.80M
+2.00
+43.45
+2.13
+49.73
+42.27
+77.52
+7.16
+32.04 (−10.16)
+w DTFMW-LP
+16.80M
+0.00
+34.17
+81.46
+57.84
+3.85
+76.03
+0.00
+36.19 (−6.01)
+w DTFMW-MC
+16.80M
+5.59
+43.65
+42.93
+56.58
+54.96
+72.94
+21.73
+42.63 (+0.43)
+FWSVD + ft. (Base) (Hsu et al., 2022)
+16.80M
+11.25
+78.06
+81.32
+85.45
+84.30
+88.42
+76.92
+72.24
+w DIFWFair + ft.
+16.80M
+11.13
+79.15
+82.13
+86.40
+85.06
+88.65
+76.99
+72.79 (+0.55)
+w DIFWTotal + ft.
+16.80M
+12.82
+78.96
+82.20
+86.40
+85.16
+88.42
+77.58
+73.08 (+0.84)
+w FPIFW + ft.
+16.80M
+9.88
+79.00
+82.22
+85.70
+85.17
+87.96
+77.37
+72.47 (+0.23)
+w DTFMW-LP + ft.
+16.80M
+7.13
+78.20
+83.54
+85.70
+84.40
+87.61
+71.72
+71.19 (−1.05)
+w DTFMW-MC + ft.
+16.80M
+6.64
+78.53
+82.97
+84.70
+84.54
+87.27
+75.76
+71.49 (−0.75)
+TFWSVD-based methods
+TFWSVD (Base) (Hua et al., 2022)
+16.80M
+2.00
+41.45
+2.13
+49.73
+42.27
+75.52
+7.16
+31.47
+w DIFWFair
+16.80M
+0.00
+46.54
+80.00
+50.34
+39.50
+77.52
+16.60
+44.36 (+12.89)
+w DIFWTotal
+16.80M
+0.00
+44.28
+65.31
+50.17
+38.71
+77.29
+15.42
+41.60 (+10.13)
+w FPIFW
+16.80M
+0.00
+46.25
+22.91
+49.48
+42.62
+74.89
+0.00
+33.73 (+2.26)
+w DTFMW-LP
+16.80M
+0.00
+39.65
+81.58
+56.98
+5.88
+77.18
+4.41
+37.95 (−6.48)
+w DTFMW-MC
+16.80M
+0.00
+49.68
+36.96
+58.65
+46.08
+78.90
+23.49
+41.97 (+10.5)
+TFWSVD + ft. (Base) (Hua et al., 2022)
+16.80M
+4.88
+78.00
+81.22
+85.70
+85.17
+87.96
+77.37
+71.47
+w DIFWFair + ft.
+16.80M
+4.43
+78.75
+82.24
+86.09
+85.17
+89.56
+75.38
+71.66 (+0.19)
+w DIFWTotal + ft.
+16.80M
+5.22
+78.75
+83.20
+85.81
+85.16
+88.99
+75.46
+71.80 (+0.33)
+w FPIFW + ft.
+16.80M
+3.84
+78.77
+80.72
+85.48
+85.20
+88.99
+66.62
+69.95 (−1.52)
+w DTFMW-LP + ft.
+16.80M
+5.71
+77.71
+81.54
+85.19
+84.45
+88.88
+67.22
+70.10 (−1.37)
+w DTFMW-MC + ft.
+16.80M
+3.71
+78.38
+81.96
+84.42
+84.64
+88.42
+67.94
+69.92 (−1.55)
+
+
+(a) Comparison between FWSVD and FWSVD + DIFWFair.
+(b) Comparison between TFWSVD and TFWSVD + DIFWFair.
+(c) Comparison between FWSVD and FWSVD + DIFWTotal.
+(d) Comparison between TFWSVD and TFWSVD + DIFWTotal.
+Figure 5: Effect of average retained rank and retained information on Matthews Correlation Coefficient (MCC),
+evaluated on the CoLA task using BERTbase.
+Table 11: Wanda sparsity on LLaMA-3-8B, one-shot, per kept fraction. DTFMW floored at 0.5·kept. Takeaway:
+LLaMA-3 tolerates sparsity well (kept 0.6 near-dense); DIFW ≈uniform at every rate (seed-confirmed tie at 0.4),
+the floored DTFMW is best at kept 0.8 but degrades with aggressiveness, and the searched/proportional profiles
+degrade at every rate.
+Allocation
+kept 0.2
+kept 0.4
+kept 0.6
+kept 0.8
+uniform
+679.9 / 29.7
+28.55 / 44.6
+9.38 / 57.4
+8.30 / 60.0
+DIFWFair (layer)
+709.4 / 30.0
+28.90 / 44.6
+9.38 / 57.3
+8.31 / 59.9
+DIFWFair (block)
+659.4 / 29.9
+28.54 / 44.6
+9.42 / 57.5
+8.33 / 59.8
+DTFMW (layer, floored)
+2658 / 30.2
+178.3 / 31.4
+15.78 / 50.6
+9.00 / 58.2
+DTFMW (block, floored)
+2498 / 29.7
+58.03 / 35.4
+10.85 / 53.9
+8.25 / 59.8
+Bolaco (transplant)
+3940 / 29.9
+83.25 / 35.5
+14.20 / 51.9
+9.90 / 56.8
+FLRC (native)
+28333 / 29.6
+426.6 / 30.4
+42.95 / 42.1
+13.24 / 52.6
+G
+LLaMA-3-8B: Full Per-Rate Results
+Tables 11, 12, and 13 give the complete per-rate
+LLaMA-3 results (with zero-shot) behind the main-
+text battles (Tables 1–3). Cells: WikiText-2 PPL↓
+/ 7-task ZS↑, best PPL per column in bold; “–” =
+zero-shot not evaluated; dense PPL ≈8.0. Bolaco
+is an L2-type-ratio transplant; FLRC uses impor-
+tance recomputed natively from LLaMA-3 gradi-
+ents. These per-rate tables report single-calibration
+(seed 0) runs; the seeded means behind the head-
+line cells (Tables 1–3 and Appendix H) therefore
+differ, substantially so for GPTQ, where calibration
+variance is large.
+
+
+Table 12: Whitened low-rank (our SVD-LLM operator, whitening-only) on LLaMA-3-8B. Takeaway: LLaMA-
+3 is drastically more brittle to low-rank than LLaMA-2 (kept 0.6: 71–74 vs. ∼16 PPL); DIFWFair leads at 0.4 and
+0.8, Bolaco’s MLP-protective profile wins the 0.6 cell, and ZS confirms all kept ≤0.6 models are heavily damaged.
+Allocation
+kept 0.4
+kept 0.6
+kept 0.8
+uniform
+540.5 / 29.8
+74.38 / 31.0
+15.50 / 42.8
+DIFWFair (layer)
+538.4 / 29.7
+72.74 / 31.2
+15.29 / 43.0
+DIFWFair (block)
+536.6 / 29.8
+70.87 / 31.0
+15.30 / 43.1
+DTFMW (block)
+1141 / 29.5
+379.5 / 29.7
+30.89 / 35.7
+Bolaco (transplant)
+636.9 / 30.0
+60.97 / 33.5
+16.66 / 46.2
+FLRC (native)
+2019 / 30.3
+182.1 / 30.5
+30.87 / 35.9
+Table 13: GPTQ on LLaMA-3-8B, per-layer mixed precision. Unlike LLaMA-2, layer granularity is not degenerate
+(GQA skews per-projection Fisher shares enough to flip integer bits). Takeaway: uniform 4-bit collapses (seed-
+robust, Table 3) while Fisher mixed-precision stays near-dense; at 3-bit everything is damaged and DIFW (layer)
+degrades least.
+Allocation
+2-bit
+3-bit
+4-bit
+uniform
+4.4 × 105 / 30.1
+300.8 / 34.4
+1042.9 / 51.6
+DIFWFair (layer)
+—
+46.18 / 41.9
+13.81 / 56.0
+DIFWFair (block)
+—
+166.7 / 39.1
+9.30 / 56.4
+DTFMW (layer)
+—
+25652 / –
+1512 / –
+DTFMW (block)
+—
+800.6 / –
+1150 / –
+Bolaco (transplant)
+—
+298.6 / 40.6
+1340.6 / 49.7
+FLRC (native)
+—
+772.4 / 30.0
+15.28 / 50.2
+Table 14: SVD-LLM battle after recovery (LLaMA-2; PPL↓). “+ update” = SVD-LLM’s closed-form weight
+update (n = 4 seeds where marked, † = single seed). Cells: PPL / ZS as in Table 1; headers give remaining
+parameters. Takeaway: recovery does not wash out the allocation — DIFW leads before and after the update.
++ update, kept
+Allocation
+0.4 (2.9B)
+0.6 (4.1B)
+0.8 (5.4B)
+Baselines
+uniform
+53.20 ±1.17 / 30.3
+16.17 ±0.15 / 34.8
+8.79† / 42.1
+Bolaco (Ji et al., 2024)
+54.72† / 30.0
+18.32† / 35.7
+8.72† / 45.8
+FLRC (Lu et al., 2025)
+117.2† / 30.2
+34.45† / 32.3
+15.31† / 37.1
+Ours (Fisher-guided)
+DIFWFair (L)
+50.53† / 30.2
+15.74† / 34.9
+8.75† / 42.6
+DIFWFair (B)
+48.82 ±0.86 / 30.3
+15.90 ±0.21 / 35.2
+8.86† / 42.4
+DTFMW (L / B)
+collapse
+H
+Paired Seed Statistics and Zero-Shot
+Robustness
+This section collects the recovery battle (Ta-
+ble 14), the paired per-seed statistics behind every
+main-text comparison (Table 15), and the multi-
+seed zero-shot versions of the headline cells (Ta-
+ble 16). The seven zero-shot tasks are ARC-Easy,
+ARC-Challenge, HellaSwag, OpenBookQA, Wino-
+Grande, MathQA, and PIQA.
+Paired per-seed differences (with verdicts) and
+seed-robust zero-shot accuracy for the headline
+cells of the main-text battles.
+I
+Artifacts and Licenses
+All models, datasets, and codebases are used for
+their intended research purpose under their original
+research or open-source licenses: LLaMA-2 and
+LLaMA-3 under the Meta Llama community li-
+censes, and BERT, SVD-LLM, Wanda, GPTQ, the
+allocation baselines, and the lm-evaluation-harness
+under Apache-2.0 or MIT licenses; WikiText-2 and
+GLUE are standard public research corpora.
+J
+Computational Resources
+All LLM experiments ran on three NVIDIA L40
+GPUs (48 GB each); the BERT ablations used a sin-
+gle GPU. One compress-and-evaluate configuration
+
+
+Table 15: Seed robustness on LLaMA-2-7B and LLaMA-3-8B (n = 5 seeds varying Fisher + calibration unless
+marked n = 4; WikiText-2 PPL↓; paired ∆= DIFWFair (block) −uniform per seed). “all k” = DIFW wins on
+every seed. This table adds the paired per-seed statistics behind the main-text battles (Tables 1–3). Cells without
+seeds anywhere: Wanda kept 0.2 and GPTQ 2-bit (all-methods collapse). DIFW’s rank rounding keeps 1.5–2.5%
+more parameters than uniform on the low-rank base. Takeaway: DIFW’s advantage is seed-robust exactly where
+compression bites — the low-rank base on both backbones (with and without the closed-form update), aggressive
+sparsity on LLaMA-2, and above all LLaMA-3 quantization, where uniform’s perplexity collapses on every seed at
+4-bit — and vanishes into noise where the primitive saturates (mild rates) or where quantization noise dominates
+(GPTQ 3-bit).
+Cell
+uniform
+DIFWFair (block)
+paired ∆
+verdict
+LLaMA-2-7B
+SVD-LLM, kept 0.4 (whitening)
+81.52 ± 2.10
+72.58 ± 1.50
+−8.944 ± 0.882
+DIFW, all 5
+SVD-LLM, kept 0.4 (+ update, n = 4)
+53.20 ± 1.17
+48.82 ± 0.86
+−4.379 ± 0.429
+DIFW, all 4
+SVD-LLM, kept 0.6 (whitening)
+16.05 ± 0.15
+15.78 ± 0.16
+−0.273 ± 0.095
+DIFW, all 5
+SVD-LLM, kept 0.6 (+ update, n = 4)
+16.17 ± 0.15
+15.90 ± 0.21
+−0.272 ± 0.081
+DIFW, all 4
+SVD-LLM, kept 0.8 (whitening)
+8.37 ± 0.04
+8.46 ± 0.06
++0.092 ± 0.036
+uniform (marginal)
+Wanda, kept 0.4
+10.80 ± 0.07
+10.42 ± 0.11
+−0.387 ± 0.058
+DIFW, all 5
+Wanda, kept 0.6
+6.07 ± 0.01
+6.10 ± 0.01
++0.035 ± 0.008
+uniform (marginal)
+Wanda, kept 0.8
+5.59 ± 0.00
+5.60 ± 0.00
++0.015 ± 0.002
+tie
+GPTQ, 4-bit
+6.10 ± 0.02
+6.08 ± 0.03
+−0.020 ± 0.028
+tie
+GPTQ, 3-bit
+10.59 ± 0.72
+10.49 ± 1.07
+−0.100 ± 0.702
+tie (calib. noise)
+LLaMA-3-8B
+GPTQ, 4-bit
+1496.8 ± 797.1 (collapse)
+13.02 ± 8.11
+−1483.8 ± 793.9
+DIFW, all 5 (rescue)
+GPTQ, 3-bit
+401.6 ± 317.7
+1065.4 ± 1576.0
++663.7 ± 1440.7
+tie (both collapse)
+SVD-LLM, kept 0.4
+577.8 ± 58.1
+553.7 ± 48.4
+−24.03 ± 20.36
+DIFW, all 5
+SVD-LLM, kept 0.6
+73.02 ± 2.20
+71.34 ± 2.13
+−1.678 ± 1.119
+DIFW, all 5
+SVD-LLM, kept 0.8
+15.49 ± 0.08
+15.33 ± 0.13
+−0.154 ± 0.060
+DIFW, all 5
+Wanda, kept 0.4
+28.46 ± 0.20
+28.60 ± 0.40
++0.140 ± 0.232
+tie
+Wanda, kept 0.6
+9.39 ± 0.02
+9.42 ± 0.01
++0.034 ± 0.019
+uniform (marginal)
+Wanda, kept 0.8
+8.31 ± 0.01
+8.32 ± 0.01
++0.011 ± 0.012
+tie
+Table 16: Seed-robust zero-shot reasoning (7-task average accuracy↑, n = 5 seeds, mean ± std; same cells and
+protocol as the PPL tables; dense references: LLaMA-2 ≈59.6, LLaMA-3 ≈60.0). Takeaway: every PPL verdict
+carries over to reasoning accuracy — the quantization rescue is worth +10.8 points at LLaMA-3 3-bit and +3.9
+at 4-bit, OWL’s aggressive-sparsity win is +2.0/+2.4 points over uniform, and DIFW’s low-rank edge persists on
+LLaMA-2 — with seed noise of only ±0.1–1.1 points. In the collapsed low-rank regime (LLaMA-3 SVD) zero-shot
+cannot discriminate between allocations.
+Cell
+Model
+uniform
+DIFWFair (block)
+OWL
+HAWQ-style
+Wanda, kept 0.4
+L2
+46.3 ± 0.1
+47.0 ± 0.2
+48.3 ± 0.1
+—
+Wanda, kept 0.4
+L3
+44.8 ± 0.2
+44.6 ± 0.1
+47.2 ± 0.2
+—
+SVD-LLM, kept 0.4
+L2
+30.2 ± 0.2
+30.6 ± 0.4
+—
+—
+SVD-LLM, kept 0.6
+L2
+35.2 ± 0.2
+35.8 ± 0.2
+—
+—
+SVD-LLM, kept 0.4 / 0.6
+L3
+29.7 / 30.9
+29.7 / 30.8
+—
+—
+GPTQ, 3-bit
+L2
+46.0 ± 0.8
+46.6 ± 1.0
+—
+47.2 ± 1.1
+GPTQ, 4-bit
+L2
+53.8 ± 0.4
+53.7 ± 0.2
+—
+53.9 ± 0.2
+GPTQ, 3-bit
+L3
+34.6 ± 0.5
+40.3 ± 0.9
+—
+45.4 ± 1.1
+GPTQ, 4-bit
+L3
+53.8 ± 1.9
+56.4 ± 0.5
+—
+57.7 ± 0.2
+takes roughly 20–60 GPU-minutes depending on
+the base compressor and evaluation suite; the com-
+plete experimental program (the n = 5 multi-seed
+grid, the SOTA-baseline runs, and the multi-seed
+zero-shot suite) totals approximately 40 GPU-days.
+The proposed allocation itself is negligible in this
+budget: one backward pass over the calibration
+data plus seconds for the closed-form rule or the
+greedy knapsack.

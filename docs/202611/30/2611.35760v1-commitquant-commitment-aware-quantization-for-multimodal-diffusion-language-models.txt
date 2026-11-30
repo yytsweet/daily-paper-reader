@@ -1,0 +1,2732 @@
+CommitQuant: Commitment-Aware Quantization
+for Multimodal Diffusion Language Models
+Jaehyuk Yeon1
+Donghyun Lee2
+Zhuowei Li3
+Linghan Xu4,†
+Xi Xiao5
+Kyujin Shim6
+Taeho Hwang6
+Sungeun Hong7
+Youngeun Kim1,*
+1Korea University
+2University of Southern California
+3Rutgers University
+4Amazon
+5University of Alabama at Birmingham
+6SK hynix
+7Sungkyunkwan University
+ Project Page
+§ Code
+Abstract
+Multimodal diffusion language models (MDLMs) incur
+substantial inference costs from long visual contexts and
+iterative denoising. Low-bit quantization can reduce in-
+ference costs, but its errors can alter position–token de-
+cisions (i.e., commitments), thereby changing subsequent
+denoising states. Loss gradients used to estimate modal-
+ity sensitivity in autoregressive multimodal quantization
+are insufficient to guarantee the stability of these commit-
+ments. Our analysis shows that, within the same MDLM,
+visual-token features exhibit smaller loss-gradient magni-
+tudes but greater quantization-induced commitment dis-
+crepancy than textual-token features. This mismatch mo-
+tivates CommitQuant, a two-stage post-training quantiza-
+tion framework that targets full-precision (FP) commitment
+preservation. Our proposed method first calibrates decoder
+blocks using reconstruction weighted by modality-specific
+commitment discrepancies. To further align the predictions
+that drive commitments, we then jointly refine quantiza-
+tion parameters across blocks by minimizing KL diver-
+gence between FP and quantized token distributions at
+masked response positions under identical inputs. Across
+three MDLMs and seven benchmarks, CommitQuant out-
+performs evaluated W4A4 baselines on average, improving
+MMMU by up to 1.33 percentage points over FlatQuant and
+achieving a 1.73× generation speedup over FP for LLaDA-
+V-8B on an NVIDIA A100 GPU.
+1. Introduction
+Multimodal diffusion language models (MDLMs) gener-
+ate responses from visual and textual inputs through it-
+erative masked denoising [14, 41, 43]. Starting from a
+First author’s email: yeonjjhh@gmail.com
+*Corresponding author (email: youngeunkim@korea.ac.kr)
+†Work done outside of Amazon.
+Vision encoder
+Multi-modal 
+Diffusion LLM
+Vision
+gradient
+Text
+gradient
+Loss-gradient: Vision < Text
+Commitment discrepancy: Vision > Text
+Cross-Entropy loss
+Backprop
+Same tokens at the same positions?
+Vision 
+mean
+Text 
+mean
+Text 
+mean
+Vision 
+mean
+The bag
+is
+red
+Ground Truth
+Text tokenizer
+What color is the cushion 
+the cat is sitting on?
+Vision encoder
+Multi-modal 
+Diffusion LLM
+Text tokenizer
+What color is the cushion 
+the cat is sitting on?
+Full-Precision (FP)
+Quantization
+The cushion is
+red
+The [M]
+is
+red
+The [M]
+is
+blue
+(a) Prior work: Gradient-based 
+(b) Ours: Commitment-based 
+Figure
+1.
+Modality
+sensitivity
+under
+loss-gradient
+and
+commitment-based measures. Both panels use LaViDa-LLaDA-
+8B and the same 256 TextVQA image–question pairs. (a) Ground-
+truth cross-entropy at masked response positions yields larger
+mean gradient magnitudes for text-token features than for visual-
+token features. (b) Visual-token errors induce greater mean com-
+mitment discrepancy than text-token errors. Discrepancy measures
+disagreement with FP in selected positions and assigned tokens,
+with visual and text errors injected separately on the same FP de-
+coding states.
+masked output sequence, they predict tokens at masked
+positions and replace selected [MASK] tokens with these
+predictions at each step, progressively constructing the re-
+sponse. Although this process supports parallel token pre-
+diction with bidirectional context, large parameter counts
+1
+arXiv:2611.35760v1  [cs.AI]  26 Nov 2026
+
+
+
+	
+
+	
+	
+	
+LaViDa-8B
+MMMU
+SEED-I
+Text
+VQA
+POPE
+MMStar
+AI2D
+MME
+MMMU
+SEED-I
+Text
+VQA
+POPE
+MMStar
+AI2D
+MME
+LLaDA-V-8B
+Figure 2. Results on LaViDa-LLaDA-8B (left) and LLaDA-V-
+8B (right). Quantized methods use W4A4, with full precision (FP)
+shown as a reference. Each axis displays raw benchmark scores
+over an independent linear range; higher is better.
+and repeated decoder evaluations impose substantial mem-
+ory and computational costs [14, 15, 38]. Low-bit quan-
+tization offers a practical route to reducing model storage
+and enabling lower-precision computation [13, 44]. Despite
+progress in quantizing autoregressive vision-language mod-
+els [13, 33, 44, 50] and text-only diffusion language mod-
+els [3, 11, 17, 38], calibration strategies that account for
+modality-dependent quantization sensitivity during denois-
+ing remain underexplored in MDLM quantization.
+In MDLMs, visual and textual representations jointly
+guide which masked positions are selected and which to-
+kens are assigned to masked positions. We refer to each
+position–token decision as a commitment [29]. Quantiza-
+tion errors in visual or textual representations can change
+these commitments, thereby modifying the response context
+available to subsequent steps and potentially diverting gen-
+eration from the full-precision (FP) trajectory [9]. Our ob-
+jective is therefore to preserve FP commitments as closely
+as possible throughout denoising. For multimodal calibra-
+tion, this raises a central question: which modality’s repre-
+sentations require greater protection against quantization
+errors to preserve FP commitments?
+To answer this question, we assess how strongly quan-
+tization errors in each modality disrupt FP commitments,
+using their relative impact to guide reconstruction prior-
+ities. Prior work on multimodal quantization uses loss-
+gradient magnitudes to estimate modality sensitivities and
+incorporates these estimates into the reconstruction objec-
+tive during calibration [13]. We compare this gradient-
+based sensitivity [36, 39] with commitment discrepancy,
+which measures disagreement with FP in selected posi-
+tions and assigned tokens. In a pilot experiment on the
+TextVQA task [30], we compute cross-entropy gradients
+using ground-truth targets at masked answer positions
+(Fig. 1(a)) and evaluate commitment changes induced by
+injecting measured quantization errors into visual or tex-
+tual conditioning features (Fig. 1(b)). In LaViDa-LLaDA-
+8B [14], visual features exhibit smaller mean gradient mag-
+nitudes yet greater mean commitment discrepancy than tex-
+tual features.
+Motivated by these findings, we propose CommitQuant,
+a post-training quantization framework that aims to pre-
+serve FP commitments as closely as possible throughout de-
+noising. To reflect the partially masked input structure of de-
+noising, Response-Only Masked Calibration (ROMC) con-
+structs inputs for both calibration stages by masking only
+response tokens while keeping the image and prompt vis-
+ible. Since visual and textual conditioning errors can af-
+fect commitments differently, Modality-Aware Commitment
+Calibration (MAC) uses commitment discrepancy to de-
+termine their relative reconstruction priorities. Block-wise
+reconstruction can nevertheless leave differences in the fi-
+nal predictions that guide commitment decisions. To reduce
+these remaining differences, Masked-Token KL Refinement
+(MKR) aligns the quantized model’s prediction distributions
+with FP at masked positions.
+Our analysis in Section 3.4 further shows that commit-
+ment discrepancy captures quantization-induced changes
+in denoising decisions, even when loss-gradient magni-
+tudes are small. Evaluated on LLaDA-V-8B [43], LaViDa-
+LLaDA-8B, and LaViDa-Dream-7B [14], CommitQuant re-
+tains up to 99.86% of BF16 performance under 4-bit weight
+and activation quantization, with retention averaged across
+benchmarks for each model. Fig. 2 provides per-benchmark
+comparisons with FP and existing quantization methods on
+two representative MDLMs.
+In summary, our contributions are threefold: (1) We
+reveal that loss-gradient sensitivity and commitment dis-
+crepancy can yield contrasting modality rankings within
+the same MDLM, motivating calibration based on the im-
+pact of quantization errors on denoising decisions. (2) We
+propose CommitQuant, a two-stage post-training quanti-
+zation framework that combines Modality-Aware Com-
+mitment Calibration (MAC) and Masked-Token KL Re-
+finement (MKR), using response-only masked inputs con-
+structed by ROMC. (3) We evaluate CommitQuant on three
+MDLMs, demonstrating task performance retention relative
+to FP and practical generation speedups under W4A4 quan-
+tization, with ablations showing improved exact commit-
+ment agreement.
+2. Related Work
+2.1. Multimodal Diffusion Language Models
+Masked diffusion language models generate text through
+iterative masked-token recovery with bidirectional con-
+text [23, 26, 28]. LLaDA [24] and Dream [42] scale this
+paradigm through training from scratch and adapting au-
+toregressive language models, respectively. LaViDa [14],
+LLaDA-V [43], and Dimple [45] extend it to multimodal
+understanding, while UniDisc [32] and MMaDA [41] ex-
+plore unified diffusion frameworks for multimodal under-
+standing and generation. Recent efficiency improvements
+2
+
+
+(a) Response-Only Masked Calibration
+Image I
+Prompt u
+Response y
+…
+…
+Response masking
+Visual
+Prompt
+Response
+100%
+…
+…
+75%
+…
+…
+50%
+…
+…
+25%
+…
+…
+1 MASK
+…
+…
+[MASK]
+Visible response
+(b) Modality-Aware Commitment Calibration
+Commitment-based modality weighting
+Unperturbed FP
+𝐶𝐹
+Quantization-error injection
+FP + visual error
+FP + text error
+𝐶V
+𝐶T
+𝐷V
+𝐷T
+𝛼= 𝐷V
+𝐷T
+Relative
+reconstruction
+weight
+𝐷V, 𝐷T: Commitment discrepancy from 𝐶𝐹
+Block-wise weighted reconstruction
+ℎℓ
+FP block
+Q block
+𝑌V, 𝑌T
+෠𝑌V, ෠𝑌T
+…
+…
+ℒMAC = 𝛼𝑌V −෠𝑌V F
+2
++ 𝑌T −෠𝑌T F
+2
+Update 𝜽
+Calibrate quantization parameters block by block
+(c) Masked-Token KL Refinement
+Frozen FP teacher𝐹
+Student initialized (from MAC)
+Block 1
+Block L
+Head
+Block 1
+Block L
+Head
+…
+…
+𝑝𝑖
+𝐹
+𝑝𝑖
+𝑄
+ℒMKR = mean
+𝑖∈𝑀(𝑥) KL 𝑝𝑖
+𝐹‖ 𝑝𝑖
+𝑄
+Masked response positions only
+Jointly refine 𝜽across all decoder blocks
+hidden 
+state 
+Visual
+Text
+ROMC inputs x
+ROMC
+inputs x
+Figure 3. Overview of CommitQuant. (a) ROMC constructs calibration inputs at multiple response-masking levels while keeping the
+image and prompt visible. (b) Stage 1: MAC measures commitment discrepancies by injecting quantization errors separately into visual
+and textual prefix features on the same FP decoding states. Their ratio, α = DV /DT , determines the relative visual reconstruction weight
+for block-wise calibration. (c) Stage 2: MKR starts from the MAC-calibrated model and jointly refines quantization parameters across all
+decoder blocks by minimizing KL divergence between FP and quantized token distributions at masked response positions under identical
+inputs. Both stages optimize only quantization parameters while keeping pretrained model weights fixed.
+include prefix caching in LaViDa [14] and blockwise de-
+coding with cache reuse in DiffusionVL [47]. Sparse-
+LaViDa [15] further reduces computation by truncating
+redundant masked tokens. Despite these advances, long
+visual contexts and repeated decoder evaluations remain
+costly [14, 15]. We investigate low-bit quantization in this
+setting, where calibration must account for both multimodal
+conditioning and changing response states during masked
+decoding.
+2.2. Quantization
+Post-training quantization (PTQ) reduces model precision
+for efficient deployment. GPTQ [7] and AWQ [18] support
+weight-only quantization through error compensation and
+activation-guided scaling, respectively. Weight–activation
+methods use scaling, clipping, rotations, or learned transfor-
+mations to mitigate quantization errors [2, 21, 27, 31, 37].
+Modality-aware methods consider differences across token
+types. MBQ [13] balances visual and textual reconstruction
+errors using supervised-loss gradients. ImpQuant [50] es-
+timates token importance from textual attention and visual
+redundancy. FreeAct [20] learns separate activation trans-
+formations by modality or mask status.
+Diffusion-specific methods account for changing decod-
+ing states. Quant-dLLM [48] samples multiple masking lev-
+els, while DLLMQuant [38] incorporates temporal, mask,
+and confidence information. FAIR-Calib [9] protects frag-
+ile commitments using teacher-derived response-position
+weights. Fast-dVLM [34] integrates FP8 quantization in
+multimodal block-diffusion inference. Our method mea-
+sures changes in selected response positions and tokens
+under separate visual and textual quantization-error injec-
+tion. These measurements reflect the influence of condition-
+ing errors on decoding decisions, distinguishing them from
+MBQ’s loss-gradient weights and FAIR-Calib’s response-
+position priorities. This connects reconstruction priorities to
+commitment stability, aiming to preserve visual and textual
+grounding during low-bit generation.
+3. Methodology
+Notation.
+Let F denote the full-precision (FP) model and
+Qθ its quantized counterpart, where θ denotes the quanti-
+zation parameters to be calibrated (e.g., transformation ma-
+trices, diagonal scaling factors, and weight/activation clip-
+ping parameters). At denoising step t, the input state xt =
+(I, u, yt) consists of an image I, a prompt u, and a par-
+tially masked response yt, with masked response positions
+denoted by M(xt). The decoder predicts tokens and se-
+lects masked positions to unmask based on prediction con-
+fidence. Following SPOT [29], an individual commitment
+fixes a predicted token at a selected masked position. We
+represent all commitments made in one step as a commit-
+ment set of position–token pairs, denoted by CF
+t (xt) and
+CQθ
+t
+(xt) for the two models. Applying these commitments
+replaces the selected [MASK] tokens while leaving all other
+positions unchanged. Given the same current state, decod-
+ing rule, and schedule, identical commitment sets yield the
+same next response state, even when prediction distribu-
+tions differ. When both models start from the same initial
+state, equality of commitment sets at every step is therefore
+sufficient to preserve the FP response-state trajectory.
+Overview.
+As illustrated in Fig. 3, CommitQuant uses
+Response-Only Masked Calibration (ROMC) to construct
+masked calibration inputs by masking response tokens
+3
+
+
+Table 1. Modality weighting for transformer-block reconstruc-
+tion under W4A4 quantization. Scores are in percentages, with
+percentage-point changes from the unweighted MSE baseline in
+parentheses.
+Modality weighting
+W4A4
+MMMU
+AI2D
+Baseline
+42.89
+69.53
+Gradient-based
+43.00 (+0.11)
+69.07 (-0.46)
+Commitment-based (ours)
+44.00 (+1.11)
+69.79 (+0.26)
+while preserving the image and prompt. Modality-Aware
+Commitment Calibration (MAC) derives a relative recon-
+struction weight from commitment discrepancy and uses it
+to calibrate θ block by block. Starting from MAC, Masked-
+Token KL Refinement (MKR) jointly refines θ across all de-
+coder blocks by aligning FP and quantized final prediction
+distributions at masked response positions under identical
+inputs. Both stages use the masked calibration inputs for
+optimization while keeping pretrained model weights fixed.
+3.1. Response-Only Masked Calibration
+Modality-Aware Commitment Calibration (MAC) and
+Masked-Token KL Refinement (MKR) use the same
+masked calibration inputs for transformer-block reconstruc-
+tion and masked-token prediction alignment, respectively.
+We construct each input x = (I, u, y) by masking response
+tokens to obtain y while keeping the image I and prompt u
+unchanged.
+Inspired by linear denoising schedules that unmask ap-
+proximately the same number of tokens per step [14, 24],
+we use evenly spaced masking ratios: 100%, 75%, 50%,
+and 25% of eligible response tokens. A fifth configuration
+masks exactly one token to cover near-complete responses.
+For each example, we randomly permute the eligible re-
+sponse positions once. To mask k tokens, we select the first
+k entries of this permutation. This yields nested masks that
+are fixed and reused in both calibration stages. We exclude
+special and end-of-turn tokens from masking. Section 4.1
+describes the calibration data.
+3.2. Modality-Aware Commitment Calibration
+Fig. 1 shows contrasting modality rankings on TextVQA.
+Text features exhibit larger mean absolute cross-entropy
+(CE) gradients, while visual quantization errors induce
+greater mean commitment discrepancy when both pertur-
+bations are evaluated on the same FP decoding states. Us-
+ing the same TextVQA examples for block-wise reconstruc-
+tion, we compare commitment-based weighting with CE-
+gradient-based weighting inspired by MBQ [13]. Without
+MKR, commitment-based weighting achieves higher scores
+on both MMMU and AI2D (Table 1). This result motivates
+using commitment discrepancy to set the relative recon-
+struction weight. The analysis in Section 3.4 further mo-
+tivates this choice by showing that loss-gradient magnitude
+alone does not provide a general guarantee of commitment
+stability.
+Commitment-based modality weighting.
+To estimate
+the relative reconstruction weight, we inject quantization er-
+rors separately at visual token positions and at textual prefix
+positions. We evaluate both perturbations on the same FP
+decoding states and advance the trajectory using the com-
+mitments of F. At each FP decoding state, let CF denote
+the commitment set of F and Cm the set obtained under
+the corresponding perturbation for modality m ∈{V, T},
+where V and T denote visual and text tokens, respectively.
+We define commitment discrepancy as
+Dm = E
+
+1 −|CF ∩Cm|
+|CF |
+
+,
+(1)
+where the expectation denotes the empirical average over
+calibration examples and evaluated FP decoding steps. The
+intersection requires agreement in both position and token
+identity. The relative reconstruction weight α = DV/DT
+scales visual reconstruction relative to text reconstruction.
+We apply the same coefficient across all decoder blocks.
+Block-wise weighted reconstruction.
+For each decoder
+block ℓ, the FP and quantized blocks receive the same input
+representations hℓobtained from the preceding FP blocks.
+Let Y and bY denote their respective outputs over all valid
+token positions. Subscripts V and T indicate outputs at vi-
+sual and text token positions, respectively. Using the relative
+visual weight α, we define the reconstruction objective as
+LMAC = α
+YV −bYV
+
+2
+F +
+YT −bYT
+
+2
+F .
+(2)
+We apply weight α to visual tokens and unit weight to
+all text tokens. During optimization, we divide the weighted
+loss by the unweighted reconstruction loss, obtained by set-
+ting α = 1 in Eq. 2, and stop gradients through the denom-
+inator. We optimize θ one decoder block at a time using
+the ROMC inputs. Following FlatQuant [31], we optimize
+the transformation matrices, diagonal scaling factors, and
+weight and activation clipping parameters while keeping the
+pretrained model weights fixed.
+3.3. Masked-Token KL Refinement
+Starting from the quantization parameters calibrated by
+MAC, MKR aligns the final token predictions used for com-
+mitment decisions. For each ROMC input x, we evaluate F
+and Qθ on the identical masked input. Let pF
+i (· | x) and
+pQθ
+i
+(· | x) denote their prediction distributions over the full
+vocabulary at position i. We minimize the KL divergence
+only at masked response positions:
+4
+
+
+LMKR(x) =
+1
+|M(x)|
+X
+i∈M(x)
+DKL
+
+pF
+i (· | x)
+ pQθ
+i
+(· | x)
+
+.
+(3)
+We average this objective over calibration examples and
+jointly refine θ across all decoder blocks while keeping pre-
+trained model weights fixed. This global refinement com-
+plements MAC’s block-wise reconstruction by aligning the
+predictions that guide token assignment and confidence-
+based position selection, thereby encouraging agreement
+with FP commitments.
+3.4. Discussion
+A main observation motivating CommitQuant is that visual-
+token features exhibit smaller mean loss-gradient magni-
+tudes than text-token features, while visual-token quantiza-
+tion errors induce greater mean commitment discrepancy
+(Fig. 1). The following analysis further explains why a
+smaller loss gradient need not imply higher commitment
+stability: a perturbation can change a discrete decision
+while leaving the loss unchanged to first order.
+For a given partially masked input x = (I, u, y), h de-
+notes the vectorized FP input to decoder block ℓ, and L(h)
+is the masked-token cross-entropy loss. The downstream
+logit of vocabulary token v ∈V at masked response po-
+sition i ∈M(x) is denoted by si,v(h). Under greedy token
+prediction, the confidence at position i is the softmax prob-
+ability of the predicted token:
+ci(h) = max
+v∈V
+exp(si,v(h))
+P
+v′∈V exp(si,v′(h)).
+(4)
+Confidence-based top-k decoding selects the k masked re-
+sponse positions with the largest ci(h).
+For a fixed k, we rank the masked response positions
+by their FP confidence in descending order. The positions
+ranked k-th and (k + 1)-th are denoted by i and j, respec-
+tively. Assuming no tie at the selection cutoff, their selection
+margin is defined as
+m(h) = ci(h) −cj(h) > 0.
+(5)
+To examine the stability of this ranking, we perturb h and
+compare the confidence values at the same positions i and
+j before and after perturbation. If the margin becomes neg-
+ative, the originally unselected position j outranks the se-
+lected position i. The FP position-selection set therefore
+cannot be preserved, changing the commitments.
+Do small loss gradients guarantee stable commitments?
+Assume the logits are twice continuously differentiable in a
+neighborhood of h where predicted token identities remain
+unchanged. If ∇hm(h) has a nonzero component orthogo-
+nal to ∇hL(h), there exists a unit perturbation direction d
+satisfying
+ ∇hL(h)
+⊤d = 0,
+ ∇hm(h)
+⊤d < 0.
+(6)
+Since the loss has zero directional derivative along d,
+Taylor’s theorem gives, for sufficiently small ε > 0,
+|L(h + εd) −L(h)| ≤1
+2BLε2,
+(7)
+where BL bounds the Hessian operator norm of L in this
+neighborhood. For the selection margin, Taylor’s theorem
+gives
+m(h + εd) ≤m(h) + ε
+ ∇hm(h)
+⊤d + 1
+2Bmε2,
+(8)
+where Bm bounds the Hessian operator norm of m in
+the same neighborhood. If the upper bound in Eq. 8 is
+negative for such an ε within this neighborhood, the FP
+position-selection set and commitments change, while the
+loss change remains bounded as in Eq. 7. Thus, commit-
+ments can change even when the first-order change in CE
+is zero. Section 4.4 shows empirically that measured quan-
+tization errors can change commitments even when the re-
+sulting change in CE is small.
+Takeaway. Loss gradients alone may overlook changes
+in denoising decisions that can affect generation quality,
+motivating commitment discrepancy as a direct mea-
+sure of quantization sensitivity.
+4. Experiments
+4.1. Experimental Setup
+Models and datasets.
+We evaluate CommitQuant on
+LLaDA-V-8B [43], LaViDa-LLaDA-8B, and LaViDa-
+Dream-7B [14]. We compare against the correspond-
+ing full-precision (FP) models and three post-training
+quantization methods: QuaRot [2], SpinQuant [21], and
+FlatQuant [31]. We also evaluate MBQ [13] and Im-
+pQuant [50] and report their results in the appendix.
+We evaluate performance across seven multimodal bench-
+marks: MMMU [46], MME [8], AI2D [10], MMStar [5],
+POPE [16], TextVQA [30], and SEED-I [12]. All meth-
+ods follow identical evaluation protocols within each model
+configuration. For LLaDA-V, we follow its official task-
+specific generation settings. We detail the evaluation and
+decoding settings in the appendix.
+Quantization and calibration.
+For benchmark accuracy
+evaluation, all quantized methods use W4A4KV16 with
+per-channel weight quantization and per-token activation
+quantization. We calibrate all quantized methods on the
+same 128 image–caption pairs from the COCO 2017 train-
+ing split [19], using Describe the image. as the
+5
+
+
+Table 2. Performance comparison on LLaDA-V-8B and LaViDa-LLaDA-8B across seven multimodal benchmarks, including the Prefix-
+DLM configuration of LaViDa. Quantized models use W4A4KV16. Avg. denotes the arithmetic mean of per-benchmark score ratios to the
+corresponding full-precision model, expressed as a percentage. Bold indicates the best reported result among quantized methods.
+Method
+MMMU
+Acc. ↑
+MME
+P+C ↑
+AI2D
+Acc. ↑
+MMStar
+Avg. ↑
+POPE
+F1 ↑
+TextVQA
+VQA Score ↑
+SEED-I
+Acc. ↑
+Avg.
+Rel. (%) ↑
+LLaDA-V-8B
+Original (FP16)
+49.00
+1994.99
+77.78
+60.37
+86.86
+64.36
+74.78
+100.00
+QuaRot (NeurIPS 2024)
+47.44
+1975.48
+77.30
+57.25
+86.60
+60.27
+74.17
+97.51
+SpinQuant (ICLR 2025)
+45.67
+1870.63
+75.84
+57.34
+86.49
+59.38
+74.21
+95.79
+FlatQuant (ICML 2025)
+46.78
+1965.83
+77.10
+58.87
+86.70
+63.38
+74.43
+98.35
+CommitQuant (ours)
+48.11
+1958.55
+77.33
+59.41
+86.98
+63.07
+74.63
+98.87
+LaViDa-LLaDA-8B (Full-DLM)
+Original (BF16)
+44.33
+1722.44
+69.27
+45.72
+83.41
+58.84
+66.42
+100.00
+QuaRot (NeurIPS 2024)
+42.22
+1682.27
+68.56
+46.16
+82.94
+57.78
+66.04
+98.56
+SpinQuant (ICLR 2025)
+42.11
+1642.67
+68.36
+46.20
+82.65
+57.92
+65.39
+98.01
+FlatQuant (ICML 2025)
+43.11
+1624.46
+69.13
+46.11
+83.13
+58.38
+66.30
+98.70
+CommitQuant (ours)
+44.22
+1686.55
+69.27
+46.34
+83.53
+58.27
+66.98
+99.86
+LaViDa-LLaDA-8B (Prefix-DLM)
+Original (BF16)
+44.22
+1694.40
+70.08
+46.87
+83.75
+56.33
+66.61
+100.00
+QuaRot (NeurIPS 2024)
+41.89
+1691.96
+67.94
+45.46
+83.36
+54.80
+66.89
+97.97
+SpinQuant (ICLR 2025)
+41.00
+1688.22
+67.26
+43.75
+83.62
+54.50
+65.42
+96.64
+FlatQuant (ICML 2025)
+42.78
+1641.03
+68.78
+45.52
+84.13
+55.42
+66.54
+98.23
+CommitQuant (ours)
+43.22
+1702.46
+69.14
+45.41
+84.00
+55.61
+66.92
+99.03
+Table 3. Performance comparison on LaViDa-Dream-7B across seven multimodal benchmarks under Full-DLM and Prefix-DLM.
+Method
+MMMU
+Acc. ↑
+MME
+P+C ↑
+AI2D
+Acc. ↑
+MMStar
+Avg. ↑
+POPE
+F1 ↑
+TextVQA
+VQA Score ↑
+SEED-I
+Acc. ↑
+Avg.
+Rel. (%) ↑
+LaViDa-Dream-7B (Full-DLM)
+Original (BF16)
+42.33
+1839.15
+68.43
+46.21
+85.91
+57.45
+69.75
+100.00
+QuaRot (NeurIPS 2024)
+40.33
+1805.76
+67.68
+45.96
+85.12
+56.38
+68.79
+98.24
+SpinQuant (ICLR 2025)
+40.78
+1778.91
+68.01
+44.52
+85.13
+54.99
+68.76
+97.45
+FlatQuant (ICML 2025)
+40.67
+1768.59
+68.48
+45.91
+86.20
+56.32
+69.26
+98.48
+CommitQuant (ours)
+41.56
+1838.74
+67.81
+45.19
+85.77
+56.71
+69.39
+99.01
+LaViDa-Dream-7B (Prefix-DLM)
+Original (BF16)
+42.33
+1856.16
+68.85
+45.30
+85.84
+57.03
+69.73
+100.00
+QuaRot (NeurIPS 2024)
+39.78
+1756.27
+67.00
+43.55
+85.44
+56.31
+68.85
+97.01
+SpinQuant (ICLR 2025)
+40.56
+1747.62
+66.68
+43.45
+84.96
+54.39
+68.62
+96.50
+FlatQuant (ICML 2025)
+42.11
+1754.16
+68.43
+44.60
+86.20
+56.17
+69.37
+98.60
+CommitQuant (ours)
+42.22
+1817.04
+68.20
+44.81
+85.73
+56.46
+69.44
+99.15
+prompt for each image. For ROMC, we mask selected to-
+kens in each human-annotated COCO caption to obtain the
+masked response y. Most experiments are conducted us-
+ing four NVIDIA GH200 GPUs, while the inference effi-
+ciency experiments in Section 4.4 are performed on a single
+NVIDIA A100 GPU. We list the optimization hyperparam-
+eters for MAC and MKR in the appendix.
+Inference configurations.
+Following LaViDa [14], we
+evaluate both LaViDa models under Full-DLM with full at-
+tention and Prefix-DLM with prefix KV caching. In Prefix-
+DLM, image and prompt tokens attend only within the pre-
+fix, while response tokens attend to the entire sequence. For
+each model and quantization method, we use the same cali-
+brated quantization parameters and keep all other evaluation
+settings fixed across the two configurations.
+4.2. Comparison on Diverse Tasks
+LLaDA-based
+models.
+In
+Table
+2,
+CommitQuant
+achieves the highest average relative performance among
+quantized
+methods,
+retaining
+98.87%
+of
+FP
+perfor-
+mance on LLaDA-V-8B and 99.86% and 99.03% on
+6
+
+
+Table 4. Ablation of MAC and MKR on MMMU and MME.
+All configurations use response-only masked calibration (ROMC).
+The first row reports the ROMC-only baseline.
+Calibration components
+MMMU
+MME
+MAC
+MKR
+Acc. (%) ↑
+Perception ↑
+Cognition ↑
+Total ↑
+41.33
+1282.65
+321.07
+1603.73
+✓
+43.11
+1319.23
+303.93
+1623.16
+✓
+44.00
+1303.57
+303.21
+1606.78
+✓
+✓
+44.22
+1322.26
+364.29
+1686.55
+1
+4
+7
+10
+13
+16
+Generation step
+50
+60
+70
+80
+90
+Agreement (%)
+Cumulative FP token agreement
+Baseline
+MAC
+MKR
+Ours
+50
+55
+60
+65
+Agreement (%)
+51.76%
+58.69%
+57.52%
+61.72%
+Mean commitment agreement
+Baseline
+MAC
+MKR
+CommitQuant (ours)
+Figure 4. Commitment agreement ablation. (Left) Cumulative
+token agreement at FP-committed positions. (Right) Mean ex-
+act agreement with FP on newly committed position–token pairs
+over 64 COCO images and 16 generation steps. Baseline denotes
+ROMC alone.
+LaViDa-LLaDA-8B under Full-DLM and Prefix-DLM,
+respectively. Compared with FlatQuant, CommitQuant
+raises MMMU accuracy on LLaDA-V-8B from 46.78% to
+48.11% and improves MME by over 61 points under both
+LaViDa-LLaDA-8B configurations.
+Dream-based models.
+To test whether CommitQuant ex-
+tends beyond LLaDA [24], which was trained from scratch
+with masked diffusion, we evaluate LaViDa-Dream-7B,
+whose backbone adapts autoregressive Qwen2.5-7B [40]
+weights to diffusion while retaining shifted token predic-
+tion [42]. In Table 3, CommitQuant again leads among
+quantized methods, retaining 99.01% and 99.15% of FP
+performance under Full-DLM and Prefix-DLM, respec-
+tively.
+4.3. Ablation Study
+Effect of calibration components.
+Table 4 evaluates
+MAC and MKR against an unweighted block-wise recon-
+struction baseline (α = 1), using the same response-masked
+inputs across configurations (Section 3.1). MAC and MKR
+each improve MMMU and total MME over the baseline.
+Their combination yields the best results, reaching 44.22%
+on MMMU and 1686.55 on MME. Adding MKR after
+MAC raises total MME by 63.39 points, compared with a
+3.05-point gain when adding MKR directly to the baseline.
+Commitment agreement with full precision.
+Fig. 4 ex-
+amines whether the task-level gains are accompanied by
+1.28
+Ours
+99.76
+0.6 0.8 1.0 1.2 1.4 1.6
+97.5
+98.0
+98.5
+99.0
+99.5
+100.0
+α
+Avg. Performance
+1.07
+1.28
+0.0
+0.5
+1.0
+1.5
+LLaDA-V
+LaViDa
+α
+Figure 5. Analysis of the visual reconstruction weight α. (Left)
+Average performance on LaViDa across tested values of α, with
+the commitment-based choice (α
+=
+1.28) performing best.
+(Right) Commitment-based weights for LLaDA-V and LaViDa.
+0 0.250.5 0.75 1
+Error scale λ
+10−5
+10−4
+10−3
+10−2
+CE tolerance τ
+0
+2
+4
+6
+8
+10
+12
+Commitment
+changes (%)
+Figure 6. CE sensitivity and commitment stability. (Left) Com-
+mitment change rate under CE-gradient-orthogonal quantization
+errors, varying error scale λ and CE tolerance τ. (Right) Mean ab-
+solute CE gradient versus commitment discrepancy. Markers de-
+note modality means, and dashed lines mark pooled medians.
+closer agreement with full precision (FP) during generation.
+Mean exact agreement on newly committed position–token
+pairs increases from 51.76% for the baseline to 58.69% with
+MAC and 61.72% after adding MKR, a total gain of 9.96
+percentage points. CommitQuant also achieves higher cu-
+mulative token agreement at FP-committed positions across
+decoding steps.
+Effect of the Relative Reconstruction Weight.
+The
+left panel of Fig. 5 compares four fixed weights (α ∈
+{0.7, 0.9, 1.1, 1.5}) with the weight derived from the ratio
+of visual to text commitment discrepancies (α = 1.28) on
+LaViDa-LLaDA. This derived weight achieves the highest
+average score among all evaluated settings (99.76), com-
+pared with 99.41 at α = 1.5. The same rule yields weights
+of 1.07 for LLaDA-V and 1.28 for LaViDa, emphasizing
+visual reconstruction in both models to different degrees.
+4.4. Analysis
+Loss Gradients and Commitment Stability.
+Fig. 6 pro-
+vides empirical evidence for the analysis in Section 3.4. In
+the left panel, we project measured quantization errors onto
+the subspace orthogonal to the CE gradient and inject the
+scaled projection at the output of one decoder block at a
+time, across all visual and textual token positions. The pro-
+7
+
+
+Prompt: Describe the main visible scene in one complete sentence of at most 20 words. 
+SpinQuant
+CommitQuant (ours)
+FlatQuant
+0
+32
+64
+0
+50
+100
+Step
+Agreement (%)
+Full-Precision (Baseline)
+A kitchen with
+a blue fridge.
+FlatQuant
+A kitchen with wood
+cabinets and shelves.
+SpinQuant
+A kitchen with a
+refrigerator and cabinets.
+CommitQuant (ours)
+A kitchen with
+a blue fridge.
+0
+32
+64
+0
+50
+100
+Step
+Agreement (%)
+A man and children
+feeding a giraffe.
+A man is feeding a giraffe.
+A man and children
+pet a giraffe.
+A man and children
+feeding a giraffe.
+0
+32
+64
+0
+50
+100
+Step
+Agreement (%)
+A table with flowers
+and fruit on it.
+A table with a vase
+and flowers on it.
+A table with a vase of
+flowers and some fruit.
+A table with flowers
+and fruit on it.
+0
+32
+64
+0
+50
+100
+Step
+Agreement (%)
+A young boy sits on
+a decorated bed.
+A child is sitting on a bed.
+A child is laying on a bed.
+A young boy sits on
+a decorated bed.
+0
+32
+64
+0
+50
+100
+Step
+Agreement (%)
+Green double decker
+bus on the street.
+A green bus drives
+down a city street.
+A double decker bus
+driving down the street.
+Green double decker
+bus on the street.
+Figure 7. Qualitative comparison with full precision. Curves show cumulative same-step position-and-token agreement with FP over 64
+decoding steps on five selected COCO images, including end-of-turn and trailing end-of-text tokens. CommitQuant matches all five FP
+descriptions and achieves the highest final agreement among quantized methods in each example.
+jection sets the first-order effect on CE to zero. For each
+error scale and tolerance τ, we report the fraction of 1,024
+COCO images with at least one block intervention that
+changes a commitment while satisfying |∆CE| ≤τ and
+a relative CE change of at most 1%. At unit error scale and
+τ = 10−2, 105 images meet these criteria.
+The right panel shows a corresponding mismatch across
+modalities. Over 128 COCO images, visual features exhibit
+smaller mean absolute CE gradients than textual features,
+yet visual perturbations induce greater mean commitment
+discrepancy. Because each commitment determines which
+positions and tokens enter the next denoising state, these
+changes can affect the final response. Thus CE-gradient
+magnitude alone can misrank modalities by their sensitiv-
+ity to quantization during generation. This motivates using
+commitment discrepancy to set the relative reconstruction
+weight.
+Qualitative Comparison.
+Fig. 7 compares FP, FlatQuant,
+SpinQuant, and CommitQuant on five selected COCO im-
+ages. FlatQuant and SpinQuant omit or alter details such
+as the refrigerator’s color and the child’s posture. Com-
+mitQuant reproduces all five FP responses and exceeds the
+better of the two quantized baselines by 12.50–17.19 per-
+centage points in final cumulative same-step position-and-
+token agreement.
+FP(Full Precision)
+CommitQuant (ours)
+0.00
+0.25
+0.50
+0.75
+1.00
+Normalized peak VRAM
+0.00
+0.25
+0.50
+0.75
+1.00
+Normalized latency
+(a) Normalized peak VRAM
+(b) Normalized generation latency
+2.11×
+1.45×
+1.72×
+1.57×
+1.28×
+1.73×
+Figure 8. Efficiency of CommitQuant. (a) Peak inference VRAM
+and (b) generation latency of CommitQuant, normalized to each
+model’s full-precision (FP) baseline. Arrows indicate memory re-
+duction ratios and speedups over FP.
+Latency and Memory Usage.
+We evaluate generation
+latency and peak inference VRAM across three MDLMs
+on a single NVIDIA A100 GPU. Fig. 8 compares Com-
+mitQuant with the corresponding full-precision (FP) base-
+lines, with both metrics normalized to FP. CommitQuant
+achieves 1.28–1.73× speedups and reduces peak inference
+VRAM by 31.2–52.7% across the evaluated models. These
+results demonstrate that CommitQuant enables faster gen-
+eration with lower GPU memory requirements. We adapt
+FlatQuant’s deployment design [31] for W4A4 inference on
+the A100.
+8
+
+
+5. Conclusion
+CommitQuant targets FP commitment preservation for
+low-bit MDLM quantization, motivated by the contrast-
+ing modality rankings under loss-gradient and commitment-
+based sensitivity measures. It combines modality-aware
+block-wise reconstruction with masked-token KL refine-
+ment using response-only masked calibration inputs. Exper-
+iments on LaViDa and LLaDA-V show improved overall
+multimodal performance under W4A4 quantization, while
+ablations demonstrate greater agreement with FP commit-
+ments. However, the current framework uses a single vi-
+sual reconstruction weight, which does not explicitly cap-
+ture variations in modality sensitivity across decoder blocks
+and denoising steps. Future work will explore block- and
+step-adaptive weighting to address this limitation.
+Acknowledgments
+This
+work
+was
+supported
+by
+Korea
+University
+Grants (Nos. K2631131, K2630931, and K2631761).
+References
+[1] Harsh Agrawal, Karan Desai, Yufei Wang, Xinlei Chen,
+Rishabh Jain, Mark Johnson, Dhruv Batra, Devi Parikh, Ste-
+fan Lee, and Peter Anderson. nocaps: Novel object caption-
+ing at scale. In Proceedings of the IEEE/CVF International
+Conference on Computer Vision, 2019. 16
+[2] Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L.
+Croci, Bo Li, Pashmina Cameron, Martin Jaggi, Dan Alis-
+tarh, Torsten Hoefler, and James Hensman. QuaRot: Outlier-
+free 4-bit inference in rotated LLMs. In Advances in Neu-
+ral Information Processing Systems, pages 100213–100240,
+2024. 3, 5, 13, 15
+[3] Ofek Avivi, Eliron Rahimi, Avi Mendelson, and Chaim
+Baskin. Different tasks, different timesteps: Temporal task-
+aware quantization for diffusion language models.
+arXiv
+preprint arXiv:2610.31198, 2026. 2
+[4] Yonatan Bisk, Rowan Zellers, Ronan Le Bras, Jianfeng Gao,
+and Yejin Choi. PIQA: Reasoning about physical common-
+sense in natural language. In Proceedings of the AAAI Con-
+ference on Artificial Intelligence, pages 7432–7439, 2020. 13
+[5] Lin Chen, Jinsong Li, Xiaoyi Dong, Pan Zhang, Yuhang
+Zang, Zehui Chen, Haodong Duan, Jiaqi Wang, Yu Qiao,
+Dahua Lin, and Feng Zhao. Are we on the right way for eval-
+uating large vision-language models? In Advances in Neural
+Information Processing Systems, 2024. 5, 13
+[6] Karl Cobbe, Vineet Kosaraju, Mohammad Bavarian, Mark
+Chen, Heewoo Jun, Lukasz Kaiser, Matthias Plappert, Jerry
+Tworek, Jacob Hilton, Reiichiro Nakano, Christopher Hesse,
+and John Schulman. Training verifiers to solve math word
+problems. arXiv preprint arXiv:2110.14168, 2021. 13
+[7] Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Al-
+istarh. GPTQ: Accurate post-training quantization for gener-
+ative pre-trained transformers. In International Conference
+on Learning Representations, 2023. 3
+[8] Chaoyou Fu, Peixian Chen, Yunhang Shen, Yulei Qin, Meng-
+dan Zhang, Xu Lin, Jinrui Yang, Xiawu Zheng, Ke Li, Xing
+Sun, Yunsheng Wu, Rongrong Ji, Caifeng Shan, and Ran
+He. MME: A comprehensive evaluation benchmark for mul-
+timodal large language models. In Advances in Neural Infor-
+mation Processing Systems, 2025. 5, 13
+[9] Haoyu Huang, Linlin Yang, Sheng Xu, Boyu Liu, Guodong
+Guo, Zhongqian Fu, Hang Zhou, and Baochang Zhang.
+FAIR-Calib: Frontier-aware instability-reweighted calibra-
+tion for post-training quantization of diffusion large language
+models. In Proceedings of the 43rd International Conference
+on Machine Learning, pages 48093–48111. PMLR, 2026. 2,
+3, 13, 15
+[10] Aniruddha Kembhavi, Mike Salvato, Eric Kolve, Minjoon
+Seo, Hannaneh Hajishirzi, and Ali Farhadi. A diagram is
+worth a dozen images. In Computer Vision – ECCV 2016,
+pages 235–251. Springer, 2016. 5, 13
+[11] Donghyun
+Lee,
+Arkapravo
+Ghosh,
+Varun
+Manjunath,
+Bumjoon Kyle Rhee, Hyunho Kook, Shiting Xiao, Youngeun
+Kim, and Priyadarshini Panda.
+SoloQ: Calibration-free
+quantization for diffusion language models. arXiv preprint
+arXiv:2610.07121, 2026. 2
+[12] Bohao Li, Yuying Ge, Yixiao Ge, Guangzhi Wang, Rui
+Wang, Ruimao Zhang, and Ying Shan. SEED-Bench: Bench-
+marking multimodal large language models. In Proceedings
+of the IEEE/CVF Conference on Computer Vision and Pat-
+tern Recognition, pages 13299–13308, 2024. 5, 13
+[13] Shiyao Li, Yingchun Hu, Xuefei Ning, Xihui Liu, Ke Hong,
+Xiaotao Jia, Xiuhong Li, Yaqi Yan, Pei Ran, Guohao Dai,
+Shengen Yan, Huazhong Yang, and Yu Wang.
+MBQ:
+Modality-balanced quantization for large vision-language
+models.
+In Proceedings of the IEEE/CVF Conference on
+Computer Vision and Pattern Recognition, pages 4167–
+4177, 2025. 2, 3, 4, 5, 13
+[14] Shufan Li, Konstantinos Kallidromitis, Hritik Bansal, Akash
+Gokul, Yusuke Kato, Kazuki Kozuka, Jason Kuen, Zhe Lin,
+Kai-Wei Chang, and Aditya Grover. LaViDa: A large diffu-
+sion language model for multimodal understanding. In Ad-
+vances in Neural Information Processing Systems, 2025. 1,
+2, 3, 4, 5, 6, 12, 13
+[15] Shufan Li, Jiuxiang Gu, Kangning Liu, Zhe Lin, Zijun Wei,
+Aditya Grover, and Jason Kuen.
+Sparse-LaViDa: Sparse
+multimodal discrete diffusion language models. In Proceed-
+ings of the IEEE/CVF Conference on Computer Vision and
+Pattern Recognition, pages 36103–36114, 2026. 2, 3
+[16] Yifan Li, Yifan Du, Kun Zhou, Jinpeng Wang, Wayne Xin
+Zhao, and Ji-Rong Wen. Evaluating object hallucination in
+large vision-language models. In Proceedings of the 2023
+Conference on Empirical Methods in Natural Language Pro-
+cessing, pages 292–305. Association for Computational Lin-
+guistics, 2023. 5, 13
+[17] Haokun Lin, Haobo Xu, Yichen Wu, Ziyu Guo, Renrui
+Zhang, Zhichao Lu, Ying Wei, Qingfu Zhang, and Zhenan
+Sun. Quantization meets dLLMs: A systematic study of post-
+training quantization for diffusion LLMs. Machine Intelli-
+gence Research, 23:1145–1161, 2026. 2
+[18] Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming
+Chen, Wei-Chen Wang, Guangxuan Xiao, Xingyu Dang,
+9
+
+
+Chuang Gan, and Song Han. AWQ: Activation-aware weight
+quantization for on-device LLM compression and acceler-
+ation.
+In Proceedings of Machine Learning and Systems,
+2024. 3
+[19] Tsung-Yi Lin, Michael Maire, Serge Belongie, James Hays,
+Pietro Perona, Deva Ramanan, Piotr Doll´ar, and C. Lawrence
+Zitnick. Microsoft COCO: Common objects in context. In
+Computer Vision – ECCV 2014, pages 740–755. Springer,
+2014. 5, 12, 16
+[20] Xiaohao Liu, Xiaobo Xia, Manyi Zhang, Ji-Fu Li, Xianzhi
+Yu, Fei Shen, Xiu Su, See-Kiong Ng, and Tat-Seng Chua.
+FreeAct: Freeing activations for LLM quantization. arXiv
+preprint arXiv:2603.01776, 2026. 3
+[21] Zechun Liu, Changsheng Zhao, Igor Fedorov, Bilge So-
+ran, Dhruv Choudhary, Raghuraman Krishnamoorthi, Vikas
+Chandra, Yuandong Tian, and Tijmen Blankevoort.
+Spin-
+Quant: LLM quantization with learned rotations. In Interna-
+tional Conference on Learning Representations, 2025. 3, 5,
+13
+[22] Ilya Loshchilov and Frank Hutter.
+Decoupled weight de-
+cay regularization. In International Conference on Learning
+Representations, 2019. 12
+[23] Aaron Lou, Chenlin Meng, and Stefano Ermon.
+Discrete
+diffusion modeling by estimating the ratios of the data distri-
+bution. In Proceedings of the 41st International Conference
+on Machine Learning, pages 32819–32848, 2024. 2
+[24] Shen Nie, Fengqi Zhu, Zebin You, Xiaolu Zhang, Jingyang
+Ou, Jun Hu, Jun Zhou, Yankai Lin, Ji-Rong Wen, and
+Chongxuan Li. Large language diffusion models. In Ad-
+vances in Neural Information Processing Systems, 2025. 2,
+4, 7
+[25] Yasumasa Onoe, Sunayana Rane, Zachary Berger, Yonatan
+Bitton, Jaemin Cho, Roopal Garg, Alexander Ku, Zarana
+Parekh, Jordi Pont-Tuset, Garrett Tanzer, Su Wang, and Ja-
+son Baldridge. DOCCI: Descriptions of connected and con-
+trasting images. In Computer Vision – ECCV 2024, 2024.
+16
+[26] Subham Sekhar Sahoo, Marianne Arriola, Yair Schiff, Aaron
+Gokaslan, Edgar Marroquin, Justin T Chiu, Alexander Rush,
+and Volodymyr Kuleshov. Simple and effective masked dif-
+fusion language models. In Advances in Neural Information
+Processing Systems, 2024. 2
+[27] Wenqi Shao, Mengzhao Chen, Zhaoyang Zhang, Peng Xu,
+Lirui Zhao, Zhiqian Li, Kaipeng Zhang, Peng Gao, Yu Qiao,
+and Ping Luo.
+OmniQuant: Omnidirectionally calibrated
+quantization for large language models.
+In International
+Conference on Learning Representations, 2024. 3
+[28] Jiaxin Shi, Kehang Han, Zhe Wang, Arnaud Doucet, and
+Michalis K. Titsias. Simplified and generalized masked dif-
+fusion for discrete data. In Advances in Neural Information
+Processing Systems, 2024. 2
+[29] Eliezer Shlomi, Eliron Rahimi, Avi Mendelson, and Chaim
+Baskin.
+On the SPOT: Enhancing speculative decoding
+for diffusion language models via commit-order prediction.
+arXiv preprint arXiv:2610.22543, 2026. 2, 3
+[30] Amanpreet Singh, Vivek Natarajan, Meet Shah, Yu Jiang,
+Xinlei Chen, Dhruv Batra, Devi Parikh, and Marcus
+Rohrbach. Towards VQA models that can read. In Proceed-
+ings of the IEEE/CVF Conference on Computer Vision and
+Pattern Recognition, pages 8309–8318, 2019. 2, 5, 13
+[31] Yuxuan Sun, Ruikang Liu, Haoli Bai, Han Bao, Kang Zhao,
+Yuening Li, Jiaxin Hu, Xianzhi Yu, Lu Hou, Chun Yuan, Xin
+Jiang, Wulong Liu, and Jun Yao. FlatQuant: Flatness mat-
+ters for LLM quantization. In Proceedings of the 42nd In-
+ternational Conference on Machine Learning, pages 57587–
+57613. PMLR, 2025. 3, 4, 5, 8, 12, 13
+[32] Alexander Swerdlow, Mihir Prabhudesai, Siddharth Gandhi,
+Deepak Pathak, and Katerina Fragkiadaki.
+Unified multi-
+modal discrete diffusion. arXiv preprint arXiv:2503.20853,
+2025. 2
+[33] Changyuan Wang, Ziwei Wang, Xiuwei Xu, Yansong Tang,
+Jie Zhou, and Jiwen Lu. Q-VLM: Post-training quantization
+for large vision-language models. In Advances in Neural In-
+formation Processing Systems, 2024. 2
+[34] Chengyue Wu, Shiyi Lan, Yonggan Fu, Sensen Gao, Jin
+Wang, Jincheng Yu, Jose M. Alvarez, Pavlo Molchanov, Ping
+Luo, Song Han, Ligeng Zhu, and Enze Xie. Fast-dVLM: Ef-
+ficient block-diffusion VLM via direct conversion from au-
+toregressive VLM. arXiv preprint arXiv:2604.06832, 2026.
+3
+[35] xAI.
+RealWorldQA.
+https://huggingface.co/
+datasets/xai-org/RealworldQA, 2024.
+Dataset.
+15
+[36] Ziwei Xiang, Fanhu Zeng, Hongjian Fang, Rui-Qi Wang,
+Renxing Chen, Yanan Zhu, Yi Chen, Peipei Yang, and Xu-
+Yao Zhang. Fine-grained post-training quantization for large
+vision language models with quantization-aware integrated
+gradients. In Proceedings of the IEEE/CVF Conference on
+Computer Vision and Pattern Recognition (CVPR), pages
+3500–3510, 2026. 2
+[37] Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu, Julien
+Demouth, and Song Han. SmoothQuant: Accurate and ef-
+ficient post-training quantization for large language models.
+In Proceedings of the 40th International Conference on Ma-
+chine Learning, pages 38087–38099. PMLR, 2023. 3
+[38] Chen Xu, Zhixuan Chen, and Dawei Yang. DLLMQuant: A
+post-training quantization framework tailored for diffusion-
+based large language models.
+In Proceedings of the
+43rd International Conference on Machine Learning, pages
+140800–140815. PMLR, 2026. 2, 3, 13, 14, 15
+[39] Yufei Xue, Yushi Huang, Lunjie Zhu, Jiawei Shao, and
+Jun Zhang.
+SalQ-VLM: Fine-grained saliency-guided
+quantization for vision-language models.
+arXiv preprint
+arXiv:2508.03351, 2025. 2
+[40] An Yang et al. Qwen2.5 technical report. arXiv preprint
+arXiv:2412.15115, 2024. 7
+[41] Ling Yang, Ye Tian, Bowen Li, Xinchen Zhang, Ke Shen,
+Yunhai Tong, and Mengdi Wang.
+MMaDA: Multimodal
+large diffusion language models. In Advances in Neural In-
+formation Processing Systems, 2025. 1, 2
+[42] Jiacheng Ye, Zhihui Xie, Lin Zheng, Jiahui Gao, Zirui
+Wu, Xin Jiang, Zhenguo Li, and Lingpeng Kong. Dream
+7B: Diffusion large language models.
+arXiv preprint
+arXiv:2508.15487, 2025. 2, 7
+10
+
+
+[43] Zebin You, Shen Nie, Xiaolu Zhang, Jun Zhou, Zhiwu Lu, Ji-
+Rong Wen, and Chongxuan Li. LLaDA-V: Large language
+diffusion models with visual instruction tuning. In Proceed-
+ings of the IEEE/CVF Conference on Computer Vision and
+Pattern Recognition, pages 10093–10105, 2026. 1, 2, 5, 12,
+13
+[44] Jiangyong Yu, Sifan Zhou, Dawei Yang, Shuoyu Li, Shuo
+Wang, Xing Hu, Chen Xu, Zukang Xu, Changyong Shu, and
+Zhihang Yuan. MQuant: Unleashing the inference potential
+of multimodal large language models via static quantization.
+In Proceedings of the 33rd ACM International Conference
+on Multimedia, pages 1783–1792. ACM, 2025. 2
+[45] Runpeng Yu, Xinyin Ma, and Xinchao Wang.
+Dimple:
+Discrete diffusion parallel generation for large multimodal
+modal. In Proceedings of the 2026 Conference on Empiri-
+cal Methods in Natural Language Processing, pages 19146–
+19170, 2026. 2
+[46] Xiang Yue, Yuansheng Ni, Kai Zhang, Tianyu Zheng, Ruoqi
+Liu, Ge Zhang, Samuel Stevens, Dongfu Jiang, Weiming
+Ren, Yuxuan Sun, Cong Wei, Botao Yu, Ruibin Yuan,
+Renliang Sun, Ming Yin, Boyuan Zheng, Zhenzhu Yang,
+Yibo Liu, Wenhao Huang, Huan Sun, Yu Su, and Wenhu
+Chen. MMMU: A massive multi-discipline multimodal un-
+derstanding and reasoning benchmark for expert AGI.
+In
+Proceedings of the IEEE/CVF Conference on Computer Vi-
+sion and Pattern Recognition, pages 9556–9567, 2024. 5,
+13
+[47] Lunbin Zeng, Jingfeng Yao, Bencheng Liao, Hongyuan Tao,
+Wenyu Liu, and Xinggang Wang.
+DiffusionVL: Translat-
+ing any autoregressive models into diffusion vision language
+models. In Computer Vision – ECCV 2026, pages 331–348,
+2026. 3
+[48] Tianao Zhang, Zhiteng Li, Xianglong Yan, Haotong Qin,
+Yong Guo, and Yulun Zhang. Quant-dLLM: Post-training
+extreme low-bit quantization for diffusion large language
+models. In International Conference on Learning Represen-
+tations, 2026. 3
+[49] Yi Zhong, Haotong Qin, Xindong Zhang, Lei Zhang, and
+Guolei Sun.
+Breaking modality heterogeneity in low-
+bit quantization for large vision-language models.
+arXiv
+preprint arXiv:2605.19929, 2026. 15
+[50] Jundong Zhou, Tianao Cai, Yujie Huang, Xinbing Wang,
+Guang-Zhong Yang, and Nanyang Ye.
+ImpQuant: Fine-
+grained importance-aware quantization for large vision-
+language models. In Proceedings of the 43rd International
+Conference on Machine Learning, pages 164739–164751.
+PMLR, 2026. 2, 3, 5, 13
+11
+
+
+CommitQuant: Commitment-Aware Quantization
+for Multimodal Diffusion Language Models
+Supplementary Material
+Contents
+A. Additional Implementation and Evaluation Details
+12
+A.1. Models and Quantization Settings
+. . . . . . . . .
+12
+A.2. Calibration Data
+. . . . . . . . . . . . . . . . . .
+12
+A.3. Commitment Discrepancy Measurement . . . . . .
+12
+A.4. MAC and MKR Optimization
+. . . . . . . . . . .
+12
+A.5. Evaluation and Decoding Settings
+. . . . . . . . .
+13
+B. Additional Experimental Results
+13
+B.1. Comparison with MLLM and dLLM Quantization
+Methods . . . . . . . . . . . . . . . . . . . . . .
+13
+B.2. Ablation Studies
+. . . . . . . . . . . . . . . . . .
+15
+B.3. Additional Qualitative Comparisons
+. . . . . . . .
+16
+A. Additional Implementation and Evaluation
+Details
+A.1. Models and Quantization Settings
+We evaluate CommitQuant on the language backbones
+of LaViDa-LLaDA-8B and LaViDa-Dream-7B [14], and
+LLaDA-V-8B [43] under W4A4KV16: weights and acti-
+vations are quantized to 4 bits, while keys and values re-
+tain 16-bit precision. We use symmetric per-channel weight
+quantization and dynamic symmetric per-token activation
+quantization. The vision encoder and multimodal projector
+retain their original precision.
+We adopt the FlatQuant [31] parameterization and op-
+timize transformation matrices, diagonal scales, and clip-
+ping parameters while keeping pretrained model weights
+frozen. Accuracy evaluation uses fake quantization with
+fused transformations to simulate the specified quantization
+setting.
+A.2. Calibration Data
+We use 128 image–caption pairs selected from the
+COCO2017 training split [19]. Each input consists of an
+image, the prompt Describe the image., and its
+human-annotated reference caption, formatted using the
+model’s native template. The caption supplies the response
+tokens used to construct ROMC inputs; the image and
+prompt remain visible in every masking state.
+For a caption containing L body tokens, we con-
+struct five nested masking states with L, ⌈0.75L⌉, ⌈0.5L⌉,
+⌈0.25L⌉, and one masked token, respectively. Masked po-
+sitions are selected from a fixed token permutation for each
+example, while special tokens remain unchanged. Each im-
+age contributes one state per epoch, cycling through all five
+states over five epochs. MAC and MKR use the same cali-
+bration pairs and masking schedule.
+A.3. Commitment Discrepancy Measurement
+We measure commitment discrepancy along the native FP
+generation trajectory, without providing reference captions.
+The response is initially fully masked; subsequent states
+contain previously committed FP tokens and the remain-
+ing masks. At each step, all interventions use the same FP
+state. Independent FP and MSE-calibrated quantized for-
+ward passes on this state provide block-input representa-
+tions. At each decoder block, we add their Q-minus-FP dif-
+ference to either the visual token positions (V) or the textual
+prefix positions (T) in a separate FP forward pass. The per-
+turbations accumulate across blocks, and the resulting log-
+its determine the commitment. Each intervention is evalu-
+ated independently, and subsequent states always follow FP
+commitments.
+A commitment consists of the selected response position
+and token ID. We record a discrepancy if either component
+differs from the FP decision:
+Ds =
+1
+NT
+N
+X
+i=1
+T
+X
+t=1
+1
+
+as(xFP
+i,t )̸ = aFP(xFP
+i,t )
+
+,
+s ∈{V, T},
+(9)
+where N is the number of images and T is the num-
+ber of generation steps. The modality ratio α = DV/DT
+is computed from aggregate discrepancy counts rather than
+averaging per-image ratios. A zero text discrepancy yields
+an undefined ratio.
+A.4. MAC and MKR Optimization
+Algorithms 1 and 2 summarize block-wise MAC and joint
+MKR. For block ℓ, Fℓand Qθℓdenote the FP and quantized
+blocks, with quantization parameters θℓ.
+MAC calibrates blocks sequentially, aggregating recon-
+struction errors over the global batch. The detached de-
+nominator is constant during backpropagation. MKR com-
+putes full-vocabulary KL divergence between the final FP
+and quantized predictions at masked response positions, av-
+eraging first within each image and then across images.
+The KL temperature and loss coefficient are both one. Both
+stages use AdamW [22] with weight decay 0.01 and co-
+sine learning-rate decay. Table 5 summarizes the settings:
+MAC runs for 15 epochs per block and MKR for five epochs
+jointly, both with a global batch size of four.
+12
+
+
+Algorithm 1 MAC optimization for decoder block ℓ
+Require: FP model F, quantized block Qθℓ, ROMC inputs
+D, relative reconstruction weight α = DV/DT
+1: for each optimization iteration do
+2:
+Sample a minibatch from D
+3:
+Obtain hℓfrom the preceding FP blocks
+4:
+Y ←Fℓ(hℓ)
+5:
+bY ←Qθℓ(hℓ)
+6:
+Compute LMAC using Eq. 2
+7:
+Compute unweighted reconstruction loss Lu with
+unit weights for visual and text tokens
+8:
+L ←LMAC/ detach(Lu)
+9:
+Update θℓusing gradients of L
+10: end for
+11: return calibrated block Qθℓ
+Algorithm 2 MKR joint refinement
+Require: FP model F, MAC-calibrated model Qθ, ROMC
+inputs D
+1: for each optimization iteration do
+2:
+Sample a minibatch B from D
+3:
+Run F and Qθ on identical inputs
+4:
+Compute LMKR(x) for each x ∈B using Eq. 3
+5:
+L ←
+1
+|B|
+P
+x∈B LMKR(x)
+6:
+Jointly update θ across all decoder blocks using gra-
+dients of L
+7: end for
+8: return refined model Qθ
+Transformation matrices and diagonal scales use learn-
+ing rates of 5 × 10−3 in MAC and 1 × 10−4 in MKR;
+weight and activation clipping parameters use 5×10−2 and
+1×10−3 in the corresponding stages. We use the checkpoint
+from the fifth MKR epoch.
+A.5. Evaluation and Decoding Settings
+We evaluate on seven benchmarks: MMMU [46], MME [8],
+AI2D [10], MMStar [5], POPE [16], SEED-Bench Im-
+age [12], and TextVQA [30]. We use each model’s na-
+tive prompt templates and image preprocessing, together
+with the corresponding benchmark scoring procedures. For
+POPE, we report pooled F1 across its three subsets; for
+SEED-Bench, we evaluate image questions only. All meth-
+ods share the same evaluation protocol within each model
+and attention configuration.
+Evaluation uses a batch size of one per GPU and
+a decoding temperature of zero. We follow the official
+LaViDa [14] and LLaDA-V [43] evaluation settings, retain-
+ing each model’s native token-selection and commitment
+policy. LaViDa-LLaDA and LaViDa-Dream use a response-
+token budget of 16 across all benchmarks. LLaDA-V uses
+Table 5. Optimization settings for MAC and MKR.
+Setting
+MAC
+MKR
+Epochs
+15 per block
+5
+Batch size
+4
+4
+Transformation / scale LR
+5 × 10−3
+1 × 10−4
+Weight / activation clipping LR
+5 × 10−2
+1 × 10−3
+16 tokens and 16 denoising steps for TextVQA, and two to-
+kens and two steps for the remaining benchmarks.
+For both LaViDa models, we evaluate Full-DLM and
+Prefix-DLM. Full-DLM uses bidirectional attention over
+the entire sequence without prefix KV caching. Prefix-DLM
+restricts image–prompt prefix tokens to attending within the
+prefix, allowing their keys and values to be cached across
+denoising steps, while response tokens can attend to the
+full sequence. The two configurations share identical model
+weights, quantization parameters, and other evaluation set-
+tings; only the attention mask and prefix KV caching dif-
+fer. No additional calibration is performed for Prefix-DLM.
+LLaDA-V retains its native bidirectional attention.
+B. Additional Experimental Results
+B.1. Comparison with MLLM and dLLM Quanti-
+zation Methods
+Table 6 extends our comparison of QuaRot [2], Spin-
+Quant [21], and FlatQuant [31] to MLLM quantization
+methods, MBQ [13] and ImpQuant [50], and dLLM quan-
+tization methods, DLLMQuant [38] and FAIR-Calib [9].
+We evaluate these methods on LLaDA-V, LaViDa-LLaDA,
+and LaViDa-Dream under W4A4KV16, including both
+Full-DLM and Prefix-DLM configurations for LaViDa.
+All methods use the same pool of 128 COCO image–
+caption pairs for multimodal calibration and follow the
+same benchmark-specific evaluation protocols within each
+model and decoding configuration. The Avg. column re-
+ports the mean of the per-benchmark score ratios to the cor-
+responding full-precision model, expressed as a percentage.
+As official implementations of DLLMQuant and FAIR-
+Calib were unavailable at the time of our experiments, we
+independently reimplemented both methods based on their
+respective papers. Before extending them to multimodal
+models, we checked their implementations through text-
+only dLLM evaluations on PIQA [4] and GSM8K [6]. For
+the multimodal adaptations, we retained the original quan-
+tization mechanisms and the quantization hyperparameters
+explicitly reported in each paper, apart from the calibration-
+data changes described here. Implementation details and
+numerical settings not specified in the papers were selected
+by us and fixed for the reported experiments. Accordingly,
+the results marked with an asterisk are obtained from our
+paper-based implementations adapted to multimodal mod-
+13
+
+
+Table 6. Performance comparison on LLaDA-V-8B, LaViDa-LLaDA-8B, and LaViDa-Dream-7B across seven multimodal benchmarks.
+Both Full-DLM and Prefix-DLM configurations are evaluated for LaViDa. All quantized models use W4A4KV16. Avg. denotes the arith-
+metic mean of per-benchmark score ratios to the corresponding full-precision model, expressed as a percentage. DLLMQuant++ denotes
+the QuaRot-based variant [38]. Results marked with ∗are from our paper-based reimplementations. Bold indicates the best reported result
+among quantized methods within each configuration. Dashes indicate unreported results.
+Method
+MMMU
+Acc. ↑
+MME
+P+C ↑
+AI2D
+Acc. ↑
+MMStar
+Avg. ↑
+POPE
+F1 ↑
+TextVQA
+VQA Score ↑
+SEED-I
+Acc. ↑
+Avg.
+Rel. (%) ↑
+LLaDA-V-8B
+Original (FP16)
+49.00
+1994.99
+77.78
+60.37
+86.86
+64.36
+74.78
+100.00
+QuaRot (NeurIPS 2024)
+47.44
+1975.48
+77.30
+57.25
+86.60
+60.27
+74.17
+97.51
+SpinQuant (ICLR 2025)
+45.67
+1870.63
+75.84
+57.34
+86.49
+59.38
+74.21
+95.79
+FlatQuant (ICML 2025)
+46.78
+1965.83
+77.10
+58.87
+86.70
+63.38
+74.43
+98.35
+MBQ (CVPR 2025)
+22.78
+110.28
+8.19
+4.05
+65.13
+0.00
+4.31
+21.43
+ImpQuant (ICML 2026)
+35.00
+1403.92
+57.48
+43.87
+75.49
+0.85
+67.65
+66.72
+DLLMQuant++∗(ICML 2026)
+33.11
+803.72
+49.71
+37.18
+14.84
+6.18
+46.20
+45.97
+FAIR-Calib∗(ICML 2026)
+47.56
+1962.98
+76.13
+58.49
+87.17
+61.95
+74.57
+98.08
+CommitQuant (ours)
+48.11
+1958.55
+77.33
+59.41
+86.98
+63.07
+74.63
+98.87
+LaViDa-LLaDA-8B (Full-DLM)
+Original (BF16)
+44.33
+1722.44
+69.27
+45.72
+83.41
+58.84
+66.42
+100.00
+QuaRot (NeurIPS 2024)
+42.22
+1682.27
+68.56
+46.16
+82.94
+57.78
+66.04
+98.56
+SpinQuant (ICLR 2025)
+42.11
+1642.67
+68.36
+46.20
+82.65
+57.92
+65.39
+98.01
+FlatQuant (ICML 2025)
+43.11
+1624.46
+69.13
+46.11
+83.13
+58.38
+66.30
+98.70
+MBQ (CVPR 2025)
+25.33
+370.68
+8.45
+3.16
+41.01
+5.38
+11.04
+24.67
+ImpQuant (ICML 2026)
+34.22
+1348.35
+53.82
+37.49
+81.55
+43.86
+59.21
+82.38
+DLLMQuant++∗(ICML 2026)
+36.00
+1520.42
+64.57
+42.93
+84.34
+44.98
+59.01
+89.00
+FAIR-Calib∗(ICML 2026)
+44.00
+1628.99
+69.27
+46.27
+83.86
+57.85
+66.66
+99.18
+CommitQuant (ours)
+44.22
+1686.55
+69.27
+46.34
+83.53
+58.27
+66.98
+99.86
+LaViDa-LLaDA-8B (Prefix-DLM)
+Original (BF16)
+44.22
+1694.40
+70.08
+46.87
+83.75
+56.33
+66.61
+100.00
+QuaRot (NeurIPS 2024)
+41.89
+1691.96
+67.94
+45.46
+83.36
+54.80
+66.89
+97.97
+SpinQuant (ICLR 2025)
+41.00
+1688.22
+67.26
+43.75
+83.62
+54.50
+65.42
+96.64
+FlatQuant (ICML 2025)
+42.78
+1641.03
+68.78
+45.52
+84.13
+55.42
+66.54
+98.23
+MBQ (CVPR 2025)
+24.89
+378.20
+3.79
+1.66
+46.84
+1.98
+4.73
+22.01
+ImpQuant (ICML 2026)
+33.33
+1429.88
+51.49
+39.89
+80.55
+38.59
+59.28
+81.72
+DLLMQuant++∗(ICML 2026)
+37.22
+1531.88
+63.41
+41.89
+84.02
+42.92
+59.35
+88.58
+FAIR-Calib∗(ICML 2026)
+44.00
+1633.65
+68.62
+44.39
+83.21
+56.11
+66.71
+98.24
+CommitQuant (ours)
+43.22
+1702.46
+69.14
+45.41
+84.00
+55.61
+66.92
+99.03
+LaViDa-Dream-7B (Full-DLM)
+Original (BF16)
+42.33
+1839.15
+68.43
+46.21
+85.91
+57.45
+69.75
+100.00
+QuaRot (NeurIPS 2024)
+40.33
+1805.76
+67.68
+45.96
+85.12
+56.38
+68.79
+98.24
+SpinQuant (ICLR 2025)
+40.78
+1778.91
+68.01
+44.52
+85.13
+54.99
+68.76
+97.45
+FlatQuant (ICML 2025)
+40.67
+1768.59
+68.48
+45.91
+86.20
+56.32
+69.26
+98.48
+MBQ (CVPR 2025)
+26.11
+733.00
+4.95
+6.41
+51.32
+5.28
+7.75
+28.95
+ImpQuant (ICML 2026)
+31.44
+1504.83
+55.31
+38.66
+79.57
+34.64
+61.49
+80.24
+DLLMQuant++∗(ICML 2026)
+33.67
+1506.68
+62.18
+42.16
+84.57
+35.98
+62.85
+84.96
+FAIR-Calib∗(ICML 2026)
+41.22
+1763.29
+67.88
+45.37
+86.15
+54.54
+69.75
+97.98
+CommitQuant (ours)
+41.56
+1838.74
+67.81
+45.19
+85.77
+56.71
+69.39
+99.01
+LaViDa-Dream-7B (Prefix-DLM)
+Original (BF16)
+42.33
+1856.16
+68.85
+45.30
+85.84
+57.03
+69.73
+100.00
+QuaRot (NeurIPS 2024)
+39.78
+1756.27
+67.00
+43.55
+85.44
+56.31
+68.85
+97.01
+SpinQuant (ICLR 2025)
+40.56
+1747.62
+66.68
+43.45
+84.96
+54.39
+68.62
+96.50
+FlatQuant (ICML 2025)
+42.11
+1754.16
+68.43
+44.60
+86.20
+56.17
+69.37
+98.60
+MBQ (CVPR 2025)
+26.56
+324.15
+1.17
+1.05
+57.54
+3.13
+2.09
+22.82
+ImpQuant (ICML 2026)
+28.78
+1511.64
+53.30
+29.41
+78.85
+32.32
+57.44
+74.67
+DLLMQuant++∗(ICML 2026)
+35.22
+1465.48
+62.08
+40.54
+84.32
+34.77
+63.31
+84.54
+FAIR-Calib∗(ICML 2026)
+41.33
+1798.95
+68.07
+44.48
+86.00
+56.23
+69.37
+98.55
+CommitQuant (ours)
+42.22
+1817.04
+68.20
+44.81
+85.73
+56.46
+69.44
+99.15
+14
+
+
+els, rather than results reported by the original authors.
+For DLLMQuant [38], we implement the variant based
+on QuaRot [2], DLLMQuant++, retaining its three com-
+ponents: Temporal-Mask Adaptive Sampling (TMAS),
+Interaction-Aware Activation Quantization (IA-AQ), and
+Certainty-Guided Quantization (CGQ). TMAS constructs
+calibration states covering different diffusion timesteps and
+masking ratios. IA-AQ uses attention interactions to guide
+activation quantization, while CGQ incorporates mask
+status and token confidence into Hessian-based weight-
+quantization error compensation. In our multimodal adap-
+tation, the shared COCO image–caption pairs provide the
+image-conditioned inputs for calibration-state collection.
+For FAIR-Calib [9], we preserve its two-stage procedure.
+In Stage I, teacher probing, the full-precision teacher pro-
+cesses 512 questions from the GSM8K training split us-
+ing random commits, a 256-token generation window, and
+256 diffusion steps. The resulting fixed position prior com-
+bines frontier-hit information with masked-stage teacher
+reliability. In Stage II, static weight calibration, we re-
+place the text-only calibration corpus with the shared 128
+COCO image–caption pairs and optimize the layer-wise
+calibration parameters through off-policy teacher forcing
+with a position-weighted hidden-state MSE. The Stage I
+prior remains fixed during this optimization. Thus, FAIR-
+Calib uses the same multimodal calibration pool as the other
+methods, together with an additional text-only probing set
+for estimating its prior.
+MBQ and ImpQuant exhibit substantial performance
+degradation under W4A4 in the evaluated multimodal dif-
+fusion models. For example, their average relative perfor-
+mance on LLaDA-V is 21.43% and 66.72%, respectively.
+Severe degradation of MBQ under W4A4 has also been re-
+ported for autoregressive VLMs in SplitQ [49]. Our adapted
+DLLMQuant implementation likewise exhibits pronounced
+degradation in the multimodal setting. On LLaDA-V, it re-
+tains only 45.97% of full-precision performance on aver-
+age, with particularly large losses on POPE and TextVQA.
+These results indicate that retaining the original dLLM
+quantization mechanisms does not, by itself, ensure ef-
+fective transfer to multimodal diffusion models under our
+adaptation protocol.
+FAIR-Calib [9] preserves substantially more perfor-
+mance, but the advantage over FlatQuant reported for text-
+only dLLMs does not translate into a consistent improve-
+ment in our multimodal evaluation. On LLaDA-V, FAIR-
+Calib achieves 98.08% average relative performance, com-
+pared with 98.35% for FlatQuant. It improves MMMU
+and POPE over FlatQuant but scores lower on AI2D and
+TextVQA. On LaViDa-Dream under Full-DLM, its remain-
+ing gap to CommitQuant is particularly evident on MME
+and TextVQA, with deficits of 75.45 and 2.17 points, re-
+spectively.
+Table 7. Sensitivity to calibration set selection on LaViDa-LLaDA.
+Scores are averaged over MMMU, MME, MMStar, AI2D, and
+RealWorldQA after normalization to FP (100%). α denotes the
+relative reconstruction weight. Green values show gains over
+FlatQuant in percentage points. The final row reports the mean
+and sample standard deviation.
+Calibration Set
+FlatQuant
+CommitQuant (ours)
+α
+1
+98.70
+99.86 (+1.16)
+1.28
+2
+98.53
+99.55 (+1.02)
+1.28
+3
+99.79
+100.16 (+0.37)
+1.29
+4
+99.21
+99.63 (+0.42)
+1.27
+5
+98.16
+99.63 (+1.47)
+1.27
+Mean ± SD
+98.88 ± 0.63
+99.77 ± 0.25 (+0.89)
+1.28 ± 0.01
+Table 8. Ablation of MAC and MKR on LaViDa-Dream-7B. All
+configurations use response-only masked calibration (ROMC).
+The first row reports the ROMC-only baseline.
+Calibration components
+MMMU
+MME
+MAC
+MKR
+Acc. (%) ↑
+Perception ↑
+Cognition ↑
+Total ↑
+41.33
+1407.91
+369.64
+1777.56
+✓
+41.44
+1436.19
+361.79
+1797.97
+✓
+41.48
+1418.04
+383.21
+1801.25
+✓
+✓
+41.56
+1450.53
+388.21
+1838.74
+CommitQuant achieves the highest reported average rel-
+ative performance across all five configurations. Its per-
+benchmark lead is less widespread on LaViDa-Dream un-
+der Full-DLM: it ranks first on three of seven benchmarks,
+compared with five (including one tie) on LaViDa-LLaDA
+under Full-DLM. In the Dream Full-DLM setting, other
+methods lead on AI2D, MMStar, POPE, and SEED-I. Un-
+der Prefix-DLM, CommitQuant leads on three benchmarks
+for LaViDa-LLaDA and five for LaViDa-Dream.
+B.2. Ablation Studies
+Sensitivity to calibration sample selection.
+Table 7 eval-
+uates sensitivity to calibration data selection on LaViDa-
+LLaDA using five random seeds, each defining a subset of
+128 COCO training image–caption pairs. Both methods use
+the same subset for each seed, and we independently esti-
+mate the MAC weight α for each calibration set. The esti-
+mated weights remain stable at 1.28 ± 0.01. CommitQuant
+outperforms FlatQuant across all five subsets, with an aver-
+age gain of 0.89 percentage points. Across five benchmarks,
+including RealWorldQA [35], mean FP-normalized scores
+are 99.77 ± 0.25% for CommitQuant and 98.88 ± 0.63%
+for FlatQuant.
+Component ablation on LaViDa-Dream.
+Table 8 ex-
+tends the calibration-component ablation on LaViDa-
+LLaDA to LaViDa-Dream-7B, using identical ROMC in-
+puts across configurations. MAC and MKR each improve
+MMMU accuracy and total MME over the ROMC base-
+line. Combining them achieves the best results across all re-
+15
+
+
+Vision
+Text
+(a) DOCCI
+2 × 10-5
+3 × 10-5
+5 × 10-5
+10
+20
+30
+40
+50
+Low discrepancy
+High CE gradient
+High discrepancy
+High CE gradient
+Low discrepancy
+Low CE gradient
+High discrepancy
+Low CE gradient
+Commitment discrepancy (%)
+(b) COCO
+2 × 10-5
+3 × 10-5
+5 × 10-5
+10-4
+2 × 10-4
+3 × 10-4
+5 × 10-4
+0
+10
+20
+30
+40
+50
+60
+Commitment discrepancy (%)
+(c) nocaps
+10-5
+2 × 10-5
+3 × 10-5
+5 × 10-5
+0
+5
+10
+15
+20
+Commitment discrepancy (%)
+Mean absolute CE gradient
+Figure 9. CE gradients and commitment discrepancy across datasets. Results on LaViDa-LLaDA-8B using five randomly sampled sets
+of 128 images from each dataset. Contours show per-image measurement distributions; stars and triangles denote modality means. Across
+all three datasets, visual features exhibit smaller mean absolute CE gradients but greater mean commitment discrepancy than textual prefix
+features.
+ported metrics, reaching 41.56% on MMMU and 1838.74
+on MME. In particular, adding MAC to MKR improves
+MME by 37.49 points. These results support the comple-
+mentary benefits of the two calibration stages on the Dream-
+based model.
+Modality sensitivity across datasets.
+We extend the
+modality sensitivity analysis to COCO [19], DOCCI [25],
+and nocaps [1] using LaViDa-LLaDA-8B. For each dataset,
+we randomly sample five subsets of 128 images each. For
+each image, we measure mean absolute CE gradients of vi-
+sual and textual prefix features and commitment discrep-
+ancy under modality-specific quantization-error injection,
+following Section A.3. Both interventions use the same FP
+decoding states. Figure 9 shows the per-image distributions.
+Across all three datasets, visual features exhibit smaller
+mean absolute CE gradients than textual features, yet visual
+quantization-error injections produce greater mean commit-
+ment discrepancy. Thus, the modality ordering suggested by
+CE-gradient magnitude is reversed when sensitivity is mea-
+sured through actual changes in commitment decisions. The
+consistency of this pattern across datasets indicates that the
+mismatch observed on COCO is not confined to that dataset.
+These results further support measuring commitment dis-
+crepancy directly when determining the relative reconstruc-
+tion priority of visual and textual features.
+B.3. Additional Qualitative Comparisons
+We compare FP, ImpQuant, DLLMQuant, FAIR-Calib,
+and CommitQuant on selected DOCCI [25] images using
+LaViDa-LLaDA-8B. All methods share the same prompt
+and decoding settings within each example. Figure 10
+presents five short-response examples generated with a 32-
+token budget and 16 denoising steps. We instruct the model
+to “Describe only what is visible. Output only the sentence.”
+CommitQuant reproduces the FP response in all five ex-
+amples. For example, DLLMQuant changes the Beetle to
+a “van” and the chair count from four to three. ImpQuant
+and DLLMQuant describe the cake as “ice cream,” while
+FAIR-Calib retains the main food description but repeats
+“cream.”
+We further examine longer responses in Figs. 11 and 12.
+For the ceiling example, we use 128 tokens and 128 de-
+noising steps with the prompt: “Describe the visible image
+in three complete sentences totaling 50–80 words. In the
+first sentence identify the main subjects. In the second de-
+scribe their visible appearance and spatial arrangement. In
+the third describe the surrounding scene. Do not invent de-
+tails or identify a person, brand, or location unless clearly
+visible. Output only the caption.” For the chalk-drawing ex-
+ample, we use 256 tokens and 256 denoising steps with the
+prompt: “Describe the image in one detailed paragraph of
+approximately 100–140 words, using complete sentences.
+Start by identifying the main subject or objects. Describe
+their visible attributes, including colors, shapes, counts,
+and actions, then explain their spatial relationships and
+the surrounding scene. Include distinctive background de-
+tails and clearly readable text when relevant. Describe only
+what is supported by the image; do not guess identities, lo-
+cations, or obscured text. Output only the description, with
+no heading or introduction, and finish with a complete sen-
+tence.” CommitQuant achieves the highest word-level F1
+agreement with FP in both examples (80.33% and 85.45%).
+Responses are shown verbatim; lexical agreement with FP
+does not establish image-grounded factual accuracy.
+16
+
+
+Prompt: Describe only what is visible. Output only the sentence.
+(a) test_01771
+FP
+A classic Volkswagen Beetle is parked on a residential street.
+ImpQuant
+A grey Volkswagenksw parked on a driveway.
+DLLMQuant
+A blue van is parked on a sidewalk.
+FAIR-Calib
+A blue Volkswagen Beetle is parked on a sidewalk.
+CommitQuant
+(ours)
+A classic Volkswagen Beetle is parked on a residential street.
+(b) test_00649
+FP
+Four orange folding chairs are on the sand.
+ImpQuant
+Four orange orange lawn chairs are sitting on in a row.
+DLLMQuant
+Three orange plastic lawn ares on the beach.
+FAIR-Calib
+Four orange chairs are outside in a row.
+CommitQuant
+(ours)
+Four orange folding chairs are on the sand.
+(c) test_04641
+FP
+Two images of hands and plants on a green door.
+ImpQuant
+Two green doors painted on the side of building.
+DLLMQuant
+A decorative painting on the side of a brick building.
+FAIR-Calib
+Two green of a and plant windows on a building.
+CommitQuant
+(ours)
+Two images of hands and plants on a green door.
+(d) test_00715
+FP
+A plate of cake and whipped cream on a red table.
+ImpQuant
+A piece of ice cream and a spoon sitting on a red table.
+DLLMQuant
+A slice of ice cream sits on a wooden table.
+FAIR-Calib
+A slice of cake and whipped cream cream on a red table.
+CommitQuant
+(ours)
+A plate of cake and whipped cream on a red table.
+(e) test_01089
+FP
+A tall street lamp is in front of a stone building.
+ImpQuant
+An ornate lamp in front of a a building.
+DLLMQuant
+A ornate metal post in front of a brick building.
+FAIR-Calib
+A street lamp lamp is located in front of a building.
+CommitQuant
+(ours)
+A tall street lamp is in front of a stone building.
+Figure 10. Qualitative comparison on DOCCI. Responses from FP, ImpQuant, DLLMQuant, FAIR-Calib, and CommitQuant on five
+selected DOCCI images, evaluated using LaViDa-LLaDA-8B under Full-DLM with a 32-token generation budget and 16 denoising steps.
+All responses are shown verbatim. Colored phrases highlight selected descriptive differences or word repetitions. CommitQuant reproduces
+the FP response in all five examples, illustrating preservation of FP descriptions.
+17
+
+
+Long-response comparison on DOCCI
+test_00833
+Original image
+Full precision (reference)
+The image captures a scene of urban artistry, featuring a collection of chalk 
+drawings on a concrete surface. The main subjects are the drawings, which vary in 
+style and color, displaying a range of shapes and figures. The drawings are 
+arranged in a spontaneous manner, with some overlapping and others spaced 
+apart, creating a sense of randomness and creativity. The background is a textured 
+concrete surface, which contrasts with the smooth lines of the chalk drawings. The 
+presence of leaves on the ground suggests the image was taken in a season where 
+leaves have fallen, likely in the autumn. The image does not provide any direct 
+information about the location or the identity of the artists.
+CommitQuant (ours)
+Word agreement with FP (F1): 85.45%
+The image captures a scene of urban artistry, featuring a collection of chalk drawings on a concrete
+surface. The main subjects are the drawings, which vary in style and color, displaying a range of shapes
+and figures. The drawings are arranged in a seemingly random manner, with some overlapping and
+others spaced apart. The background is a textured concrete surface, which contrasts with the smooth
+chalk drawings. The presence of leaves on the ground suggests the photo was taken in a season where
+leaves have fallen. The image conveys a sense of spontaneous creativity and individual expression.
+FAIR-Calib
+Word agreement with FP (F1): 52.71%
+The image captures a scene of urban artistry, with a variety of drawings and scribbles on a concrete
+surface. The main subjects are the chalk drawings, which include a range of shapes and colors. The
+largest drawing is a wheel, characterized by a circular body and a central hub, with a set of radiating
+spokes. The wheel is surrounded by a multitude of smaller shapes and lines, creating a complex network
+of patterns and designs. The colors used in the drawings are varied, with shades of blue, pink, and white, 
+adding a vibrant touch to the scene. The spatial relationships of the objects suggest a deliberate
+arrangement, with the wheel as the focal point, surrounded by the smaller elements. The background is a
+gray concrete surface, providing a stark contrast to the colorful drawings. The image does not provide any
+discernible text.
+ImpQuant
+Word agreement with FP (F1): 45.79%
+The image captures a scene of urban artistry, where the sidewalk's surface serves as a canvas for a
+variety of chalk drawings. The main subjects include a stylized giraffe, characterized by its elongated neck
+and spotted pattern, which stands out amidst the more abstract designs. The giraffe's body is outlined in a
+light blue hue, contrasting with the darker shades of the pavement. The positioning of the giraffe and the
+surrounding designs creates a sense of depth and movement within the image. The overall effect is a
+snapshot of urban creativity, encapsulating the spontaneous nature of street art.
+DLLMQuant
+Word agreement with FP (F1): 33.71%
+The image captures a scene of urban artistry, with a monochromatic palette of pink and blue hues. The
+central subject is a stylized depiction of a giraffe, characterized by a long neck and a series of dark-
+colored spots. This giraffe is the focal point of the image, with the pink and blue spots adding a
+contrasting element. Surrounding the giraffe, various
+FP-aligned words (LCS)
+Other words
+Responses shown verbatim, including incomplete endings.
+Scores measure lexical agreement with FP, not image-grounded accuracy. Case and punctuation are ignored.
+Figure 11. Long-response agreement with FP. Word-level agreement with the FP reference on DOCCI sample test 00833, evaluated
+using LaViDa-LLaDA-8B.
+18
+
+
+Long-response comparison on DOCCI
+test_01759
+Original image
+Full precision (reference)
+The main subjects of the image are the ornate ceiling decorations, 
+which include a central medallion with a floral motif and surrounding 
+decorative patterns. The medallion is centrally located and is the focal 
+point of the design, with the surrounding patterns radiating from it. 
+The surrounding scene is a continuation of the ceiling's design, 
+featuring additional floral and decorative motifs.
+CommitQuant (ours)
+Word agreement with FP (F1): 80.33%
+The main subjects of the image are the ornate ceiling decorations, which include a
+central medallion with a floral motif and surrounding decorative patterns. The medallion is
+the focal point, surrounded by a variety of floral and geometric patterns that create a
+symmetrical design. The surrounding scene is a continuation of the ceiling's design, with
+the decorative patterns extending towards the walls.
+FAIR-Calib
+Word agreement with FP (F1): 53.06%
+The main subjects of the image are the ornate ceiling decorations, which include a
+central medallion with a floral motif and a surrounding pattern of foliage. The medallion is
+characterized by a mix of gold and green hues, with a variety of flowers and leaves
+incorporated into its design. The surrounding pattern features a blend of green and blue
+tones, with a mix of leaves and vines. The surrounding scene is a plain, white ceiling with
+a matte finish, providing a stark contrast to the intricate decorations.
+ImpQuant
+Word agreement with FP (F1): 42.28%
+This image showcases a ceiling fresco adorned with a symmetrical floral design. The
+central motif is a radiant sun surrounded by a wreath of flowers, radiating a warm glow. 
+Surrounding this central motif are floral designs that create a symmetrical pattern. The
+color palette is harmonious, with gold accents interspersed throughout the design. The
+overall scene conveys a sense of tranquility and elegance.
+DLLMQuant
+Word agreement with FP (F1): 42.48%
+<start of description>
+The image displays a close-up view of the ceiling, showcasing decorative elements. The
+most prominent feature is the ornate border, which is a vibrant shade of yellow. This
+border is adorned with floral designs in various shades of green, interspersed with blue
+accents that complement the floral motif. The
+FP-aligned words (LCS)
+Other words
+Responses shown verbatim, including incomplete endings.
+Scores measure lexical agreement with FP, not image-grounded accuracy. Case and punctuation are ignored.
+Figure 12. Long-response agreement with FP. Word-level agreement with the FP reference on DOCCI sample test 01759, evaluated
+using LaViDa-LLaDA-8B.
+19
