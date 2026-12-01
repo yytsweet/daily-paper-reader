@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-11-30</span>
+      <span class="dpr-home-dashboard-kicker">2026-11-22 ~ 2026-12-01</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 21 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 19 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>9</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-11-30 19:38:47 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-01 02:38:17 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,9 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日筛读21篇论文，精读9篇、速读12篇，聚焦机器人操作与多模态模型效率。最值得关注的是SteerUMI用分布式UMI设备实现无机器人参与的人在环后训练，以及CommitQuant为多模态扩散语言模型做量化，二者均获9.0分。普通读者可优先看这两篇精读论文，再按兴趣补读速读中的机器人运动表示与VLA记忆方向。</p>
+<p>本期盘点19篇机器人感知与操作论文，精读7篇、速读12篇，重点集中在端侧视觉编码与奖励学习。</p>
+<p>最值得看的是两篇8.0分精读：一篇探索无直通估计器的三元视觉编码器如何服务机载机器人感知，另一篇用反事实数据改进操作任务中的奖励学习；速读里“世界-动作模型对比VLA”的长程双臂操作研究也值得顺带一看。</p>
+<p>普通读者可先读这两篇精读，再挑一篇世界模型/VLA对比文，带着“感知如何压缩、数据如何选对”的问题去读。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -78,12 +80,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">9 篇</strong>
+    <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="SteerUMI: Robot-Free Human-in-the-Loop Post-Training on Distributed UMI Devices">SteerUMI: Robot-Free Human-in-the-Loop Post-Training on Distributed UMI Devices</span></li><li><span class="dpr-home-dashboard-paper-title" title="CommitQuant: Commitment-Aware Quantization for Multimodal Diffusion Language Models">CommitQuant: Commitment-Aware Quantization for Multimodal Diffusion Language Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="Anchoring Attention in Clutter: Mask-Guided Latent Distillation for Vision-Language-Action Towards Dexterous Grasping">Anchoring Attention in Clutter: Mask-Guided Latent Distillation for Vision-Language-Action Towards Dexterous Grasping</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Ternary Vision Encoders Without the Straight-Through Estimator: Toward Onboard Robot Perception">Ternary Vision Encoders Without the Straight-Through Estimator: Toward Onboard Robot Perception</span></li><li><span class="dpr-home-dashboard-paper-title" title="The Right Kind of Wrong: Counterfactual Data for Reward Learning in Manipulation">The Right Kind of Wrong: Counterfactual Data for Reward Learning in Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="GROW: Grounding with Long-Term Awareness for Skill-Incremental Robotic Manipulation">GROW: Grounding with Long-Term Awareness for Skill-Incremental Robotic Manipulation</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>7</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>2</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>5</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>2</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,9 +96,9 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="SGMR: Learning Sparse Geometric Motion Representations for Robust Robotic Manipulation">SGMR: Learning Sparse Geometric Motion Representations for Robust Robotic Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="SeGo-WAM: Does Action Need Appearance? Semantics and Geometry Suffice">SeGo-WAM: Does Action Need Appearance? Semantics and Geometry Suffice</span></li><li><span class="dpr-home-dashboard-paper-title" title="Mem-TTT: Plug-in Memory for Pretrained VLAs via Recall-Supervised Test-Time Training">Mem-TTT: Plug-in Memory for Pretrained VLAs via Recall-Supervised Test-Time Training</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Imagination Needs the Right History: World-Action Models versus VLAs for Long-Horizon Dexterous Bimanual Manipulation">Imagination Needs the Right History: World-Action Models versus VLAs for Long-Horizon Dexterous Bimanual Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="Long-horizon Compositional Manipulation via Meta-Network Dynamic Adaptation">Long-horizon Compositional Manipulation via Meta-Network Dynamic Adaptation</span></li><li><span class="dpr-home-dashboard-paper-title" title="M-WAM: Motion-Centric World Action Model">M-WAM: Motion-Centric World Action Model</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>11</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>12</strong></span></div>
 </section>
 </div>
 
