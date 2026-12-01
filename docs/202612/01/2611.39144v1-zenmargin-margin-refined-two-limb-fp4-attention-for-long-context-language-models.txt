@@ -1,0 +1,4302 @@
+ZenMargin: Margin-Refined Two-Limb FP4 Attention
+for Long-Context Language Models
+Yingwei Song1,3
+Tony Zhu2
+Kelly Peng3
+Yuan Gao
+Huanrui Yang1,3
+1University of Arizona
+2Tsinghua University
+3First Intuition
+{yingwei,huanruiyang}@arizona.edu
+me@tonyzoo.com
+kelly@firstintuition.ai
+williamgaoharvard@gmail.com
+Code: https://github.com/wrencanfly/ZenMargin
+Qwen2.5-7B
+(31K real)
+Nanbeige-3B
+(31K real)
+Llama-3.1-8B
+(64K real)
+0
+250
+500
+750
+1000
+E2E throughput (TFLOPS, ↑)
+211
+216
+216
+881
+867
+947
+(a) Real-activation attention speed
+8K
+16K
+32K
+64K
+128K
+context length T (real Llama-8B)
+1×
+2×
+3×
+4×
+E2E speed-up vs. BF16 ( ↑)
+4.44×
+3.50×
+2.74×
+2.45×
+(b) Long-context scaling
+Qwen-7B
+R-16K
+Qwen-3B
+R-32K
+Phi-4
+R-32K
+Phi-4
+LB-6
+60%
+75%
+90%
+100%
+retained BF16 score (%, ↑)
+96
+99
+92
+100
+91
+98
+88
+99
+(c) Autoregressive quality (Δ = 1)
+BF16 FA2
+ThriftAttn (5%)
+1-limb FP4 (ctr)
+1-limb+FWHT
+SageAttn2++ (8-bit)
+K8V4-wide (12w)
+ZenMargin (ours)
+Figure 1: Speed and standardized autoregressive quality of ZenMargin (RTX 5090, SM120; higher is better). (a) E2E attention through-
+put on real activations (Qwen2.5-7B 31K, Nanbeige-3B 31K, Llama-3.1-8B 64K 8-layer mean): ZenMargin-FWHT (∆=1) reaches 867–
+947 TFLOPS (4.01–4.38× FA2), outperforming SageAttention2++, ThriftAttention 5%, and 12-warp K8V4-wide with 44% less KV memory
+than BF16. (b) Real 8K–128K Llama-3.1-8B scaling: ZenMargin-FWHT reaches 4.44× (967 TFLOPS), while ThriftAttention 5% caps at
+2.45× (below SageAttention2++ at 2.74×). (c) Autoregressive RULER and oﬀicial LongBench scores normalized to BF16 (100%): clean
+causal 1-limb FP4 degrades even with FWHT (88–96%), whereas ZenMargin-FWHT (∆=1) recovers 98–100% of BF16 accuracy across all
+LLMs (Table 3).
+Abstract
+Long-context LLM serving faces a frustrating trade-off on 4-
+bit tensor cores: uniform 4-bit attention degrades long-range
+retrieval, while selective FP16 fallback forces systems to keep
+a full-precision KV cache and leaves decoding unaccelerated.
+We show that no FP16 backup is needed. Analyzing why 4-
+bit retrieval fails reveals two root causes: quantization error
+concentrates along a few dominant key directions—creating
+strongly correlated score errors—and retrieval heads operate
+with narrow score margins where modest 4-bit noise flips the
+winning key. ZenMargin resolves both directly in 4-bit preci-
+sion. It smooths keys with causal centering and a lightweight
+Hadamard transform, then splits every KV pair into a primary
+4-bit tensor and a residual 4-bit tensor under a shared scale
+(two-limb NVFP4). During prefill, an online margin gate
+reads only the primary 4-bit limb for 95–99% of blocks and re-
+fines the remaining 1–5% of near-peak blocks natively on FP4
+tensor cores; during decoding, ZenMargin-Cache reuses the
+exact same split layout with zero repacking.
+Across six open LLMs on a single RTX 5090 (up to 128K
+context), ZenMargin is simultaneously fast, compact, and
+faithful. It reaches 867–967 TFLOPS on real activations (4.0–
+4.4× FlashAttention-2, 1.5–1.6× SageAttention2++, and
+faster than FlashInfer NVFP4), holds flat throughput across
+diffuse and code workloads with zero degradation cliff, and
+speeds up 64K time-to-first-token by up to 1.9×. By cutting
+KV-cache memory 44% below BF16 while reading mostly
+the primary 4-bit limb, ZenMargin-Cache lifts 32-layer
+single-GPU serving throughput 2.1–2.9× over FlashInfer
+BF16—and outperforms FlashInfer FP8—across both long-
+input and incremental-flush Long-CoT workloads.
+With-
+out retraining, it matches BF16 accuracy across full 13-task
+RULER (up to 67.6K) and LongBench.
+1
+arXiv:2611.39144v1  [cs.LG]  28 Nov 2026
+
+
+Table 1: Low-bit causal attention on Blackwell (SM120). Storage:
+KV B/key/head (d=128). Speed: E2E ×FA2 on real Llama-3.1-8B
+64K activations (8-layer mean, RTX 5090; Table 2). Quality: Llama-
+3.1-8B 10-task LongBench (n=300; Table 3).
+Method
+Selection
+Refined path
+B/key ×FA2 LB-10
+FlashAttn-2 (BF16)
+—
+—
+512
+1.00× 49.14
+SageAttention2++ (GQA)
+—
+INT8 / FP8
+512†
+2.69× 49.22
+K8V4-wide (12w)
+—
+INT8 / NVFP4 204
+3.50× 49.05
+ZenMargin (1-limb+FWHT)
+—
+NVFP4
+144
+4.82× 48.10
+ThriftAttention (5%)
+¯q·¯k top-f
+FP16 copy
+512+† 2.45× 49.50
+ZenMargin-FWHT (∆=1)
+Online margin 2-limb NVFP4 288
+4.38×
+49.80
+ZenMargin-Band (∆=1, b4) Margin + band 2-limb NVFP4 308
+4.04× 48.95
+†Retains BF16/FP16 KV inputs (ThriftAttention also stores FP4). Unified
+prefill+decode ZenMargin-Cache reaches 49.74 LB-10 and outperforms
+production FlashInfer XQA FP8 (256 B/key) by 1.13–1.15× in 32-layer
+serving.
+1
+Introduction
+Serving long-context large language models (LLMs) runs
+into two coupled bottlenecks: compute-bound self-attention
+during prefill over tens of thousands of tokens [5], and
+memory-capacity and bandwidth limits on the resulting key–
+value (KV) cache during batched decoding.
+On NVIDIA
+Blackwell GPUs (SM120 / RTX 5090), block-scaled 4-bit
+floating-point (NVFP4) tensor cores run roughly 2× faster
+than INT8 and > 4.5× faster than BF16 [2, 32]. Turning that
+hardware speed into a practical long-context engine requires
+clearing three bars at once: outperforming dense 8-bit atten-
+tion end-to-end in prefill, preserving BF16 retrieval fidelity at
+64K+ tokens, and compressing KV memory and read band-
+width across both prefill and decoding without keeping a full-
+precision fallback copy.
+Why existing 4-bit approaches stall. Current 4-bit at-
+tention designs miss at least one of these three bars (Ta-
+ble 1). (1) Uniform 4-bit quantization leaves unconditioned
+1-limb NVFP4 with over 1 logit of score noise on retrieval
+heads, causing large accuracy drops on long-context multi-
+key retrieval even under exact causal masking (Section 5).
+(2) Uniform channel compensation (DeCo-Attention [14];
+ResQ [22]) protects a fixed low-rank subspace across all keys,
+yet residual 4-bit noise still disrupts thin-margin retrieval keys
+(Sections 3.3 and E). (3) Proxy-based selective FP16 (Thrif-
+tAttention [24]) selects a fixed top-f fraction of 64-key blocks
+via block-mean inner products ¯q · ¯k and refines them in FP16.
+Averaging over 64 keys dilutes an isolated needle by 64×;
+worse, because refinement runs in FP16 and future queries
+are unknown upfront, the system must retain a full FP16 KV
+cache—forfeiting KV compression and capping real 64K pre-
+fill throughput below dense 8-bit SageAttention2++.
+Insight 1: Condition the bulk, gate by exact-score mar-
+gin. Our design starts from diagnosing why 4-bit attention
+breaks and what an online selector must actually guarantee
+(Section 3). Analyzing how quantized score errors propagate
+through softmax (Proposition 1) reveals two complementary
+failure modes. First, unrotated 4-bit key errors are strongly
+correlated across tokens because key energy concentrates in
+a few dominant directions; removing per-head key DC bias
+and applying a lightweight Walsh–Hadamard rotation largely
+breaks this correlation at negligible cost. Second, 75–88%
+of long-context retrieval heads have gold-vs-distractor score
+margins below 1 logit. Rather than relying on lossy block-
+mean proxies, we refine any 64-key block whose cheap 4-
+bit maximum falls within a small logit margin ∆of the run-
+ning maximum. Crucially, a cheap-score online monotonic-
+ity lemma (Lemma 1) bridges to a stronger exact-score guar-
+antee (Theorem 1): once key conditioning pushes 1-limb
+score noise below the margin threshold, single-sweep online
+gating retains exact-important tokens and bounds unrefined
+squared attention mass independently of context length N.
+In practice, this refines only 1–5% of blocks at long context
+while capturing > 99.9% of squared attention mass.
+Insight 2:
+Split 4-bit refinement removes the FP16
+backup and unifies prefill with decoding. Why did prior
+selective methods need an FP16 KV cache in the first place?
+Because coarse scoring ran in 4-bit while refinement jumped
+to a separate FP16 tensor, forcing two incompatible layouts
+in memory. ZenMargin eliminates that split by encoding ev-
+ery KV tensor into two 4-bit halves under one shared per-
+head scale (Figure 3, Section 4): a primary NVFP4 limb
+(144 B/key) and a residual NVFP4 limb (144 B/key), total-
+ing 288 B/key—44% smaller than BF16. During prefill, 95–
+99% of long-context blocks read only the primary limb, while
+the 1–5% of margin-flagged blocks fetch the residual limb on
+demand and complete two-limb refinement natively on FP4
+tensor cores. Because prefill writes every block directly into
+this split layout, decoding (ZenMargin-Cache) consumes the
+exact same cache with zero repacking—reading only the pri-
+mary limb plus rare residual fetches (3.5× less KV traﬀic
+than BF16 and 1.75× less than FP8), and pairing naturally
+with static scales for bounded-tail incremental flushing dur-
+ing long chain-of-thought (Long-CoT) generation.
+Contributions. (i) Theory and diagnosis (Section 3): we
+show how correlated 4-bit score errors and sub-logit retrieval
+margins break uniform and proxy-gated FP4 (Proposition 1),
+and prove that conditioned online margin gating guaran-
+tees exact-important token retention and context-length-free
+squared-mass control (Lemma 1 and Theorem 1), validated
+across four LLM families. (ii) Unified algorithm and SM120
+system (Section 4): we introduce ZenMargin and ZenMargin-
+Cache, unifying zero-calibration key conditioning, shared-
+scale two-limb NVFP4 with no FP16 backup, a single-sweep
+asynchronous Blackwell prefill kernel, split-KV FlashDecod-
+ing, and bit-exact 64-token incremental flushing for long-
+output serving.
+(iii) End-to-end validation (Section 5):
+across six open LLMs on RTX 5090 (up to 128K), ZenMar-
+gin achieves 4.0–4.4× prefill speedup over FlashAttention-
+2 (1.5–1.6× over SageAttention2++, faster than FlashInfer
+NVFP4) with flat throughput on diffuse and code workloads,
+1.6–1.9× 64K TTFT speedup, BF16-equivalent accuracy on
+full 13-task RULER and LongBench, and 2.1–2.9× higher
+2
+
+
+32-layer serving throughput than FlashInfer BF16 (outper-
+forming FlashInfer FP8) across both long-input and Long-
+CoT workloads.
+Positioning. Decode-only FP4 KV caches [10, 13, 20]
+leave prefill unaccelerated, prefill-only kernels [9, 24, 32]
+omit KV compression, and concurrent TriAttention [30]
+pairs block skipping with 4/8-bit precision; ZenMargin uni-
+fies dense prefill and decoding in one two-limb NVFP4 lay-
+out without dropping tokens or keeping FP16 backups (Sec-
+tion 6).
+2
+Preliminaries
+Causal GQA attention. Consider a grouped-query attention
+(GQA) layer with H KV heads, group size G (Hq=HG), se-
+quence length T, and head dimension d=128. For query row
+i and causal keys j ≤i, exact attention computes logits sij =
+⟨qi, kj⟩/
+√
+d, weights pij = exp(sij −mi)/ P
+u≤i exp(siu −
+mi) with mi = maxu≤i siu, and output oi = P
+j≤i pijvj.
+FlashAttention [5, 6] tiles keys into 64-token stages and main-
+tains (mi, ℓi, oi) via online softmax rescaling without materi-
+alizing T × T scores.
+Block-scaled NVFP4 arithmetic.
+NVIDIA Blackwell
+(SM120) supports hardware block-scaled 4-bit floating-point
+(NVFP4) matrix multiplication [2]. An NVFP4 tensor X
+stores a per-head FP32 global scale gX = max |X|/(6 · 448),
+one unsigned 8-bit E4M3 microscale sb ∈[0, 448] per 16
+elements along the inner reduction axis, and 4-bit E2M1
+codes c ∈{±0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6}, decoding
+as ˆxb,u = gX · decE4M3(sb) · decE2M1(cb,u). Q, K are mi-
+croscaled along d=128 (8 blocks of 16 channels), while P, V
+are microscaled along each 64-key stage (4 blocks of 16 keys).
+On RTX 5090, NVFP4 tensor cores deliver roughly 2× the
+throughput of INT8 and > 4.5× BF16 (hardware PTX de-
+tails in Section B).
+Long-context evaluation metrics. We evaluate fidelity
+via (i) standardized autoregressive generation on RULER
+[15] (8K–67.6K, exact recall) and oﬀicial LongBench [4]
+(300 prompts/model) with paired bootstrap 95% confidence
+intervals, and (ii) teacher-forced diagnostics on LongBench
+and 32K–64K 2-hop JSON chains (Section E), measuring
+paired ∆logp (nats vs. BF16), greedy exact match (tf-ok),
+and tail failures (bad, < −0.3 nats).
+3
+Why FP4 Attention Fails on Long-
+Context LLMs
+To understand why uniform FP4 and heuristic selective
+or compensated FP4 schemes break down on long-context
+LLMs, we analyze how quantized score errors propagate
+through softmax, prove exact-score retention and context-
+length-free squared-mass guarantees for our online cheap-
+score margin gate, and diagnose the geometric origin of score
+noise.
+3.1
+Raw-Error Perturbation Decomposition
+and Online Margin Theory
+Fix a query row with exact logits s ∈RN, weights p =
+softmax(s), exact values {vj}N
+j=1, and output o = P
+j pjvj.
+To isolate score-quantization error, suppose a scheme refines
+keys R ⊆{1, . . . , N} and leaves U = Rc at 1-limb FP4
+with raw score errors ej = ˆsj −sj (end-to-end kernel error
+additionally includes ˆP FP4 quantization and 1-limb V error;
+Section 4.1).
+Proposition 1 (Raw-error first-order covariance decomposi-
+tion). Let A = [ p1(v1 −o), . . . , pN(vN −o) ] ∈Rd×N.
+Because PN
+j=1 pj(vj −o) = 0, the first-order softmax per-
+turbation δpj = pj(ej −P
+i piei) maps to the exact raw-
+error linear perturbation δolin = PN
+j=1 pjej(vj −o) = Ae.
+For raw score errors with mean µe = E[e] and covariance
+Σe = Cov(e),
+E∥δolin∥2 = tr(AΣeA⊤) + ∥Aµe∥2
+=
+N
+X
+j=1
+p2
+jVar(ej)∥vj −o∥2
+|
+{z
+}
+independent variance (Draw)
++ ∥Aµe∥2
+| {z }
+score bias
++
+X
+j̸=k
+pjpkCov(ej, ek)⟨vj −o, vk −o⟩
+|
+{z
+}
+cross-key covariance
+.
+(1)
+On any realization e, the exact independent-sign control
+Eξ∈{±1}N ∥A(ξ ⊙e)∥2 = PN
+j=1 p2
+je2
+j∥vj −o∥2 = Draw(e)
+isolates the raw diagonal without centering artifacts; when
+ej are zero-mean uncorrelated (σc on U, σr ≪σc on R),
+the unrefined term is bounded by σ2
+cV 2
+max
+P
+j∈U p2
+j (Vmax =
+maxj ∥vj −o∥).
+Why raw-error controls matter. Writing the diagonal
+in terms of centered errors ˜ej = ej −P
+i piei introduces
+spurious cross-key correlation even for i.i.d. ej (e.g., for
+p1=p2= 1
+2 and v1=1, v2=−1, ˜e2 = −˜e1 doubles the total-to-
+diagonal ratio despite independent e1, e2). Evaluating Equa-
+tion (1) directly on raw uncentered ej against both matched-
+variance Rademacher sign-flips (ξj ∈{±1}, matching Draw
+to 3 digits) and within-set random permutations (shuf, pre-
+serving marginal error distributions and set means on U, R
+separately) across four LLMs (Table 7) cleanly separates
+three regimes: (i) Without rotation (ctr-only, unrefined),
+true cross-key correlation amplifies linearized MSE by 3.53–
+4.10× over within-set shuffled errors; applying orthogonal
+FWHT slashes this ratio to 1.12–2.18× and cuts total MSE
+2.0–3.2×. (ii) In peak-dominated unrefined or ThriftAtten-
+tion rows under FWHT, ∥δolin∥2/Draw is only 0.75–1.05×
+(confirming that centered diagonals overestimate correlation
+3
+
+
+10−3
+10−2
+10−1
+first-order prediction ‖δolin‖2/‖o‖2
+10−3
+10−2
+10−1
+measured output MSE ‖̂o −o‖2/‖o‖2
+y = x
+(a) First-order error law (4 LLMs)
+Llama-3.1-8B (23.4K)
+Nanbeige-3B (31.4K)
+Qwen2.5-3B (31.2K)
+Phi-4-mini (17.2K)
+0
+5
+10
+15
+20
+25
+refined stage budget (%)
+40
+60
+80
+100
+∑p2
+j covered by refined stages (%)
+Δ = 1: 1.1% → 99.8%
+5% → 38.1%
+25% → 73.2%
+(b) Selection coverage (17K–31K)
+Margin (Llama 23.4K)
+Online Δ = 1 (1.9%, 99.97%)
+Thrift (Llama 23.4K)
+Margin (Qwen 31.2K)
+Thrift (Qwen 31.2K)
+Thrift (Phi-4 17.2K)
+Plain
+FP4
+Centre
+FWHT
+Rot16
+(band)
+2-limb
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+RMS score error σ (logits)
+Top 16 / 128 PCA dims:
+90.9% error (Nanbeige)
+89.4% error (Qwen3B)
+(c) Score noise & spectral concentration
+top1–top2 gap (0.30)
+Nanbeige-3B
+Qwen2.5-3B
+Figure 2: Diagnosis and theory on 17K–31K prompts across four LLMs (same ZenMargin-FWHT suite as Tables 7 and 8). (a) Exact
+raw-error linearization (Proposition 1) matches measured MSE within 2.9–12.9% across margin gating (∆∈[0.5, 4]). (b) Coverage of ∑p2
+j:
+on Llama-3.1-8B (23.4K), margin gating (∆=1) covers 99.8% at 1.1% global budget (99.97% at 1.9% actual online budget) vs. 38.1% (5%)
+and 73.2% (25%) for ThriftAttention. (c) All-head RMS score noise vs. Nanbeige’s 0.30-logit gap; 89.4–90.9% of 1-limb error lies in the
+top-16 key-PCA directions.
+on peak-dominated rows). (iii) Once high-weight peaks are
+refined under margin gating (∆∈[0.5, 4]), residual error sits
+on the diffuse unrefined tail (10–30% linear mass), where
+raw cross-key covariance (31–46% of linearized MSE) plus
+refined-vs-unrefined set bias (11–30%) amplify ∥δolin∥2 by
+1.79–3.07× over Draw (1.77–2.36× over shuf)—explaining
+why conditioning and margin gating are complementary.
+Lemma 1 (Online monotonicity and superset chain). Fix
+any query row r, quantized cheap scores {˜sr,j}N
+j=1 par-
+titioned into stages {Bs}S
+s=1 with stage maxima ˜mr,s =
+maxj∈Bs ˜sr,j, and any stage traversal permutation π. At step
+t visiting stage s = π(t), the running cheap-only maximum
+satisfies ˜mref
+r (t) = maxu≤t ˜mr,π(u) ≤max1≤u≤S ˜mr,u =
+˜sr,max. Consequently, the key-level global, stage-level global,
+single-row online, and 16-row warp-union refinement sets
+obey the strict inclusion chain
+˜Rkey-global
+∆,r
+⊆
+˜Rstage-global
+∆,r
+⊆
+˜Ronline
+∆,r
+⊆
+˜Rwarp-online
+∆
+.
+(2)
+Lemma 1 acts as a bridge: because any key omitted by the
+single-sweep online warp kernel is also omitted by ˜Rkey-global
+∆,r
+,
+we can directly transfer exact-score retention and squared-
+mass guarantees onto the actual noisy online gate—without
+paying the context-length-dependent max1≤k≤N |ηk|
+≍
+σ
+√
+2 ln N penalty of naive uniform bounds.
+Theorem 1 (Exact-score retention and context-length-free
+squared-mass guarantee). Fix a query row r with exact logits
+s1, . . . , sN, exact softmax weights pj = esj/ P
+k esk, smax =
+maxk sk, pmax = maxk pk, and cheap scores ˜sj = sj + ηj.
+For any ∆> 0, let ˜Rwarp
+∆
+denote ˜Rwarp-online
+∆
+from Lemma 1.
+(a) Deterministic gap-damped exact-score retention.
+De-
+fine the gap-damped overshoot ε+
+:=
+˜smax −smax
+=
+max1≤k≤N[ ηk −(smax −sk) ] and prefix overshoot ε+(t) :=
+˜mref
+r (t) −smax ≤ε+. For any γ ∈[0, ∆], every exact-
+important token j ∈Rexact
+γ
+:= {j : sj ≥smax −γ} =
+{j : pj ≥e−γpmax} is guaranteed to be retained (j ∈
+˜Rwarp
+∆) whenever ε+(ts(j)) −ηj
+≤∆−γ (suﬀiciently,
+ε+ −ηj ≤∆−γ). In particular, the exact argmax key
+j∗= arg maxk sk is omitted only if an earlier-visited distrac-
+tor k satisfies ηk −ηj∗> ∆+ (sj∗−sk).
+(b) Context-length-free exact-score omission and missed-
+mass bounds. Suppose pairwise error differences ηk −ηj
+(k̸ = j) are τ 2-sub-Gaussian, i.e., E[eλ(ηk−ηj)] ≤e
+1
+2 λ2τ 2
+for all λ > 0 (canceling any row-wide bias; for zero-mean
+σ2-sub-Gaussian ηk, τ 2 = 2σ2 under independence and
+τ 2 = 4σ2 under arbitrary cross-key dependence via Cauchy–
+Schwarz). For any λ ≥1 and any exact-important token
+j ∈Rexact
+γ
+with γj = smax −sj < ∆,
+Pr
+
+j /∈˜Rwarp
+∆
+
+≤Neff(λ) exp
+
+−λ(∆−γj) + 1
+2λ2τ 2
+, (3)
+where Neff(λ) := PN
+k=1(pk/pmax)λ ≤1/pmax is indepen-
+dent of N. Whenever ∆−γj ≥τ 2, setting λ∗= (∆−γj)/τ 2
+gives sub-Gaussian decay exp
+ −(∆−γj)2/(2τ 2)
+
+; for the
+exact top-1 needle j∗with margin g = s(1) −s(2) ≥0, every
+distractor satisfies pk/pmax ≤e−g, tightening Equation (3)
+to 1−pmax
+pmax
+exp
+ g −(∆+ g)2/(2τ 2)
+
+whenever ∆+ g ≥τ 2.
+Summing over Rexact
+γ
+simultaneously bounds expected missed
+exact weight (∀λ ≥1):
+E
+
+
+X
+j∈Rexact
+γ
+\ ˜
+Rwarp
+∆
+pj
+
+
+≤
+
+X
+j∈Rexact
+γ
+pj
+
+
+1
+pmax
+exp
+
+−λ(∆−γ) + 1
+2λ2τ 2
+.
+(4)
+4
+
+
+(c)
+Context-length-free
+unrefined
+squared-mass
+bound.
+Across all N keys,
+E
+
+X
+j /∈˜
+Rwarp
+∆
+p2
+j
+
+
+≤e−∆+ 1
+2 τ 2
+
+1 −
+N
+X
+j=1
+p2
+j
+
+≤e−∆+ 1
+2 τ 2,
+(5)
+which reduces to e−∆(1 −PN
+j=1 p2
+j) ≤e−∆as τ →0
+(matching the exact noiseless bound P
+j /∈R∆p2
+j < e−∆(1 −
+P
+j∈R∆pj) ≤e−∆).
+Explanatory power, scope, and online-vs-oracle foren-
+sics.
+Theorem 1 resolves three core questions of 4-bit
+long-context gating: (i) Why context length N
+→128K
+does not break the gate: a naive uniform worst-case bound
+e−(∆−2εmax) is vacuous on 17K–31K prompts (5.35–10.20 at
+∆=1, since maxj |ηj| has median 1.34–1.66 logits), because
+extreme quantization noise on O(N) low-score background
+keys is damped by −(smax −sk) in ε+ and cannot hide im-
+portant peaks. By contrast, Equation (5) is independent of
+N: at ∆=1 on our four ZenMargin-FWHT LLMs (σ=0.316–
+0.401), it drops from vacuous 5.35–10.20 to a non-vacuous
+0.407–0.432 (independent τ 2=2σ2) and 0.449–0.507 even
+under arbitrary cross-key correlation (τ 2=4σ2; 0.020–0.025
+at ∆=4), with the peakiness factor (1 −P
+j p2
+j) tightening
+protection on needle rows. (ii) Why conditioning is theoret-
+ically necessary for the gate itself: Theorem 1 exposes the
+sharp noise threshold 1
+2τ 2 < ∆. On unconditioned 1-limb
+FP4 retrieval heads (σ ≈1.04–1.23
+=⇒
+1
+2τ 2 > 1),
+the gate’s own exact-score guarantee breaks down; centering
++ FWHT/Band compresses σ to 0.20–0.40 ( 1
+2τ 2 ≈0.04–
+0.16 ≪∆), shifting the top-1 needle failure barrier from
+sub-logit g to ∆+ g and holding the noisy-gate penalty e
+1
+2 τ 2
+within 1.04–1.17× of the noiseless oracle. (iii) Scope and
+online-vs-oracle forensics: two boundaries remain explicit—
+on uniform diffuse rows (pmax ≈1/N), 1/pmax scales with N
+because no single key dominates, yet P p2
+j ≤1/N is already
+negligible (and real 32K/64K diffuse workloads show zero
+accuracy/latency cliff; Tables 12 and 20); moreover, small
+P
+j /∈R p2
+j still leaves 13.6–21.9% diffuse linear mass unre-
+fined at ∆=1 (confirming why conditioned 1-limb accuracy
+remains necessary on the unrefined tail). Empirical forensics
+across all four LLMs (Table 8) validate Lemma 1 and Theo-
+rem 1: (1) FN = 0.0000 vs. ˜Rglobal
+∆
+everywhere, with recent-
+first + BOS-first traversal cutting online excess refinement 29–
+56% over left-to-right scanning on Nanbeige, Qwen2.5-3B,
+and Phi-4-mini; (2) on high-weight keys (pj ≥0.01), median
+max |ej| is only 0.50–0.69 logits, so at ∆=1 our online warp
+gate misses just 2.2–5.8% of exact offline-oracle stages, carry-
+ing only 0.00001–0.00016 squared mass and 0.05–0.55% lin-
+ear mass; (3) thanks to modest excess refinement (1.5–3.0%
+total stage budget vs. 0.7–1.3% oracle), the actual online gate
+achieves 3.0–5.1× lower output MSE than the exact offline
+oracle (2.27–3.39×10−3 vs. 6.81–17.0×10−3).
+3.2
+Why Block-Mean Proxies Miss Retrieval
+Needles
+ThriftAttention [24] promotes a fixed fraction f of 64-key
+stages per 64-query block ranked by block-mean scores ¯q · ¯k.
+This fails on long-context LLMs via (i) needle cancellation—
+one target key among 63 distractors is attenuated 64× in ¯k
+(and likewise across 64 queries in ¯q)—and (ii) fixed-budget
+misallocation between diffuse and multi-needle rows.
+On
+Llama-3.1-8B (23.4K; Figure 2b, Tables 7 and 8), ZenMargin-
+FWHT margin gating (∆=1, 16-row tiles) covers 99.8% of
+P p2
+j at 1.1% global budget (99.97% at 1.9% actual online
+budget), whereas ThriftAttention covers only 38.1% at 5%
+budget and 73.2% even at 25% budget; across Llama-3.1-
+8B (23.4K), Qwen2.5-3B (31.2K), and Phi-4-mini (17.2K),
+∆=1 (1.1–1.6% global / 1.9–3.0% online budget) achieves
+3.9–4.2× lower MSE than ThriftAttention at 5% (whereas on
+Nanbeige4.2-3B at 31.4K, where block-mean captures 97.2%
+of P p2
+j, ThriftAttention 5% reaches lower MSE than ∆=1
+by spending 6.6× more global stage budget to trim diffuse
+tail error).
+Sub-logit retrieval margins. Across retrieval heads plac-
+ing > 20% mass on the gold span during 8K–31K 2-hop
+lookup (Section C), 80–83% on Nanbeige4.2-3B (medians
+−0.89 to −0.41 logits) and 75–88% on Qwen2.5-3B (medi-
+ans −0.63 to +0.16 logits) have gold-vs-distractor margins
+below 1 logit. Plain 1-limb NVFP4 injects 1.04–1.23 logits
+RMS noise on these retrieval rows—exceeding the margin
+and eroding 10–15% of gold mass at 31K—whereas two-limb
+NVFP4 cuts retrieval-row noise 11–12× to 0.09–0.11 logits
+(0.05–0.07 logits averaged over all heads) and retains 100%
+of gold mass.
+3.3
+Key Bias and Spectral Error Concentra-
+tion
+Measuring 31K score errors (Figure 2c; Section C) reveals
+two key-geometry pathologies under NVFP4: (i) Per-head
+key DC bias: large constant key offsets saturate gK; sub-
+tracting a prefix mean µk is exact under full-precision soft-
+max and drops Qwen2.5-3B 1-limb noise from σ = 0.853
+to 0.405 logits. (ii) Spectral concentration: in the per-head
+key-PCA eigenbasis, the top 16 of 128 coordinates (one
+NVFP4 block) carry 75.1–79.0% of key energy and 89.4–
+90.9% of all 1-limb score-error energy (90.9% on Nanbeige,
+89.4% on Qwen2.5-3B). Giving those 16 coordinates a sec-
+ond limb cuts 1-limb noise 3–3.7× (0.612 →0.204 on Nan-
+beige; 0.853 →0.228 on Qwen2.5-3B), below Nanbeige’s
+0.30-logit top1–top2 gap; alternatively, a randomized 128-
+point Walsh–Hadamard transform (FWHT) disperses outliers
+with zero calibration and cuts unrefined cross-key correla-
+tion 2–3.7× (Table 7). Yet conditioning alone leaves 0.20–
+5
+
+
+(a) Two-limb NVFP4 records
+K, V
+K(1)​
+s
+V(1)​
+− μk​
+NVFP4
+rec1: limb 1, E2M1 codes + E4M3 scale per 16
+K(2)​
+s
+V(2)​
+X − X(1)​
+residual
+NVFP4
+rec2: limb 2, NVFP4 of the residual
+one scale g per head: limb products add in fp32
+144 + 144 B per key and head, no bf16 copy
+(FP8 cache 256, bf16 512)
+(b) Kernel: one sweep, refinement gated by the margin
+rec1 is all that 95–99% of long-context stages read
+K(1)
+V(1)​
+rec2 is fetched only when a stage is flagged
+K(2)
+V(2)​
+Q
+16 rows
+per warp
+Q(1)​
+Q(2)​
+Every stage
+If flagged
+FP4MM
+Q(1)​K(1)⊤​
+S̃
+margin gate
+max S̃ ≥ mref​ − Δ ?
+online softmax
+P̂ rounded to E2M1
+P̂
+FP4MM
+P̂V(1)​
+1
+2
+3
+4
+mref​: cheap max
+m, ℓ: Σ rounded P̂
+O: Σ P̂V
+flagged
+a row within Δ
+1–5% of stages
+FP4MM
+Q(2)​K(1)⊤​
+FP4MM
+Q(1)​K(2)⊤​
+S = S̃ + both terms
+then the same online softmax
+P̂
+FP4MM ×2
+P̂(V(1)​+V(2)​)
+O/ℓ
+(c) Conditioning the score error
+what hurts 1-limb scores
+what removes it
+key DC offset
+− μk​, prefix mean
+16 of 128 directions
+FWHT H128​D
+hold ~90% of the error
+or PCA + top-16 band
+refined max biases gate
+cheap-only mref​
+sub-logit margins
+limb 2 within Δ
+Q(2)​K(2)⊤​ term
+dropped: 3 terms
+Margin gate, one query tile
+BOS
+stage maxima of S̃
+newest
+mref​
+mref​ − Δ
+below the line:
+pj​ < e−Δ​ pmax​
+(d) One layout for prefill and decode
+bf16
+limb 1 (rec1)
+limb 2 (rec2)
+tensor-core product, mma.m16n8k64 on NVFP4
+One thread block per SM
+paired ring slots:
+rec1 resident, space
+for rec2 reserved;
+first flagging warp
+starts the rec2 copy
+bulk copy
+(TMA)
+12 warps share every stage, 16 query rows each;
+warp 11 also issues the copies: no producer warp,
+168 registers per thread, no spill in the loop
+Prefill: each 16-row tile sweeps the 64-key stages once
+BOS
+newest
+2 then the history, from BOS forward
+BOS and the newest keys set the cheap max before the long tail
+1 first the 16 newest stages
+1,024 local keys
+rec1 only
+flagged: + rec2
+Decode, one KV head:
+the same rec1 / rec2, no re-packing; rec2 for 0.3–2.0% of stages
+BOS and the newest stage (outlined) anchor the cheap max; new tokens wait in a bf16 tail under 16 MB (dashed)
+Figure 3: Overview of ZenMargin and unified prefill–decode execution. (a) Shared-scale two-limb NVFP4 (rec1, rec2: 144 B/key each,
+zero FP16 backup). (b) Single-sweep online margin gate: stages within ∆of the cheap-only mref
+r add the two limb-2 score terms and ˆPV (2)
+in place. (c) Conditioning and per-tile gate. (d) SM120 12-warp ring layout, recent-first then BOS-first scan, and zero-repack FlashDecoding
+(ZenMargin-Cache).
+0.38 logits of noise that still degrades long-context genera-
+tion (Section 5.3); combining conditioning with margin-gated
+two-limb refinement solves both halves.
+4
+ZenMargin
+ZenMargin turns Section 3 into a unified prefill–decode algo-
+rithm (Figure 3; Algorithm 1): shared-scale two-limb NVFP4
+(Section 4.1), online margin gating (Section 4.2), lightweight
+conditioning (Section 4.3), and SM120 prefill and FlashDe-
+coding kernels (Section 4.4).
+4.1
+Shared-Scale Two-Limb NVFP4:
+Elimi-
+nating the FP16 Backup
+Selective mixed-precision methods such as ThriftAttention
+[24] retain a full FP16 copy of K, V alongside 4-bit ten-
+sors, forfeiting KV compression and forcing format switches.
+We instead represent X ∈{Q, K, V } as two nested NVFP4
+limbs sharing one per-head scale gX = max |X|/(6 · 448):
+X(1) = QFP4(X; gX),
+X(2) = QFP4
+ X −X(1); gX
+
+.
+(6)
+Because both limbs share gX, every cross-limb prod-
+uct Q(a)(K(b))⊤
+shares the same FP32 output scale
+gQgK log2(e)/
+√
+d and accumulates directly on NVFP4 ten-
+sor cores with zero rescaling (likewise for ˆPV (1) + ˆPV (2)).
+Unified prefill–decode memory and bandwidth. Each
+64-key stage packs into two contiguous 144 B/key records:
+rec1 (K(1), V (1) and scales) and rec2 (K(2), V (2))—
+288 B/key total (44% below BF16, zero BF16 backup).
+During prefill, 95–99% of long-context stages read only
+rec1; during decoding, ZenMargin-Cache reuses the ex-
+act (rec1, rec2) records with zero re-packing, reading
+≈
+146 B/key per step (3.5× below BF16, 1.75× below
+256 B/key FP8 KV caches). Across all heads, two-limb refine-
+ment cuts score noise > 12× (0.61–0.85 →0.05–0.07 logits;
+Figure 2c), while FP4 ˆP and 1-limb V on unrefined stages set
+an all-refined error floor of 0.044–0.047 (vs. 0.025–0.034 for
+FP8-V SageAttention2++).
+3-term score refinement.
+Omitting the O(ϵ2) residual
+Q(2)K(2)⊤changes relative output error by only 0.0004–
+0.0006 while cutting refined score work by 25% and keeping
+register pressure below hardware spill limits:
+Sref = Q(1)K(1)⊤+ Q(2)K(1)⊤+ Q(1)K(2)⊤,
+(7)
+paired with ˆPV (2) (ZenMargin-Band keeps all four terms on
+its top-16 spectral block).
+4.2
+Single-Sweep Online Margin Gating
+Each 16-row query tile scans visible 64-key stages in a sin-
+gle online-softmax pass (Algorithm 1) using two mecha-
+nisms: (i) Recent-first, then BOS-first traversal: visiting the
+16 newest stages (1,024 local keys) first, then scanning earlier
+history from stage 0 (the BOS sink [26]), seeds tight running
+maxima immediately and prevents spurious early refinement.
+(ii) Decoupled cheap-only reference maximum mref
+r : com-
+paring cheap stage maxima ˜mr,s = maxj∈s ˜Sr,j against the
+refined softmax maximum mr biases the gate (−0.024 nats
+on Qwen2.5-3B; Section 5.5 and Table 18); each tile there-
+fore tracks a dedicated cheap-only running maximum mref
+r ←
+6
+
+
+max(mref
+r , ˜mr,s) and flags stage s iff ∃r :
+˜mr,s ≥mref
+r −
+∆log2 e. Unflagged stages accumulate ˆPV (1) immediately;
+flagged stages refine S in place via Equation (7) without re-
+computing Q(1)K(1)⊤and fold ˆP(V (1)+V (2)) into the same
+online softmax state.
+4.3
+Conditioning Against Correlated Score Er-
+ror
+To eliminate key DC bias and suppress the cross-key correla-
+tion term in Equation (1), both variants apply exact causal key
+centering (µk =
+1
+P
+P
+t<P kt, P= min(T, 2048), or offline
+µk) inside packing at zero extra HBM cost: (1) ZenMargin-
+FWHT (recommended default):
+applies a fixed orthog-
+onal 128-point randomized Walsh–Hadamard transform
+H128Dsign/
+√
+128 to Q and centered K in registers during
+packing—preserving inner products exactly, requiring zero
+calibration, adding ≤0.01 ms overhead across 8K–128K, and
+remaining invariant under out-of-distribution RoPE length ex-
+trapolation (Section 5.3). (2) ZenMargin-Band (spectral tier):
+calibrates per-head key-PCA rotations Rh and Q/K balancing
+scales sh,c = (rms(k′
+h,c)/rms(q′
+h,c))1/2 once offline on 1–6
+disjoint prompts (5.5–7.4 s; zero-shot cross-domain transfer,
+Section 5.5), placing the top 16 principal directions in the fi-
+nal 16-channel block and adding a lightweight residual cor-
+rection only when stages fall within ∆band ∈{2, 4} logits of
+mref
+r .
+Causal consistency scope. Exact attention-graph causal-
+ity (masking j > i) is distinct from token-level quantization-
+parameter causality: because NVFP4 quantization is non-
+linear, Q(kj −µk)̸ = Q(kj) −µk, so prefix-2048 µk,
+prompt-level global scales gX
+=
+max |X|/(6·448), and
+hardware 16-key V microscale tiles couple tokens within
+the prefill prompt (note that in standard prompt-prefill-then-
+decode serving and all RULER/LongBench evaluations, the
+full prompt is observed upfront and zero generated tokens
+ever feed back into prefix statistics). For workloads requir-
+ing strict token-by-token Q/K causality, bit-exact multi-turn
+prefix-cache invariance, or bounded-tail long-output gener-
+ation, NVFP4’s E4M3 microscale spans nearly 18 bits of
+dynamic range ([2−9, 448]), enabling offline static per-head
+(µoff
+k , goff
+Q , goff
+K , goff
+V ) calibrated on 4 disjoint prompts (2.8–
+6.2 s with 2× safety headroom). In Table 19, this strictly
+token-causal static regime incurs 0.000% E4M3 clipping
+on both held-out LongBench prompts (matching prompt-
+level error and likelihood) and 3K–4K generated Long-
+CoT math trajectories (0/32.2M K blocks and 1/32.1M
+V blocks on DeepSeek-R1-Distill-Llama-8B calibrated zero-
+shot on 4 gov_report documents), allowing ZenMargin-
+Cache to flush every 64 generated tokens directly into preal-
+located (rec1, rec2) slots without repacking any historical
+KV stages.
+4.4
+Unified Prefill and FlashDecoding System
+Co-Design
+Realizing NVFP4’s throughput requires aligning the algo-
+rithm with Blackwell’s memory and register hierarchy across
+prefill and decoding (full SASS/TMA profiling, optimization
+trajectory, and kernel resource tables appear in Section B).
+Single-sweep asynchronous prefill.
+An initial 4-warp
+ZenMargin-Band prototype trailed 8-bit attention (20.78 vs.
+16.43 ms on 31K Nanbeige) due to load pressure, two-pass
+rec1 re-reads, V -tile bank conflicts, and spills.
+Our fi-
+nal SM120 kernel eliminates all bottlenecks with zero hot-
+loop spills: (i) 12 balanced warps (192 query rows/CTA,
+one warp self-producing rec1 into a paired ring buffer) cut
+global traﬀic 3× within the 168-register ceiling; (ii) First-
+Flagger-Fetches reserves shared-memory space for rec2 be-
+side rec1, letting the first flagging warp fetch rec2 asyn-
+chronously while flagging warps overlap Q(2)K(1)⊤on resi-
+dent rec1; (iii) key centering, packing, and 128-point FWHT
+fuse in registers (≤0.01 ms overhead; 1.8% of total time at
+128K). As an isomorphic 8-bit yardstick, our 12-warp INT8-
+QK⊤/ NVFP4- ePV kernel (K8V4-wide, 204 B/key) reaches
+746–783 TFLOPS (1.3× SageAttention2++).
+Unified Two-Limb FlashDecoding and ZenMargin-
+Cache. Our split-KV FlashDecoding kernel operates directly
+on prefill’s (rec1, rec2) records with zero re-quantization,
+parallelizing across (B·H) KV heads (4 warps/CTA, barrier-
+free loop), sharing each decoded rec1 key across G queries,
+anchoring mref from stage 0 (BOS) and the final stage,
+and fetching rec2 only on the 0.3–2.0% flagged stages—
+reaching 1,131–1,560 GB/s effective bandwidth (1.31–1.48×
+faster than production FlashInfer XQA FP8 at 64K and 2.0–
+2.3× our isomorphic FP8 baseline; Section D). Wrapped
+as a drop-in HuggingFace Cache (ZenMargin-Cache), pre-
+fill immediately frees BF16 K, V per layer and retains
+(rec1, rec2, gK, gV , µk) (1.78× smaller than BF16) plus a
+bounded < 64-token BF16 tail buffer (8 MB/seq across 32
+layers) merged via exact logsumexp in the −µk gauge. For
+long-output generation, pairing ZenMargin-Cache with of-
+fline static scales (Section 4.3) flushes every 64 generated to-
+kens in place into preallocated (rec1, rec2) slabs via a fused
+CUDA chunk packer (bit-identical to full-sequence static
+packing; 0.011 ms/layer at B=16, i.e., 0.003–0.005 ms/step
+amortized across 32 layers) with zero historical KV repack-
+ing.
+5
+Experiments
+5.1
+Experimental Setup
+Models, benchmarks, and baselines. We evaluate six open
+LLMs (d=128, G ∈{3, 4, 6, 7, 8}): Llama-3.1-8B-Instruct
+(32L, H=8, G=4) [12],
+DeepSeek-R1-Distill-Llama-8B
+(32L, H=8, G=4; Long-CoT incremental-flush serving and
+clipping audit), Qwen2.5-7B-Instruct (28L, H=4, G=7) and
+7
+
+
+Table 2: Same-GPU attention benchmark on real LLM activations (RTX 5090, SM120): Qwen2.5-7B slot 12 (31.2K, 6.96 TF), Nan-
+beige slot 16 (31.3K, 12.04 TF), and Llama-3.1-8B 64K (65.5K, 35.18 TF, 8-layer mean across L0,4,…,28 on real gov_report prose). All
+ZenMargin and K8V4-wide rows are true E2E; SageAttention2++ uses native GQA.
+Qwen2.5-7B (31.2K real)
+Nanbeige-3B (31.3K real)
+Llama-3.1-8B (64K real, 8-layer mean)
+Method
+ms
+×FA2
+Err
+ms
+×FA2
+Err
+ms
+TF/s
+×FA2
+×SA2++
+Err
+SDPA FlashAttn-2 (BF16)
+32.98
+1.00× 0.000
+55.73
+1.00× 0.000
+162.92
+216
+1.00×
+0.37×
+0.000
+SDPA cuDNN (BF16)
+30.71
+1.07× 0.000
+52.21
+1.07× 0.000
+152.21
+231
+1.07×
+0.40×
+0.000
+ThriftAttention (10% / 25% FP16)
+—
+—
+—
+24.05 / —
+2.32× 0.164
+72.37 / 90.21 486 / 390 2.25/1.81× 0.84/0.67× .073/.048
+ThriftAttention (5% FP16)
+—
+—
+—
+20.48
+2.72× 0.182
+66.44
+530
+2.45×
+0.91×
+0.089
+SageAttention2++ (native GQA)
+12.49
+2.64× 0.032
+20.93
+2.66× 0.025
+60.67
+580
+2.69×
+1.00×
+0.034
+SageAttention3 FP4 (pbm=1/0)†
+12.82 / 11.41 2.57/2.89× 0.605
+21.71 / 19.25 2.57/2.89× 0.473
+58.19 / 49.90 605 / 705 2.80/3.27× 1.04/1.22×
+0.555
+FlashInfer NVFP4 (pbm=1/0, E2E)§
+—
+—
+—
+—
+—
+—
+52.32 / 42.05 673 / 837 3.02/3.76× 1.16/1.44× .140/.185
+K8V4-wide (12w, E2E)
+9.34
+3.53× 0.080
+16.04
+3.47× 0.064
+46.55
+756
+3.50×
+1.30×
+0.093
+ZenMargin (1-limb+FWHT, E2E)
+6.99
+4.72× 0.207
+11.75
+4.74× 0.245
+33.83
+1040
+4.82×
+1.79×
+0.224
+ZenMargin-FWHT (∆=1, E2E)
+7.90
+4.17× 0.045
+13.89
+4.01× 0.056
+37.16
+947
+4.38×
+1.63×
+0.063
+ZenMargin-FWHT (∆=2, E2E)
+8.17
+4.04× 0.042
+14.81
+3.76× 0.046
+37.86
+929
+4.30×
+1.60×
+0.057
+ZenMargin-Band (∆=1, ∆b=4, E2E)
+9.14
+3.61× 0.042
+16.64
+3.35× 0.045
+40.42‡
+870
+4.04×
+1.49×
+—
+†SageAttention3 KV expansion untimed; high error reflects its causal-mode bug (Section 5.1). §Production FlashInfer 0.7.6 nvfp4_attention_sm120
+(causal, native GQA, E2E incl. quantize_qkv; kernel-only 40.82/40.13 ms, ×FA2 vs. same-venv FA2 158.01 ms). ‡Real Llama-3.1-8B L16 (64K).
+Qwen2.5-3B-Instruct (36L, H=2, G=8) [21], Phi-4-mini-
+instruct (32L, H=8, G=3) [1], and Nanbeige4.2-3B (44 slots,
+H=8, G=6) [27].
+Standardized autoregressive evaluation
+covers RULER [15] (six core tasks across all models plus
+the full 13-task suite—adding niah_s3/mk1/mk3, diffuse ag-
+gregation cwe/fwe, and multi-doc qa_1/qa_2—on Llama-
+3.1-8B at 16K/32K) and oﬀicial LongBench [4] (10 English
+tasks, 300 prompts; 6 QA/retrieval tasks = 180 on Phi-4-
+mini), plus diffuse/code kernel stress profiling and teacher-
+forced diagnostics (Sections D and E). All experiments run
+on RTX 5090 GPUs (SM120, 32 GB, 575 W) against PyTorch
+SDPA (FA2, cuDNN), oﬀicial SageAttention2++ (v2.2.0,
+GQA), oﬀicial ThriftAttention CUDA kernels (raw and +cen-
+tering/FWHT), production FlashInfer 0.7.6 SM120 kernels
+(nvfp4_attention_sm120 causal GQA prefill and SM120
+XQA BF16/FP8/NVFP4 paged decode), emulated DeCo-
+Attention and ResQ, and isomorphic 12-warp K8V4-wide
+(Section B); all ZenMargin and K8V4-wide timings are E2E
+(centering, FWHT/rot, pack, attend).
+Forensic note on SageAttention3 causal mode. Oﬀicial
+SageAttention3 (sageattn3_blackwell v1.0.0) works non-
+causally on unit Gaussians N(0, 0.5) (0.144 rel. err) but in-
+curs 0.61–0.68 error with is_causal=True regardless of
+per_block_mean, centering, or FWHT (Table 4), yielding
+0–3.7% RULER. We therefore use our verified causal-exact
+1-limb NVFP4 kernels (centered-only and +FWHT) as the
+true uniform FP4 accuracy baselines.
+5.2
+Real-Activation Speed, Flag Distribution,
+and TTFT
+Table 2 and Figure 1a–b report same-GPU E2E speed
+and error on real activations. On real Llama-3.1-8B 64K
+(8-layer mean), oﬀicial ThriftAttention 5% takes 66.44 ms
+(2.45× FA2)—slower than dense 8-bit SageAttention2++
+(60.67 ms,
+2.69×)—while
+production
+FlashInfer
+0.7.6
+SM120 NVFP4 (nvfp4_attention_sm120, causal, native
+GQA) takes 52.32/42.05 ms E2E (673/837 TFLOPS, err
+0.140/0.185). By contrast, ZenMargin-FWHT (∆=1/∆=2)
+takes 37.16/37.86 ms E2E (947/929 TFLOPS): 4.38×/4.30×
+FA2, 1.63×/1.60× SageAttention2++, 1.79× ThriftAtten-
+tion 5%, 1.25× K8V4-wide, and 1.13–1.41× faster E2E
+than production FlashInfer SM120 NVFP4 with 2.2–2.9×
+lower output error (0.063 vs. 0.140/0.185); for reference,
+QAT-trained Attn-QAT [36] reports 760 TFLOPS E2E at
+non-causal 32K on RTX 5090 (5090 kernel unreleased),
+whereas training-free causal ZenMargin achieves 947–
+967 TFLOPS E2E (1,040 TFLOPS 1-limb+FWHT). Across
+all 32 layers of Llama-3.1-8B at 64K (Section D), warp flag
+rates average 1.28% at ∆=1 (median 1.25%, p90 1.61%,
+max 2.50% on L0) and 2.16% at ∆=2 (max 9.29% on
+L0); even worst-case L0 (38.29/41.52 ms) beats K8V4-wide
+(47.07 ms) and SageAttention2++ (62.10 ms). No degrada-
+tion cliff on diffuse or code workloads: profiling six real
+workloads on Llama-3.1-8B (Table 12)—peaked retrieval
+(niah_mk2), diffuse common/Zipf word aggregation (cwe,
+fwe), multi-doc QA (qa_2), dense prose (gov_report), and
+repetitive long-context code (lcc)—shows E2E latency at
+64K stays flat within 0.9% across every workload (36.99–
+37.32 ms, 943–951 TFLOPS, 4.33–4.40× FA2, 1.62–1.64×
+SageAttention2++, warp flag 1.06–1.74%, CTA limb-2 fetch
+2.76–4.28%, rel. err 0.057–0.064; all-32-layer 32K means
+9.33–9.57 ms, 919–943 TFLOPS, warp 1.79–3.45%, CTA
+4.10–8.08%).
+Real 4K–128K scaling and full-model TTFT. On real
+Llama-3.1-8B L16 from 4K to 128K (Figure 1b; Tables 9
+and 10), flag rates drop from 18.3% (4K) to 1.2% (64K)
+and 0.7% (128K); in-register FWHT adds ≤0.01 ms, while
+total packing shrinks from 19.3% (8K; 17.2% at 4K) to
+3.69% (64K) and 1.78% (128K, 967.1 TFLOPS, 4.44× FA2,
+1.62× SageAttention2++).
+Full-model 64K prefill TTFT
+(Figure 4a; Table 11) speeds up 1.67× on Llama-3.1-8B
+8
+
+
+Table 3: Standardized autoregressive RULER and oﬀicial LongBench across four LLMs (G ∈{3, 4, 7, 8}; RULER n=20/task at 8K–
+32K, 30/task = 180 on Llama-8B R-48K, 15/task on Phi-4/Qwen-3B; LB-10 300 prompts; LB-6 180). Uniform 1-limb FP4 (even +FWHT)
+and raw ThriftAttention degrade on hard retrieval, whereas ZenMargin-FWHT recovers BF16 accuracy within paired bootstrap 95% CIs
+(Table 21).
+Llama-3.1-8B (G=4)
+Qwen2.5-7B (G=7)
+Phi-4-mini (G=3)
+Qwen-3B (G=8)
+Method
+R-8K R-16K R-32K R-48K∗LB-10
+R-8K R-16K R-32K† LB-10
+R-16K R-32K LB-6
+R-16K
+R-32K
+BF16 SDPA
+93.50
+94.38
+99.79
+99.86
+49.14
+90.17
+89.62
+82.21
+45.37
+98.06
+98.33
+33.86
+73.94
+70.39
+SageAttention2++ (GQA)
+94.54
+95.00
+99.79
+100.00
+49.22
+90.33
+89.96
+80.62
+45.19
+97.50
+97.83
+34.37
+77.78
+70.33
+K8V4-wide (12w 8-bit)
+96.04
+95.83
+99.79
+99.72
+49.05
+90.33
+89.33
+82.46
+45.64
+96.11
+95.00
+33.17
+75.83
+66.67
+ThriftAttention (5% FP16, raw)
+—
+96.67
+98.54
+98.36
+49.50
+0.62
+0.00
+1.67
+3.78
+96.11
+95.61
+32.55
+43.11
+11.39
+ThriftAttention (5% + ctr + FWHT)
+—
+—
+—
+99.44
+—
+89.00
+88.17
+72.67
+45.17
+96.67
+96.94
+31.20
+70.00
+67.33
+ZenMargin (1-limb, ctr only)
+94.50
+92.12
+93.92
+90.83
+47.53
+89.58
+82.04
+46.79
+44.18
+87.78
+84.72
+24.68
+57.17
+60.56
+ZenMargin (1-limb + ctr + FWHT)
+—
+—
+—
+95.50
+48.10
+89.96
+85.62
+67.12
+45.60
+91.06
+89.22
+29.68
+69.11
+64.72
+ZenMargin-FWHT (∆=1)
+94.21
+95.83
+99.38
+100.00
+49.80
+90.00
+88.79
+81.71
+45.36
+96.94
+96.72
+33.42
+76.61
+70.44
+ZenMargin-FWHT (∆=2)
+94.50
+95.83
+99.38
+100.00
+49.82
+89.83
+90.00
+80.08
+45.39
+97.22
+97.28
+35.30
+77.28
+68.72
+ZenMargin-Band (∆=1, b4)
+94.67
+95.62
+99.38
+100.00
+48.95
+89.96
+88.25
+64.12†
+44.91
+97.78
+96.17
+31.81
+75.22
+69.39
+∗Llama-8B R-48K high-power paired run (n=30/task = 180 prompts) for BF16, SageAttention2++, ThriftAttention 5% (raw/+FWHT), 1-limb+FWHT, and
+ZenMargin-FWHT (∆=1); K8V4-wide, 1-limb ctr, ∆=2, and ZenMargin-Band use n=15/task. †Qwen-7B R-32K averages 38.7K tokens (OOD RoPE).
+(9.95 →5.97 s vs. 6.90 s ThriftAttention 5%, 6.78 s SageAt-
+tention2++, 6.31 s K8V4-wide), 1.57× on Qwen2.5-7B,
+1.82× on Qwen2.5-3B, and 1.91× on Phi-4-mini (5.4–6.0%
+E2E over K8V4-wide).
+5.3
+Standardized Autoregressive Generation
+Accuracy
+Table 3 summarizes autoregressive fidelity across four LLMs
+(teacher-forced diagnostics in Section E). (1) Conditioning
+alone is statistically insuﬀicient: on high-power Llama-8B R-
+48K (n=180 prompts; Table 21), unrefined 1-limb+FWHT
+drops to 95.50% (mk2 83.3%, paired difference −4.36% vs.
+BF16 99.86%, 95% CI [−7.33, −1.83], p=0.0002); similarly,
+1-limb+FWHT drops −7.0 to −9.1 pts on Phi-4-mini RULER
+(91.06/89.22% vs. 98.06/98.33%; −4.18 LB-6), −15.1 pts
+on Qwen-7B R-32K (67.12% vs. 82.21%), and −4.8 to −5.7
+pts on Qwen-3B. (2) Unconditioned vs. conditioned Thrif-
+tAttention: raw ThriftAttention 5% collapses on Qwen-7B
+(0.0–1.7% RULER, 3.78 LB-10) and Qwen-3B (43.1/11.4%),
+and significantly trails BF16 on Llama-8B R-48K (98.36%,
+diff −1.50%, 95% CI [−3.33, −0.14], p=0.0342). Adding
+our centering+FWHT rescues Qwen models, yet its power-
+of-two bulk softmax still drops to 72.67% on Qwen-7B R-
+32K (mk2 20% vs. 81.71% ZenMargin-FWHT), trails Phi-4
+LB-6 (31.20 vs. 33.86), and runs slower than both SageAtten-
+tion2++ and ZenMargin-FWHT (1,161 s vs. 950 s and 875 s
+on Llama-8B R-48K) while keeping an FP16 backup. (3) Zen-
+Margin recovers BF16 accuracy with paired bootstrap par-
+ity: ZenMargin-FWHT (∆=1) scores 100.00% on Llama-
+8B R-48K (n=180; diff +0.14%, 95% CI [0.00, +0.42],
+p=0.726, in 875 s vs. 1,290 s BF16—just +1.7% over 1-
+limb+FWHT’s 860 s!)
+and 49.80 on LB-10 (n=300; diff
++0.66, 95% CI [−1.40, +2.74], p=0.536; unified ZenMargin-
+Cache 49.74, diff +0.60, 95% CI [−1.18, +2.45], p=0.497).
+(4) OOD RoPE invariance: on Qwen-7B R-32K (38.7K),
+6K-calibrated ZenMargin-Band drops to 64.12%, whereas
+calibration-free ZenMargin-FWHT stays at 81.71% (vs.
+82.21% BF16), establishing ZenMargin-FWHT as default.
+(5) Full 13-task RULER (incl. diffuse cwe/fwe and multi-doc
+qa_1/qa_2): on Llama-3.1-8B across all 13 RULER tasks
+at 16K (n=20/task = 260 prompts) and 32K (n=15/task =
+195 prompts; Table 20), ZenMargin-FWHT (∆=1) matches
+BF16 within paired bootstrap 95% CIs at both lengths
+(83.63% vs. 83.23% at 16K, diff +0.40%, p=0.677, 433 s vs.
+504 s BF16 / 447 s SageAttention2++; 86.50% vs. 86.85% at
+32K, diff −0.36%, p=0.514, 634 s vs. 850 s BF16 [1.34×] /
+670 s SageAttention2++), matching BF16 verbatim on 32K
+NIAH-8 (97.92%), fwe (84.4%), qa_1 (93.3%), and qa_2
+(66.7%) while diffuse and QA tasks trigger lower warp/CTA
+flag rates than peaked niah_mk2 (2.67–4.76% vs. 6.41%
+warp at 32K).
+5.4
+Unified Serving:
+ZenMargin-Cache vs.
+Production FlashInfer XQA
+While ZenMargin-Cache stores 12.5% more KV bytes than
+an FP8 cache (288 vs. 256 B/key; both well below BF16’s
+512 B/key), it reads only ≈145–146 B/key per decode step
+(1.75× less HBM traﬀic than FP8) with zero prefill-to-
+decode repacking (Figure 4b–c; full numbers in Table 13).
+32-layer serving vs. production FlashInfer 0.7.6 SM120
+XQA: to eliminate HuggingFace wrapper overhead and com-
+pare directly against production SM120 decode kernels,
+we benchmark all 32 Llama-3.1-8B layers in an identical
+zero-HF-overhead decode harness on one 32 GB RTX 5090
+using real 32-layer gov_report KV caches (ZenMargin-
+Cache real flag rate 1.04% at 32K, 0.54% at 64K): (i) At
+32K, ZenMargin-Cache (∆=1) beats production FlashInfer
+XQA BF16 (156.6 tok/s peak, B=3) by 1.30× at matched
+9
+
+
+Llama-8B
+(32L)
+Qwen-7B
+(28L)
+Qwen-3B
+(36L)
+Phi-4-mini
+(32L)
+1.0×
+1.25×
+1.5×
+1.75×
+2.0×
+64K full-model TTFT (×BF16, ↑)
+1.67×
+1.57×
+1.82×
+1.91×
+(a) Full-model 64K prefill TTFT
+1
+2
+3
+4
+5
+6
+7
+batch size B (Llama-3.1-8B, 32 GB GPU)
+0
+100
+200
+300
+400
+32-layer E2E decode (tok/s, ↑)
+369.5 tok/s
+(1.15× XQA-FP8)
+176.9 tok/s
+(1.13× FP8)
+(b) Serving vs. FlashInfer XQA
+XQA BF16 32K
+XQA FP8 32K (256B)
+XQA NVFP4 32K (1L*)
+ZenMargin 32K
+XQA BF16 64K
+XQA FP8 64K
+ZenMargin 64K
+s1
+mk2
+mv
+vt
+AVG
+50
+75
+100
+RULER 67.6K recall (%, ↑)
+67
+83
+100%
+Single-GPU BF16: OOM (>30.5 GB)
+(c) Unified prefill+decode (67.6K)
+BF16 offload (970s)
+1-limb ctr (25.5 GB)
+1-limb+FWHT (304s)
+ZenMargin (28.0 GB)
+ThriftAttn (5%)
+SageAttn2++
+K8V4-wide
+ZenMargin (ours)
+Figure 4: Full-model prefill TTFT, 32-layer serving vs. production FlashInfer 0.7.6 SM120 XQA, and 67.6K unified RULER (32 GB
+RTX 5090). (a) 64K full-model TTFT speed-up (1.57–1.91×). (b) Real 32-layer Llama-3.1-8B batched serving in an identical zero-HF-
+overhead decode loop (real 32-layer gov_report KV, flag rate 0.54–1.04%): ZenMargin-Cache (∆=1) outperforms production FlashInfer
+XQA BF16 (2.36×/2.87× peak) and XQA FP8 (1.15× at 32K B=7, 1.13× at 64K B=3), reaching 94–95% of 1-limb decode-only XQA
+NVFP4 throughput (∗1-limb XQA NVFP4 incurs 9–13× higher decode error and requires KV repacking after prefill). (c) 67.6K unified
+RULER (48 prompts): single-GPU BF16 OOMs, exact CPU-offloaded BF16 scores 100%, unified 1-limb+FWHT drops to 95.4% (mk2
+83.3%), and ZenMargin-Cache fits in 28.0 GB at 100.0% (3.1× faster than offload).
+B=3 (204.0 tok/s) and 2.36× at peak (B=7, 369.5 tok/s),
+while beating production FlashInfer XQA FP8 (256 B/key)
+at every batch size B=3–7 (1.05–1.15×; even B=6 at
+327.6 tok/s beats XQA FP8’s B=7 peak 321.7 tok/s). (ii) At
+64K, both ZenMargin-Cache and XQA FP8 cap at B=3,
+where ZenMargin-Cache reaches 176.9 tok/s vs. 156.5 tok/s
+for XQA FP8 (1.13× XQA FP8, 2.87× XQA BF16
+61.6 tok/s). (iii) Compared to production SM120-exclusive
+1-limb XQA NVFP4 (144 B/key, decode-only), ZenMargin-
+Cache achieves 94–95% of XQA NVFP4’s throughput at
+matched batch sizes (369.5 vs. 387.8 tok/s at 32K B=7; 176.9
+vs. 187.3 tok/s at 64K B=3) while cutting single-layer de-
+code error 9.2–13.2× (0.019–0.022 vs. 0.176–0.289; also
+2.6–3.0× lower than XQA FP8’s 0.050–0.065), avoiding
+XQA NVFP4’s post-prefill KV repacking (15.1 ms/32L at
+64K), and accelerating prefill 4.38× in the same layout (while
+XQA NVFP4 trades accuracy for a higher batch ceiling, up
+to B=10 at 32K / B=5 at 64K). In standard HuggingFace
+DynamicCache end-to-end serving (Table 13), ZenMargin-
+Cache reaches 298.5/161.0 tok/s (3.55×/4.38× HF BF16
+SDPA, 1.08×/1.26× our isomorphic Fp8Cache). Unified
+prefill+decode accuracy: attending strictly to ZenMargin-
+Cache, Llama-3.1-8B scores 100.0% on RULER 16K/32K,
+matches exact CPU-offloaded BF16 (100.0%, 970 s) at 67.6K
+in 27.97 GB (317 s, 3.1× faster; GPU BF16 OOMs, uni-
+fied 1-limb+FWHT 95.42%), and scores 49.74 on LB-10 (vs.
+49.14 BF16, paired p=0.497; 1-limb FP4 47.28). Bounded-
+tail incremental flush for Long-CoT Test-Time Scal-
+ing: coupling ZenMargin-Cache with zero-shot static scales
+(0.0000% K clipping on real 3K–4K AIME trajectories; Ta-
+ble 19) flushes every 64 generated tokens in place at 0.003–
+0.005 ms/step amortized overhead while keeping the BF16
+tail strictly < 64 tokens (8 MB/seq across 32 layers). On real
+32-layer DeepSeek-R1-Distill-Llama-8B Long-CoT KV on a
+single 32 GB RTX 5090 (Table 14), ZenMargin-Cache (∆=1,
+incl. amortized flush) scales to B=26 at 8K (1,384.6 tok/s)
+and B=13 at 16K (684.8 tok/s)—2.15×/2.10× production
+FlashInfer XQA BF16 peak (645.1/326.0 tok/s at B=14/7),
+1.05×/1.06× XQA FP8 peak (1,317.6/645.8 tok/s even
+though FP8 fits B=28/14; 1.09–1.14× faster at matched B),
+and 95–100% of 1-limb XQA NVFP4 throughput at matched
+B=12–26 (1,303.5 vs. 1,300.8 tok/s at 8K B=24).
+5.5
+Factorial Controls and Systems Analysis
+2×2×2 factorial isolation and ablations.
+On Qwen2.5-
+3B RULER 19.6K (Table 4), isolating conditioning, se-
+lection, and refinement format confirms: (i) conditioning
+alone (z1+FWHT, 66.6%) lifts unrotated 1-limb (52.4%) yet
+still trails BF16 (74.7%); (ii) two-limb NVFP4 (ZenMargin-
+FWHT 78.7%) matches FP16 backup under the same margin
+gate (Margin+FP16 76.5%); and (iii) ThriftAttention 5% +
+FWHT (68.8%, vt 40.0%) lags exact-softmax two-limb re-
+finement (77.2%) due to power-of-two bulk softmax (while
+Table 7 isolates 3.9–4.2× lower MSE for margin vs. block-
+mean under identical ZenMargin-FWHT two-limb refine-
+ment on Llama-8B, Qwen-3B, and Phi-4). In Table 5, re-
+moving µk collapses Qwen2.5-7B (−7.975 nats), while fused
+FWHT cuts centered-only loss 2.6–5.0× with 0/32 tail fail-
+ures. Appendix ablations (Table 18) confirm stability across
+∆∈{0.5..4}, zero-shot 1–4 prompt transfer, necessity of
+2-limb V and decoupled mref
+r , and 1.11–1.22× steady-state
+speedup over K8V4-wide under RTX 5090’s 575 W TDP wall
+(Section B).
+10
+
+
+Table 4: 2×2×2 factorial control isolation on Qwen2.5-3B RULER 19.6K (n=15/task, 60 prompts) and SageAttention3 causal-mode
+forensic diagnosis. Left: cleanly isolates conditioning, selection rule, and refinement precision. Right: oﬀicial sageattn3_blackwell
+v1.0.0 works non-causally (0.145) but incurs 0.61–0.63 causal error even on clean unit Gaussians regardless of per_block_mean, centering,
+or FWHT.
+(a) 2×2×2 Factorial Isolation (Qwen2.5-3B, 19.6K)
+(b) SageAttention3 v1.0.0 Causal Forensics
+Mode
+Cond.
+Select
+Refine
+s1
+mk2
+mv
+vt
+AVG
+Input (T=8192)
+pbm=1 pbm=0
+R-8K
+BF16 SDPA
+—
+—
+Exact
+100 66.7 66.7 65.3 74.67%
+Unit Gaussian (non-causal)
+0.145
+0.146
+—
+1-limb (ctr)
+Ctr
+None
+—
+100 20.0 35.0 54.7
+52.42%
+Unit Gaussian (causal)
+0.609
+0.609
+—
+1-limb+FWHT
+Ctr+H None
+—
+100 46.7 71.7 48.0
+66.58%
+Llama L12 real (raw)
+0.630
+0.629
+2.0%
+ThriftAttention 5% (raw)
+None
+¯q·¯k
+FP16†
+80
+0.0 48.3 32.0
+40.08%
+Llama L12 real (ctr)
+—
+0.628
+2.0%
+ThriftAttention 5%+FWHT
+Ctr+H ¯q·¯k
+FP16†
+100 73.3 61.7 40.0
+68.75%
+Llama L12 real (ctr+FWHT)
+—
+0.634
+2.0%
+Ctrl A: Proxy+2L
+Ctr+H ¯q·¯k
+2-limb 100 80.0 63.3 65.3
+77.17%
+ZenMargin 1-limb (raw)
+—
+0.222
+100%
+Ctrl B: Margin+FP16
+Ctr+H Margin FP16
+100 66.7 76.7 62.7
+76.50%
+ZenMargin 1-limb (ctr+FWHT)
+—
+0.178
+99.0%
+ZenMargin-FWHT (∆=1) Ctr+H Margin 2-limb 100 73.3 66.7 74.7 78.67%
+ZenMargin-FWHT (∆=1)
+—
+0.047 98.5%
+†Oﬀicial ThriftAttention CUDA bulk pass uses power-of-two rounded attention weights.
+Table 5: Conditioning ablation (compiled SM120 kernels, Long-
+Bench n=32 ∆lp, ∆=1). Offline cal.: 6 disjoint prompts (5.5–
+7.4 s).
+Nanbeige4.2-3B
+Qwen2.5-7B
+Conditioning mode
+∆lp ok bad
+∆lp ok bad
+No centering + FWHT
+−0.015 20
+0
+−7.975
+0
+32
+Centering only (no rot.)
+−0.034 20
+1
+−0.090 21
+4
+Fused FWHT (ZenMargin-FWHT) −0.013 25
+0
+−0.018 21
+0
+Online full-seq PCA
+−0.013 18
+0
+−0.044 24
+2
+Causal prefix-512 PCA
+−0.007 21
+0
+−0.016 23
+1
+Offline cal. (R, s, µk)
+−0.009 21
+0
+−0.040 25
+3
+Offline + band gate ∆b=4
+−0.011 24
+0
+−0.042 22
+1
+6
+Related Work
+Low-bit tensor-core attention.
+FlashAttention [5, 6, 23]
+established tiled online-softmax execution as the founda-
+tion for modern attention kernels.
+SageAttention [31,
+33, 35] quantized QK⊤to INT8 and ePV to FP8 with
+per-head key smoothing, while SageAttention3 [32], Attn-
+QAT [36], MpFA [7] (QK4V8), FP4 FlashAttention-4 [16],
+and NVFP4 FlashInfer [11] extend attention to Blackwell
+FP4 tensor cores.
+Unlike Attn-QAT—which relies on
+quantization-aware training to remove outlier handling and
+reports 760 TFLOPS E2E at non-causal 32K on RTX 5090
+(5090 kernel unreleased)—ZenMargin is strictly training-free
+and causal, reaching 947–967 TFLOPS E2E (1,040 TFLOPS
+1-limb+FWHT) on real 64K–128K LLM activations.
+As
+shown in Section 5, unrefined 1-limb NVFP4 still degrades
+long-context LLM retrieval even with exact causal masking
+and FWHT conditioning (dropping −4.0 to −15.1 points on
+RULER), while oﬀicial SageAttention3 additionally suffers a
+causal-mode bug (Table 4). VC-Attention [17] and DraftAt-
+tention2 [8] focus on 4-bit attention for video diffusion rather
+than long-context LLM retrieval.
+Selective mixed-precision and sparse attention. Query-
+aware sparse attention methods such as Quest [25] and
+SpargeAttn [34] drop low-importance key pages entirely,
+whereas DMA [9] partitions attention along diagonal tiles
+with mixed MXFP4/MXFP8 precision and ThriftAttention
+[24] runs a 4-bit bulk pass with selective FP16 refinement
+on a fixed top-f fraction of blocks chosen via block-mean
+inner products ¯q · ¯k. Concurrently, TriAttention [30] com-
+bines block skipping with 4-bit/8-bit mixed precision across
+prefill and compressed KV decoding. ZenMargin differs in
+three respects: (i) rather than diagonal heuristics, fixed top-
+f block-mean proxies, or token dropping, we use an online
+per-stage logit-margin gate backed by Theorem 1, adapting
+refinement per 16-row warp tile; (ii) we eliminate separate
+BF16/FP16 or 8-bit fallback copies via shared-scale two-limb
+NVFP4, reducing KV storage 44% below BF16 while keep-
+ing refinement on native FP4 tensor cores; and (iii) our single-
+sweep SM120 kernel beats both ThriftAttention and dense 8-
+bit SageAttention2++ while directly feeding unified two-limb
+FlashDecoding (ZenMargin-Cache).
+Rotation and low-rank quantization compensation. In-
+coherent Walsh–Hadamard rotations (QuaRot [3];
+Spin-
+Quant [19]) suppress activation outliers, while ResQ [22] and
+DeCo-Attention [14] allocate extra precision or FP4 compen-
+sation channels to high-variance principal directions. Our
+analysis confirms that 89–91% of 1-limb FP4 error sits in 16
+principal directions, yet uniform channel compensation alone
+leaves > 0.2 logits of noise that still harms thin-margin re-
+trieval (Tables 16 and 17). ZenMargin couples causal key cen-
+tering with either a zero-HBM in-register 128-point FWHT or
+a margin-gated offline spectral top-band alongside two-limb
+refinement.
+Low-bit KV caches for decoding. KV-cache quantizers
+such as KIVI [18], QJL [28], TurboQuant [29], BitDecoding-
+FP4 [10], NVFP4-MLA [20], and ScaleSearchAttention
+[13] target memory-bandwidth-bound autoregressive decod-
+ing where single-token queries read stored keys and val-
+ues, leaving compute-bound prefill unaccelerated or requir-
+ing post-prefill re-quantization.
+ZenMargin unifies both
+phases: prefill writes shared-scale two-limb NVFP4 records
+11
+
+
+(rec1 always read, rec2 fetched on demand) that ZenMargin-
+Cache directly consumes during batched decoding with zero
+re-packing and zero BF16 prefix KV—whereas FlashInfer
+0.7.6’s SM120 NVFP4 prefill (nvfp4_attention_sm120)
+and SM120 XQA NVFP4 decode use separate incompati-
+ble layouts and suffer 1-limb accuracy loss (0.14–0.29 rel.
+err)—boosting 32-layer serving by 2.36–2.87× over FlashIn-
+fer XQA BF16 and 1.13–1.15× over XQA FP8.
+7
+Conclusion and Limitations
+ZenMargin unifies fast long-context prefill and memory-
+eﬀicient decoding in one shared-scale two-limb NVFP4 lay-
+out with zero FP16 backup. Guided by our raw-error first-
+order covariance decomposition and Exact-Score Retention
+Theorem, ZenMargin pairs key centering and orthogonal
+FWHT conditioning with online logit-margin gating and
+reuses the exact packed KV records in ZenMargin-Cache
+for FlashDecoding—reaching 867–967 TFLOPS E2E on real
+31K–128K activations (4.01–4.44× FlashAttention-2, 1.5–
+1.6× SageAttention2++, and 1.13–1.41× faster with 2.2–
+2.9× lower error than FlashInfer SM120 NVFP4), hold-
+ing 943–951 TFLOPS across diffuse, QA, prose, and code
+workloads with zero degradation cliff, achieving BF16-
+level accuracy across full 13-task RULER and LongBench
+within paired bootstrap 95% CIs, and lifting 32-layer serv-
+ing by 2.36–2.87× over production FlashInfer XQA BF16
+(1.13–1.15× over XQA FP8) at 32K–64K and 2.10–2.15×
+XQA BF16 (1.05–1.06× XQA FP8 peak) in bounded-tail
+incremental-flush Long-CoT serving at 8K–16K.
+Limitations.
+(1) At T ≤8K, the 16-stage local win-
+dow dominates, so K8V4-wide stays faster and smaller (204
+vs. 288 B/key); ZenMargin-Cache also stores 12.5% more
+KV bytes than FP8 (288 vs. 256 B/key) and 2× more than
+1-limb XQA NVFP4 (144 B/key, which reaches higher max
+batch sizes at the cost of 9–13× higher decode error and no
+unified prefill layout). (2) Dense NVFP4 hits RTX 5090’s
+575 W TDP wall relative to INT8, and our kernels currently
+target d=128 on one consumer SM120 GPU (d ∈{64, 256}
+and SM100 tcgen05 remain future work).
+(3) Teacher-
+forced greedy exact match retains a measurable gap to BF16
+(25/32 vs. 31/32 on Nanbeige; 17–21/32 vs. 25/32 on Phi-4-
+mini), alongside the 0.044–0.047 all-refined FP4 P/V floor;
+while we validate bit-exact 64-token incremental flushing,
+0.0000% Long-CoT E4M3 clipping, and 8K–16K batched
+serving throughput on DeepSeek-R1-Distill-Llama-8B, large-
+scale end-to-end Long-CoT reasoning accuracy evaluation
+(e.g., full AIME/MATH-500) remains future work.
+Code availability. All SM120 CUDA kernels, ZenMargin-
+Cache integration, and benchmark scripts are publicly avail-
+able at https://github.com/wrencanfly/ZenMargin.
+Use of Generative AI
+We used generative AI tools (large-language-model coding
+assistants) to assist with experimental design, writing and de-
+bugging experiment and analysis code, inspecting profiling
+logs, searching related literature, and drafting and polishing
+the manuscript. All AI-assisted outputs, including code, nu-
+merical results, citations, and text, were reviewed and verified
+by the authors, who take full responsibility for the content of
+the paper.
+References
+[1] A. Abouelenin, A. Ashfaq, A. Atkinson, H. H. Awadalla,
+N. Bach, J. Bao, A. Benhaim, M. Cai, V. Chaudhary,
+C. Chen, et al. Phi-4-Mini technical report: Compact
+yet powerful multimodal language models via mixture-
+of-LoRAs. arXiv preprint arXiv:2503.01743, 2025.
+[2] E. Alvarez, O. Almog, E. Chung, S. Layton, D. Stosic,
+R. Krashinsky, and K. Aubrey. Introducing NVFP4 for
+eﬀicient and accurate low-precision inference. NVIDIA
+Technical Blog, June 2025. URL https://develope
+r.nvidia.com/blog/introducing-nvfp4-for-e
+fficient-and-accurate-low-precision-infer
+ence/.
+[3] S. Ashkboos, A. Mohtashami, M. L. Croci, B. Li,
+P. Cameron, M. Jaggi, D. Alistarh, T. Hoefler, and
+J. Hensman. QuaRot: Outlier-free 4-bit inference in ro-
+tated LLMs. In Advances in Neural Information Pro-
+cessing Systems (NeurIPS), 2024. URL https://ar
+xiv.org/abs/2404.00456.
+[4] Y. Bai, X. Lv, J. Zhang, H. Lyu, J. Tang, Z. Huang,
+Z. Du, X. Liu, A. Zeng, L. Hou, Y. Dong, J. Tang, and
+J. Li. LongBench: A bilingual, multitask benchmark for
+long context understanding. In Proceedings of the 62nd
+Annual Meeting of the Association for Computational
+Linguistics (ACL), pages 3119–3137, 2024.
+[5] T. Dao.
+FlashAttention-2: Faster attention with bet-
+ter parallelism and work partitioning. In International
+Conference on Learning Representations (ICLR), 2024.
+URL https://arxiv.org/abs/2307.08691.
+[6] T. Dao, D. Y. Fu, S. Ermon, A. Rudra, and C. Ré.
+FlashAttention: Fast and memory-eﬀicient exact atten-
+tion with IO-awareness. In Advances in Neural Informa-
+tion Processing Systems (NeurIPS), volume 35, pages
+16344–16359, 2022. URL https://papers.nips.
+cc/paper_files/paper/2022/hash/67d57c32e
+20fd0a7a302cb81d36e40d5-Abstract-Confere
+nce.html.
+[7] C. Deng, J. Fang, and D. Dong.
+MpFA: Hardware-
+eﬀicient train-free QK4V8 FlashAttention kernels on
+12
+
+
+Blackwell GPUs.
+arXiv preprint arXiv:2609.33135,
+2026. URL https://arxiv.org/abs/2609.33135.
+[8] R. Ding, H. Li, W. Ma, Y. Zhou, Y. Li, X. Zhou,
+J. Cao, L. Li, H. Geng, J. Gu, J. Lin, E. Xie, and
+X. Shen.
+DraftAttention2: Fast video diffusion with
+low-resolution-guided mixed-precision attention. arXiv
+preprint arXiv:2609.32628, 2026. URL https://ar
+xiv.org/abs/2609.32628.
+[9] Y. Ding, X. Zhang, and J. Guo. Diagonal-tiled mixed-
+precision attention for eﬀicient low-bit MXFP inference.
+arXiv preprint arXiv:2604.03950, 2026. URL https:
+//arxiv.org/abs/2604.03950.
+[10] D. Du, W. Y. Ng, G. Sheng, N. Lau, J. Cheng, and
+L. Mai. BitDecoding-FP4: Native FP4 KV cache de-
+coding via algorithm-system co-design. arXiv preprint
+arXiv:2611.09825, 2026. URL https://arxiv.org/
+abs/2611.09825.
+[11] FlashInfer Contributors. NVFP4 paged-KV MSA cache
+layout contract (SM100 / SM103). FlashInfer design
+document docs/design_docs/nvfp4_msa_paged
+_kv_layout.md, 2026. URL https://github.com
+/flashinfer-ai/flashinfer/commit/a2f59b8b
+e39a8f763bb1fd2a60ca9c2ad23f916b. Commit
+a2f59b8b (2026-09-26), pull request #5402.
+[12] A. Grattafiori, A. Dubey, A. Jauhri, A. Pandey, A. Ka-
+dian, A. Al-Dahle, A. Letman, A. Mathur, A. Schelten,
+A. Vaughan, et al. The Llama 3 herd of models. arXiv
+preprint arXiv:2407.21783, 2024.
+[13] T. Gupta, H. Prairie, X. Wu, R. Abhyankar, Q. Wu,
+A. Silveria, P. Ponnusamy, J. Wang, B. Athiwaratkun,
+L. Song, T. Dao, D. Y. Fu, and C. D. Sa. Search your
+block floating point scales! In Proceedings of the 9th
+MLSys Conference (MLSys), Bellevue, WA, USA, 2026.
+URL https://arxiv.org/abs/2605.12464.
+[14] Y. He, H. Zhang, F. Li, C. Liu, R. G. Xu, P. Zheng,
+Z. Wang, R. Rao, M. Wang, S. Chetlur, and J. Yang.
+DeCo-Attention: Decompose to compensate for low-
+precision attention. arXiv preprint arXiv:2611.32035,
+2026. URL https://arxiv.org/abs/2611.32035.
+[15] C.-P. Hsieh, S. Sun, S. Kriman, S. Acharya, D. Rekesh,
+F. Jia, Y. Zhang, and B. Ginsburg. RULER: What’s the
+real context size of your long-context language models?
+In First Conference on Language Modeling (COLM),
+2024. URL https://arxiv.org/abs/2404.06654.
+[16] R. Hu. Hardware-aware FP4 FlashAttention-4. arXiv
+preprint arXiv:2609.04105, 2026. URL https://ar
+xiv.org/abs/2609.04105.
+[17] X. Li, D. Zou, S. Zhang, J. Chen, H. Xi, L. Zhang, J.-Y.
+Zhu, S. Han, Z. Zhang, Y. Lin, and M. Li. VC-Attention:
+Value smoothing and softmax casting for low-bit atten-
+tion.
+arXiv preprint arXiv:2609.15810, 2026.
+URL
+https://arxiv.org/abs/2609.15810.
+[18] Z. Liu, J. Yuan, H. Jin, S. Zhong, Z. Xu, V. Braverman,
+B. Chen, and X. Hu.
+KIVI: A tuning-free asymmet-
+ric 2bit quantization for KV cache. In Proceedings of
+the 41st International Conference on Machine Learning
+(ICML), volume 235 of Proceedings of Machine Learn-
+ing Research, pages 32332–32344, 2024. URL https:
+//proceedings.mlr.press/v235/liu24bz.html.
+[19] Z. Liu, C. Zhao, I. Fedorov, B. Soran, D. Choud-
+hary, R. Krishnamoorthi, V. Chandra, Y. Tian, and
+T. Blankevoort.
+SpinQuant: LLM quantization with
+learned rotations. In International Conference on Learn-
+ing Representations (ICLR), 2025.
+[20] C. Ni, Q. Zhang, X. Wang, Z. Jing, M. Hao, B. Chen,
+K. Duan, Y.-J. Chen, M. Wang, T. Blankevoort, and
+J. Yang.
+NVFP4-MLA: Unified FP4 KV-Cache stor-
+age and attention computation for multi-head latent at-
+tention. arXiv preprint arXiv:2611.18972, 2026. URL
+https://arxiv.org/abs/2611.18972.
+[21] Qwen Team, A. Yang, B. Yang, B. Zhang, B. Hui,
+B. Zheng, B. Yu, C. Li, D. Liu, F. Huang, et al. Qwen2.5
+technical report.
+arXiv preprint arXiv:2412.15115,
+2024.
+[22] U. Saxena,
+S. Sharify,
+K. Roy,
+and X. Wang.
+ResQ: Mixed-precision quantization of large language
+models with low-rank residuals.
+arXiv preprint
+arXiv:2412.14363, 2024. URL https://arxiv.or
+g/abs/2412.14363.
+[23] J. Shah, G. Bikshandi, Y. Zhang, V. Thakkar, P. Ra-
+mani, and T. Dao.
+FlashAttention-3: Fast and accu-
+rate attention with asynchrony and low-precision.
+In
+Advances in Neural Information Processing Systems
+(NeurIPS), volume 37, pages 68658–68685, 2024. URL
+https://papers.nips.cc/paper_files/paper
+/2024/hash/7ede97c3e082c6df10a8d6103a2eebd
+2-Abstract-Conference.html.
+[24] J. Sharratt.
+ThriftAttention: Selective mixed preci-
+sion for long-context FP4 attention.
+arXiv preprint
+arXiv:2605.23081, 2026. URL https://arxiv.or
+g/abs/2605.23081.
+[25] J. Tang, Y. Zhao, K. Zhu, G. Xiao, B. Kasikci, and
+S. Han. Quest: Query-aware sparsity for eﬀicient long-
+context LLM inference. In International Conference on
+Machine Learning (ICML), 2024.
+13
+
+
+[26] G. Xiao, Y. Tian, B. Chen, S. Han, and M. Lewis. Eﬀi-
+cient streaming language models with attention sinks. In
+International Conference on Learning Representations
+(ICLR), 2024.
+[27] C. Yang, C. Huang, F. Lan, et al. Nanbeige4.2-3B: Un-
+locking agentic capabilities in a compact model. arXiv
+preprint arXiv:2607.22083, 2026.
+[28] A. Zandieh, M. Daliri, and I. Han. QJL: 1-Bit quan-
+tized JL transform for KV cache quantization with zero
+overhead. In Proceedings of the AAAI Conference on
+Artificial Intelligence, volume 39, pages 25805–25813,
+2025.
+doi: 10.1609/aaai.v39i24.34773.
+URL
+https://arxiv.org/abs/2406.03482.
+[29] A. Zandieh, M. Daliri, M. Hadian, and V. Mirrokni. Tur-
+boQuant: Online vector quantization with near-optimal
+distortion rate. In International Conference on Learn-
+ing Representations (ICLR), 2026. URL https://ar
+xiv.org/abs/2504.19874.
+[30] H. Zhang, Q. Zhang, Q. Cao, H. Fan, Y. Huang,
+K. Sha, and Y. Feng.
+TriAttention: Unified sparse
+mixed-precision attention for long-context LLM infer-
+ence.
+arXiv preprint arXiv:2611.07256, 2026.
+URL
+https://arxiv.org/abs/2611.07256.
+[31] J. Zhang, H. Huang, P. Zhang, J. Wei, J. Zhu, and
+J. Chen. SageAttention2: Eﬀicient attention with thor-
+ough outlier smoothing and per-thread INT4 quantiza-
+tion. In Proceedings of the 42nd International Confer-
+ence on Machine Learning (ICML), volume 267 of Pro-
+ceedings of Machine Learning Research, pages 75097–
+75119, 2025. URL https://proceedings.mlr.pr
+ess/v267/zhang25ae.html.
+[32] J. Zhang, J. Wei, H. Wang, P. Zhang, X. Xu, H. Huang,
+K. Jiang, J. Chen, and J. Zhu.
+SageAttention3: Mi-
+croscaling FP4 attention for inference and an explo-
+ration of 8-bit training. In Advances in Neural Informa-
+tion Processing Systems (NeurIPS), volume 38, pages
+60019–60049, 2025.
+doi: 10.52202/085713-1799.
+URL https://arxiv.org/abs/2505.11594.
+[33] J. Zhang, J. Wei, P. Zhang, J. Zhu, and J. Chen. SageAt-
+tention: Accurate 8-bit attention for plug-and-play in-
+ference acceleration.
+In The Thirteenth International
+Conference on Learning Representations (ICLR), 2025.
+URL https://arxiv.org/abs/2410.02367.
+[34] J. Zhang, C. Xiang, H. Huang, J. Wei, H. Xi, J. Zhu, and
+J. Chen. SpargeAttn: Accurate sparse attention acceler-
+ating any model inference. In International Conference
+on Machine Learning (ICML), 2025.
+[35] J. Zhang, X. Xu, J. Wei, H. Huang, P. Zhang, C. Xiang,
+J. Zhu, and J. Chen. SageAttention2++: A more eﬀi-
+cient implementation of SageAttention2. arXiv preprint
+arXiv:2505.21136, 2025. URL https://arxiv.org/
+abs/2505.21136.
+[36] P. Zhang, M. Noto, W. Tan, C. Jiang, W. Lin,
+W. Zhou, and H. Zhang.
+Attn-QAT: 4-bit atten-
+tion with quantization-aware training. arXiv preprint
+arXiv:2603.00040, 2026. URL https://arxiv.org/
+abs/2603.00040.
+14
+
+
+A
+Proofs of Proposition 1, Lemma 1, and Theorem 1
+Proof of Proposition 1. Let p(s) = softmax(s) with Jacobian Jjk = ∂pj/∂sk = pj(δjk −pk). For a raw score perturbation
+e = ˆs −s, first-order Taylor expansion gives
+δpj =
+N
+X
+k=1
+pj(δjk −pk)ek = pj
+ 
+ej −
+N
+X
+k=1
+pkek
+!
+.
+Since PN
+j=1 δpj = 0 and PN
+j=1 pj(vj −o) = P
+j pjvj −o = 0, the centering scalar P
+k pkek cancels identically when mapped
+to the output:
+δolin =
+N
+X
+j=1
+δpjvj =
+N
+X
+j=1
+δpj(vj −o) =
+N
+X
+j=1
+pjej(vj −o) −
+ N
+X
+k=1
+pkek
+! N
+X
+j=1
+pj(vj −o)
+|
+{z
+}
+=0
+= Ae,
+where column j of A ∈Rd×N is aj = pj(vj −o). Writing e = µe + (e −µe) with µe = E[e] and Σe = Cov(e) yields
+E∥δolin∥2 = E
+
+tr
+ A(e −µe)(e −µe)⊤A⊤
++ ∥Aµe∥2 = tr(AΣeA⊤) + ∥Aµe∥2.
+Expanding
+tr(AΣeA⊤)
+=
+P
+j,k(Σe)jk⟨aj, ak⟩
+separates
+the
+diagonal
+independent-variance
+term
+Draw
+=
+PN
+j=1 p2
+jVar(ej)∥vj −o∥2 from the raw cross-key covariance term P
+j̸=k pjpkCov(ej, ek)⟨vj −o, vk −o⟩.
+For any
+realized error vector e and independent Rademacher signs ξj
+i.i.d.
+∼
+Unif{±1}, E[ξjξk] = δjk, hence Eξ∥A(ξ ⊙e)∥2 =
+PN
+j=1 p2
+je2
+j∥vj −o∥2 = Draw(e). Finally, when µe = 0 and Σe = diag(σ2
+1, . . . , σ2
+N) with σj = σc on U and σj = σr on R,
+the cross and bias terms vanish and the unrefined contribution satisfies σ2
+c
+P
+j∈U p2
+j∥vj −o∥2 ≤σ2
+cV 2
+max
+P
+j∈U p2
+j.
+Proof of Lemma 1. For query row r and any stage traversal permutation π : {1, . . . , S} →{1, . . . , S}, let ts = π−1(s) be the
+step at which stage s (containing keys Bs) is visited. First, if key j ∈Bs belongs to ˜Rkey-global
+∆,r
+, then ˜mr,s = maxj′∈Bs ˜sr,j′ ≥
+˜sr,j ≥˜sr,max −∆, so every key in Bs belongs to ˜Rstage-global
+∆,r
+. Second, since {π(1), . . . , π(ts)} ⊆{1, . . . , S}, the running
+cheap-only maximum satisfies
+˜mref
+r (ts) =
+max
+1≤u≤ts ˜mr,π(u) ≤max
+1≤u≤S ˜mr,u = ˜sr,max.
+Thus any stage s ⊆˜Rstage-global
+∆,r
+obeys ˜mr,s ≥˜sr,max −∆≥˜mref
+r (ts) −∆, placing Bs ⊆˜Ronline
+∆,r . Finally, taking the warp
+disjunction over all 16 query rows r′ in a warp tile yields ˜Rkey-global
+∆,r
+⊆˜Rstage-global
+∆,r
+⊆˜Ronline
+∆,r
+⊆S15
+r′=0 ˜Ronline
+∆,r′ = ˜Rwarp-online
+∆
+.
+Proof of Theorem 1. Fix row r and drop the subscript r for readability. Let Z = PN
+k=1 esk so that pk = esk/Z, pmax = esmax/Z,
+and esk−sj = pk/pj.
+Part (a). By Lemma 1, if token j in stage s(j) is omitted by ˜Rwarp-online
+∆
+, then j /∈˜Ronline
+∆
+, hence
+sj + ηj = ˜sj ≤˜ms(j) < ˜mref(ts(j)) −∆= smax + ε+(ts(j)) −∆,
+where ε+(t) = maxk∈prefix(t)[ ηk −(smax −sk) ] ≤max1≤k≤N[ ηk −(smax −sk) ] = ε+. Rearranging gives ε+(ts(j)) −ηj >
+∆−(smax −sj). Taking the contrapositive: for any j ∈Rexact
+γ
+(where smax −sj ≤γ), ε+(ts(j)) −ηj ≤∆−γ (or the stronger
+condition ε+ −ηj ≤∆−γ) guarantees j ∈˜Rwarp-online
+∆
+. For the exact argmax j∗(sj∗= smax, γ = 0), omission requires
+˜mref(ts(j∗)) −˜sj∗> ∆, i.e., there exists some key k in a stage visited at or before ts(j∗) with ˜sk −˜sj∗> ∆⇐⇒ηk −ηj∗>
+∆+ (sj∗−sk).
+Master indicator inequality for Parts (b)–(c). By Lemma 1, j /∈˜Rwarp-online
+∆
+implies j /∈˜Rkey-global
+∆
+, i.e., ˜sj < ˜smax −∆. Since
+∆> 0, the maximizer k∗= arg maxk ˜sk cannot equal j, so maxk̸=j(˜sk −˜sj) > ∆. Because 1{x > ∆} ≤eλ(x−∆) for all
+x ∈R and every λ > 0,
+1
+n
+j /∈˜Rwarp-online
+∆
+o
+≤1
+
+max
+k̸=j (˜sk −˜sj) > ∆
+
+≤e−λ∆max
+k̸=j eλ(˜sk−˜sj) ≤e−λ∆X
+k̸=j
+pk
+pj
+λ
+eλ(ηk−ηj).
+(8)
+Notice that for zero-mean σ2-sub-Gaussian errors η1, . . . , ηN, independence gives E[eλ(ηk−ηj)] = E[eληk]E[e−ληj] ≤eλ2σ2
+(τ 2 = 2σ2), while under arbitrary cross-key dependence Cauchy–Schwarz yields E[eληke−ληj] ≤(E[e2ληk]E[e−2ληj])1/2 ≤
+e2λ2σ2 (τ 2 = 4σ2).
+15
+
+
+Part (b). For any j with γj = smax −sj = ln(pmax/pj) and any λ ≥1, writing pk/pj = (pk/pmax)eγj in Equation (8) and
+taking expectations yields
+Pr
+
+j /∈˜Rwarp-online
+∆
+
+≤
+
+X
+k̸=j
+ pk
+pmax
+λ
+
+exp
+
+−λ(∆−γj) + 1
+2λ2τ 2
+.
+Because pk/pmax ≤1 and λ ≥1, we have P
+k̸=j(pk/pmax)λ ≤Neff(λ) := PN
+k=1(pk/pmax)λ ≤PN
+k=1 pk/pmax = 1/pmax (and
+P
+k̸=j(pk/pmax)λ ≤(1 −pj)/pmax), establishing Equation (3) independently of N. Minimizing −λ(∆−γj) + 1
+2λ2τ 2 over
+λ ≥1 achieves λ∗= (∆−γj)/τ 2 ≥1 whenever ∆−γj ≥τ 2, yielding exponent −(∆−γj)2/(2τ 2). For the exact top-1 key
+j∗(γj∗= 0) with margin g = s(1) −s(2) ≥0, every k̸ = j∗obeys pk/pmax ≤e−g, so
+X
+k̸=j∗
+ pk
+pmax
+λ
+≤e−(λ−1)g X
+k̸=j∗
+pk
+pmax
+= 1 −pmax
+pmax
+e−(λ−1)g,
+giving Pr[j∗/∈˜Rwarp-online
+∆
+] ≤1−pmax
+pmax
+exp(g−λ(∆+g)+ 1
+2λ2τ 2), which attains exp(g−(∆+g)2/(2τ 2)) at λ∗= (∆+g)/τ 2 ≥1.
+Finally, for all j ∈Rexact
+γ
+we have γj ≤γ, so multiplying Equation (3) by pj and summing over j ∈Rexact
+γ
+gives Equation (4).
+Part (c). Setting λ = 1 in Equation (8), multiplying both sides by p2
+j, summing over j = 1, . . . , N, and taking expectations
+gives
+E
+
+
+X
+j /∈˜
+Rwarp-online
+∆
+p2
+j
+
+≤e−∆
+N
+X
+j=1
+X
+k̸=j
+pjpk E
+
+eηk−ηj
+≤e−∆+ 1
+2 τ 2 X
+j̸=k
+pjpk = e−∆+ 1
+2 τ 2
+
+1 −
+N
+X
+j=1
+p2
+j
+
+≤e−∆+ 1
+2 τ 2.
+In the exact noiseless case (η ≡0, R∆= {j : sj ≥smax −∆}), every j /∈R∆satisfies pj = pmaxesj−smax < pmaxe−∆≤e−∆,
+so P
+j /∈R∆p2
+j ≤(maxj /∈R∆pj) P
+j /∈R∆pj < e−∆(1 −P
+j∈R∆pj) ≤e−∆.
+B
+Algorithm and SM120 Kernel Details
+Algorithm 1 summarizes one warp’s single-sweep execution in ZenMargin. Below we detail the SM120 Blackwell PTX, TMA,
+shared-memory, and FlashDecoding implementation behind Section 4.4, followed by compiled register/spill profiles (Table 6),
+optimization trajectory (Figure 5), and steady-state thermal power measurements.
+Blackwell PTX arithmetic and 12-warp self-producing ring buffer.
+SM120 executes NVFP4 matrix products via
+mma.sync.aligned.m16n8k64 (mxf4nvf4, scale_vec::4X, 8,192 multiply-adds/warp, ≈2× INT8 m16n8k32.s8). SASS
+profiling (cuobjdump) of an initial 4-warp (64 queries/CTA) prototype (20.78 ms on 31K Nanbeige slot 16) exposed five bottle-
+necks: TMA pressure at 4 warps/CTA, a two-pass refinement sweep re-reading rec1, 2-way V ldmatrix.x4 bank conflicts,
+cluster-copy ABI calls from shared::cluster TMA, and SM120’s 168-register/thread ceiling at 3 warps/sub-core (spills
++7.5 ms). Widening to WC=12 consumer warps (384 threads, 192 rows/CTA; 3 warps/sub-core) cuts TMA traﬀic 3× without
+adding a 13th producer warp (which drops registers to 128/thread): warp 11 lane 0 self-produces rec1 loads into a 5–10 slot
+mbarrier ring buffer via CTA-scoped cp.async.bulk.shared::cta.global (CALL=0, zero in-loop __syncthreads()),
+using reverse-causal GQA scheduling for L2 reuse. Each slot reserves space for both rec1 and rec2: the first flagging warp
+wins an atomicCAS on the slot flag to launch rec2 TMA while flagging warps overlap Q(2)K(1)⊤on resident rec1. In-place
+score updates (IEEE −∞+finite = −∞preserves diagonal masks without recomputing Q(1)K(1)⊤), conflict-free V -swizzling
+(row >> 2, −0.39 ms), and hiding initial V loads behind ℓr cut kernel latency 27.5–32.9% (Figure 5a). In ZenMargin-Band,
+the top 16 PCA coordinates occupy NVFP4 block 7, adding one 16 × 8 × 64 MMA when within ∆band and masking block 7’s
+scale byte during full refinement to prevent double-counting.
+In-register 128-pt FWHT packer and FlashDecoding kernels. Centering, NVFP4 packing, and 128-point randomized
+FWHT run via native FP8/FP4 PTX conversions where 8 lanes hold one 128-element vector via a 4-stage register + 3-stage 8-lane
+warp-shuffle butterfly (safe for arbitrary sequence lengths T, zero shared memory, zero extra HBM passes, 1.8×10−4 relative diff
+vs. FP32). For unified decoding, our split-KV FlashDecoding kernel launches 4 warps/CTA (__launch_bounds__(128,4),
+zero in-loop __syncthreads()), issuing 128-bit uint4 coalesced loads of rec1 with single E2M1→FP16x2 key decode
+reused across all G grouped queries and CTA-shared BOS+tail anchoring of mref.
+Our isomorphic SM120 FP8 E4M3
+FlashDecoding baseline (Fp8Cache, 256 B/key) mirrors this exact 4-warp split-KV architecture using 128-bit loads and native
+cvt.rn.f16x2.e4m3x2 conversions.
+16
+
+
+Algorithm 1 ZenMargin single-sweep attention (one warp, 16 query rows). [TC]: SM120 NVFP4 mma.m16n8k64.
+1: Input: packed two-limb Q(1), Q(2), stage records rec1 (K(1), V (1)), rec2 (K(2), V (2)); thresholds ∆, ∆band; recent = 16.
+2: Load Q(1)
+w (and top-band Qx
+w if ZenMargin-Band) into registers; init mr = mref
+r = −∞, ℓr = 0, Or = 0.
+3: for i = 0 to nvis −1 do
+4:
+s ←(i < nrec) ? (S −i) : (i −nrec) {recent first, then BOS+}
+5:
+Wait on full1[b] for resident rec1[s]
+6:
+S ←Q(1)
+w K(1)⊤
+s
+[TC] {2 MMAs / 16 × 8 tile}
+7:
+if ZenMargin-Band and (∆band=∞or near(S, mref, ∆band)) then
+8:
+S ←S + band_mma(Qx
+w, Kx
+s ) [TC] {1 extra MMA, block 7}
+9:
+end if
+10:
+if s == Sw then
+11:
+Apply causal mask (Sr,j ←−∞for j > pos(r))
+12:
+end if
+13:
+Update cheap max mref
+r ←max(mref
+r , maxj Sr,j)
+14:
+flagged ←∨15
+r=0
+(
+maxj Sr,j ≥mref
+r −∆log2 e
+)
+15:
+if flagged then
+16:
+First warp on slot b issues TMA for rec2[s] via atomicCAS
+17:
+Load Q(2)
+w ; mask blk-7 scale if band ran
+18:
+S ←S + Q(2)
+w K(1)⊤
+s
+[TC] {overlaps rec2 TMA}
+19:
+Wait on full2[b]; mask blk-7 scale on Q(1)
+w if band ran
+20:
+S ←S + Q(1)
+w K(2)⊤
+s
+[TC] {zero Q(1)K(1)⊤recompute}
+21:
+end if
+22:
+Update softmax (mr, ℓr), rescale Or, quantize ˆP = QFP4(exp2(S −mr))
+23:
+Or ←Or + ˆPV (1)
+s
+[TC] {hides V (1) load behind ℓr MMA}
+24:
+if flagged then
+25:
+Or ←Or + ˆPV (2)
+s
+[TC]
+26:
+end if
+27:
+Signal empty1[b]
+28: end for
+29: return Or · (gV /ℓr)
+Table 6: Compiled SM120 resource profile (cuobjdump, CUDA 13.2, RTX 5090, WC=12, 384 threads/CTA). All specializations remain
+within the 168-register/thread sub-core ceiling with zero hot-loop spills and zero cluster-ABI calls.
+Kernel specialization
+Reg
+Stack
+STL
+LDL
+Call
+Notes
+ZenMargin (1-limb unref.)
+166
+0
+0
+0
+0
+Zero spill
+ZenMargin (1-limb + top-band)
+168
+8
+1
+1
+0
+Prologue only
+ZenMargin-FWHT (∆=1, 2)
+168
+16
+2
+3
+0
+Prologue only
+ZenMargin-Band (∆=1, 2)
+168
+8
+1
+1
+0
+Prologue only
+K8V4-wide (12-warp 8-bit baseline)
+168
+0
+0
+0
+0
+Zero spill
+Steady-state 575 W TDP measurements. After full thermal warmup on Nanbeige slot 16 (median of 10 runs), steady-
+state latency / throughput / clock / board power are: K8V4-wide: 15.68 ms / 768 TOPS / 2,790 MHz / 337 W; 1-limb FP4:
+11.27 ms / 1,068 TOPS / 2,137 MHz / 506 W (1.39× K8V4-wide); ∆=1: 12.90 ms / 933 TOPS / 2,137 MHz / 506 W (1.22×);
+∆=2: 14.09 ms / 854 TOPS / 2,362 MHz / 559 W (1.11×); ∆=1, ∆b=2: 13.97 ms / 862 TOPS / 2,452 MHz / 578 W (1.12×);
+∆=1, ∆b=4: 14.76 ms / 815 TOPS / 2,452 MHz / 578 W (1.06×); ∆=1+full band: 15.43 ms / 780 TOPS / 2,460 MHz / 577 W
+(1.02×).
+C
+Extended Theoretical and Diagnostic Measurements
+Retrieval-head margin diagnostics.
+Across 4 prompts at 8K, 16K, and 31K tokens, Nanbeige4.2-3B activates 55.5–64.8
+retrieval heads per prompt (exact gold mass 0.364–0.378), of which 80–83% have gold-vs-distractor logit margin < 1 logit (me-
+dians −0.41, −0.89, −0.64 logits). Plain NVFP4 injects 1.040–1.219 logits RMS noise on these rows, dropping retained gold
+mass to 90% at 31K; two-limb NVFP4 cuts retrieval-row noise to 0.089–0.104 logits and preserves 100% of gold mass. Sim-
+17
+
+
+4w
+proto
+11c+1p
+12w
+bal.
+FFF
++swiz
++q3
++diag
++dsum
++cta
+final
+7.5
+10.0
+12.5
+15.0
+17.5
+20.0
+22.5
+kernel latency (ms, ↓)
+ThriftAttn (5%, 20.48 ms)
+SageAttn2++ GQA (20.93 ms)
+20.78
+13.95
+11.87
+13.11
+(a) SM120 optimization trajectory (Nanbeige slot 16)
+ZenMargin-Band (Δ=1)
+K8V4 (4w → 12w)
+ZenMargin (Δ=1)
+ZenMargin (1-limb)
+0
+5
+10
+15
+20
+25
+30
+end-to-end layer time (ms, vs. 55.73 ms BF16 FA2)
+SageAttn2++
+(GQA)
+SageAttn3
+(pbm=1)
+K8V4-wide
+(12w)
+ZenMargin-FWHT
+(Δ=1)
+ZenMargin-FWHT
+(Δ=2)
+ZenMargin-Band
+(4-band)
+ZenMargin-Band
+(full)
+20.93 ms (2.66×)
+21.71 ms (2.57×)
+16.04 ms (3.47×)
+13.89 ms (4.01×)
+14.81 ms (3.76×)
+16.64 ms (3.35×)
+17.34 ms (3.21×)
+(b) End-to-end breakdown (Nanbeige slot 16)
+Attention kernel (or full E2E baseline)
+Pack / fused FWHT / rot overhead
+Figure 5: SM120 systems analysis on Nanbeige4.2-3B slot 16 (T=31,296, 12.04 TFLOPs, RTX 5090). (a) Optimization trajectory from the
+initial 4-warp prototype to the final 12-warp First-Flagger-Fetches kernel: ∆=1 drops 16.38 →11.87 ms (−27.5%) and ∆=1+band drops
+20.78 →13.95 ms (−32.9%), surpassing oﬀicial SageAttention2++, ThriftAttention, and the upgraded 12-warp K8V4-wide (13.11 ms).
+(b) End-to-end breakdown showing fused FWHT + CUDA packing adds 0.78 ms (5.6% of 13.89 ms E2E).
+Table 7: Raw-error covariance decomposition and matched-variance controls (Proposition 1) across four LLM families (ZenMargin-
+FWHT m_had, plus unrotated ctr-only baseline): Llama-3.1-8B (23.4K), Nanbeige4.2-3B (31.4K), Qwen2.5-3B (31.2K), and Phi-4-mini
+(17.2K). meas: true relative MSE ∥ˆo −o∥2/∥o∥2; lin: exact raw-error linearization ∥Ae∥2/∥o∥2; Draw: exact raw independent diagonal
+∑
+j p2
+je2
+j∥vj −o∥2/∥o∥2 (matched to 3 digits by 8-draw Rademacher sign-flips); shuf: 8-draw within-set permutation of raw ej inside U, R
+separately; bias: ∥Aµset∥2/∥o∥2; p1un: unrefined linear attention mass ∑
+j∈U pj. Unrotated 1-limb FP4 shows 3.53–4.10× amplification
+over shuf (cut to 1.12–2.18× by FWHT); under margin gating (∆∈[0.5, 4]), raw cross-key covariance + set bias still amplify lin by
+1.79–3.07× over Draw (1.77–2.36× over shuf).
+Llama-3.1-8B (23.4K)
+Nanbeige4.2-3B (31.4K)
+Rule (ZenMargin-FWHT)
+budg
+meas
+lin
+Draw
+shuf
+bias
+lin/Draw p1un
+budg
+meas
+lin
+Draw
+shuf
+bias
+lin/Draw p1un
+Unref. (ctr-only, no FWHT) 0.000 2.45e-1 2.20e-1 2.30e-1 6.22e-2
+0 0.95× (3.53†) 1.000 0.000 1.46e-1 1.15e-1 1.17e-1 3.25e-2
+0 0.99× (3.54†) 1.000
+Unref. (+FWHT)
+0.000 1.02e-1 7.80e-2 9.63e-2 5.05e-2
+0 0.81× (1.54†) 1.000 0.000 7.24e-2 6.32e-2 6.26e-2 2.90e-2
+0 1.01× (2.18†) 1.000
+Margin (∆=0.5)
+0.010 1.84e-2 2.04e-2 1.14e-2 9.28e-3 2.23e-3
+1.79× 0.227 0.006 8.13e-3 9.19e-3 4.78e-3 4.26e-3 1.24e-3
+1.92× 0.186
+Margin (∆=1)
+0.011 1.55e-2 1.72e-2 9.07e-3 7.71e-3 1.99e-3
+1.90× 0.205 0.008 6.40e-3 7.20e-3 3.44e-3 3.22e-3 1.09e-3
+2.10× 0.169
+Margin (∆=2)
+0.015 1.03e-2 1.15e-2 5.41e-3 5.05e-3 1.54e-3
+2.13× 0.169 0.016 3.97e-3 4.47e-3 1.77e-3 1.90e-3 8.40e-4
+2.53× 0.139
+Margin (∆=4)
+0.048 3.49e-3 3.87e-3 1.36e-3 1.64e-3 7.34e-4
+2.85× 0.107 0.076 1.66e-3 1.74e-3 6.00e-4 7.92e-4 4.54e-4
+2.90× 0.081
+ThriftAttention (5%)
+0.051 6.11e-2 4.77e-2 4.86e-2 2.58e-2 1.34e-3
+0.98× 0.520 0.051 4.05e-3 3.87e-3 2.50e-3 1.78e-3 4.37e-4
+1.55× 0.131
+ThriftAttention (25%)
+0.251 2.40e-2 2.13e-2 2.13e-2 1.16e-2 6.89e-4
+1.00× 0.239 0.251 1.28e-3 1.33e-3 1.00e-3 6.55e-4 1.37e-4
+1.33× 0.061
+All refined
+1.000 5.99e-4 5.99e-4 6.58e-4 4.38e-4
+0
+0.91× 0.000 1.000 4.86e-4 4.85e-4 4.63e-4 2.48e-4
+0
+1.05× 0.000
+Qwen2.5-3B (31.2K)
+Phi-4-mini (17.2K)
+Unref. (ctr-only, no FWHT) 0.000 1.80e-1 1.76e-1 1.87e-1 4.30e-2
+0 0.94× (4.10†) 1.000 0.000 1.90e-1 1.55e-1 1.60e-1 4.13e-2
+0 0.97× (3.76†) 1.000
+Unref. (+FWHT)
+0.000 5.68e-2 5.08e-2 6.79e-2 4.54e-2
+0 0.75× (1.12†) 1.000 0.000 9.62e-2 7.54e-2 9.03e-2 4.46e-2
+0 0.84× (1.69†) 1.000
+Margin (∆=0.5)
+0.010 8.35e-3 9.11e-3 4.42e-3 4.55e-3 1.47e-3
+2.06× 0.305 0.009 1.34e-2 1.48e-2 8.25e-3 6.91e-3 1.89e-3
+1.79× 0.224
+Margin (∆=1)
+0.016 6.50e-3 7.04e-3 3.08e-3 3.54e-3 1.32e-3
+2.29× 0.265 0.014 1.09e-2 1.19e-2 6.11e-3 5.43e-3 1.69e-3
+1.94× 0.193
+Margin (∆=2)
+0.041 3.89e-3 4.20e-3 1.47e-3 2.04e-3 1.00e-3
+2.86× 0.201 0.031 6.13e-3 6.78e-3 2.77e-3 2.94e-3 1.27e-3
+2.45× 0.146
+Margin (∆=4)
+0.128 1.61e-3 1.65e-3 5.99e-4 9.33e-4 5.01e-4
+2.76× 0.112 0.086 2.68e-3 2.85e-3 9.30e-4 1.27e-3 7.31e-4
+3.07× 0.088
+ThriftAttention (5%)
+0.052 2.51e-2 2.33e-2 2.25e-2 1.70e-2 1.38e-3
+1.03× 0.361 0.053 4.53e-2 3.80e-2 3.78e-2 1.86e-2 1.23e-3
+1.00× 0.402
+ThriftAttention (25%)
+0.251 1.14e-2 1.11e-2 1.05e-2 7.79e-3 6.64e-4
+1.05× 0.170 0.253 1.96e-2 1.65e-2 1.63e-2 7.68e-3 4.95e-4
+1.01× 0.152
+All refined
+1.000 4.56e-4 4.55e-4 5.26e-4 3.93e-4
+0
+0.86× 0.000 1.000 5.75e-4 5.77e-4 6.25e-4 3.84e-4
+0
+0.92× 0.000
+†Ratio lin/shuf on unrefined rows, showing FWHT slashes raw cross-key correlation from 3.53–4.10× down to 1.12–2.18×.
+ilarly, Qwen2.5-3B activates 18.2–24.2 retrieval heads (75–88% with margin < 1 logit; medians −0.20, −0.63, +0.16 logits);
+plain NVFP4 injects 1.090–1.234 logits noise (dropping gold mass to 85% at 31K), whereas two-limb NVFP4 cuts noise to
+0.097–0.110 logits (100% retained).
+Spectral band error distribution.
+In the per-head key-PCA eigenbasis (ascending variance, 1-limb NVFP4), coordinate
+bands [0, 64), [64, 96), [96, 112), and [112, 128) carry respectively (1.3%, 2.9%, 4.8%, 90.9%) of total score-error energy on
+Nanbeige4.2-3B at 31K tokens and (2.1%, 3.2%, 5.3%, 89.4%) on Qwen2.5-3B at 31K tokens (consistent at 8K: 91.3% and
+90.0% in the top 16 coordinates).
+18
+
+
+Table 8: Online vs. offline-oracle gate forensics and worst-case score error tails (ZenMargin-FWHT across all four LLMs). ot16: exact
+offline oracle (16-row tile); cglob: global cheap-score gate; onl: actual recent-16 + BOS-first online gate; ltr: naive left-to-right online scan.
+FN_cg: false negatives vs. cglob (0.0000 everywhere, verifying Lemma 1). FN_or, mis_p2, mis_p1: stage FN rate and missed ∑p2
+j, ∑pj
+vs. exact oracle ot16. Bottom: per-row cheap-score error tails across all keys vs. high-weight keys (pj ≥0.01).
+Model (T)
+∆
+ot16 cglob
+onl
+ltr FN_cg FN_or mis_p2 mis_p1
+p1un mse_or mse_onl
+Llama-3.1-8B (23.4K) 1.0 1.0%
+1.1% 1.9%
+1.6% 0.0000 2.16%
+1e-5
+0.0005
+0.138 1.70e-2
+3.39e-3
+Llama-3.1-8B (23.4K) 2.0 1.4%
+1.5% 2.8%
+2.6% 0.0000 3.31%
+1e-5
+0.0008
+0.124 1.17e-2
+2.95e-3
+Nanbeige-3B (31.4K)
+1.0 0.7%
+0.7% 1.5%
+2.1% 0.0000 4.45%
+5e-5
+0.0015
+0.140 6.81e-3
+2.27e-3
+Nanbeige-3B (31.4K)
+2.0 1.4%
+1.5% 2.7%
+4.5% 0.0000 6.91%
+2e-5
+0.0021
+0.120 4.15e-3
+1.86e-3
+Qwen2.5-3B (31.2K)
+1.0 1.3%
+1.4% 2.4%
+5.4% 0.0000 5.75%
+1.6e-4
+0.0055
+0.219 7.37e-3
+2.49e-3
+Qwen2.5-3B (31.2K)
+2.0 3.6%
+3.7% 5.0% 10.3% 0.0000 6.16%
+2e-5
+0.0039
+0.169 4.49e-3
+1.95e-3
+Phi-4-mini (17.2K)
+1.0 1.3%
+1.4% 3.0%
+5.1% 0.0000 2.93%
+2e-5
+0.0019
+0.136 1.22e-2
+2.39e-3
+Phi-4-mini (17.2K)
+2.0 2.8%
+3.0% 5.4%
+7.4% 0.0000 3.11%
+1e-5
+0.0018
+0.107 7.03e-3
+1.97e-3
+Score error tails (ZenMargin-FWHT) and Theorem 1(c) bounds: RMS mean (med) / maxall med (p99) / maxp≥0.01 med (p90) in logits — Llama-8B:
+0.316 (0.309) / 1.34 (2.38) / 0.50 (0.92); Nanbeige: 0.330 (0.318) / 1.40 (3.08) / 0.58 (1.02); Qwen-3B: 0.401 (0.385) / 1.66 (3.42) / 0.69 (1.21); Phi-4:
+0.362 (0.344) / 1.45 (3.17) / 0.57 (1.06). At ∆=1, naive uniform e−(∆−2εmax) = 5.35–10.20 (vacuous), whereas N-free Theorem 1(c) gives 0.407–0.432
+(indep.) and 0.449–0.507 (arbitrary correlation; 0.020–0.025 at ∆=4).
+D
+Real 4K–128K Scaling, 32-Layer 64K Distribution, TTFT, and Unified Serving
+All-32-layer real 64K distribution (Llama-3.1-8B, gov_report prose). Across all 32 layers at T=65,536: ∆=1 warp-stage
+flag rate averages 1.28% (min 0.70%, median 1.25%, p90 1.61%, max 2.50% on L0) with E2E latency mean 37.12 ms (min
+36.62, median 37.05, p90 37.61, max 38.29 ms on L0; mean rel. err 0.0631). ∆=2 warp-stage flag rate averages 2.16% (min
+0.97%, median 1.92%, p90 2.63%, max 9.29% on L0) with E2E latency mean 37.59 ms (max 41.52 ms on L0; mean rel. err
+0.0569). By comparison, K8V4-wide averages 46.51 ms (47.07 ms on L0), SageAttention2++ averages 60.67 ms (62.10 ms on
+L0), ThriftAttention 5% averages 66.44 ms (66.26 ms on L0), and BF16 FA2 averages 162.91 ms.
+Table 9: Unified single-run end-to-end latency (ms) and speedup over BF16 FA2 on real Llama-3.1-8B Layer 16 activations
+(H=8, G=4, Hq=32; real gov_report prose, RTX 5090). Includes oﬀicial ThriftAttention (5%), native-GQA SageAttention2++, isomor-
+phic K8V4-wide, ZenMargin-FWHT (∆=1, 2 with exact warp-stage flag rate rf), and ZenMargin-Band (∆b=4).
+T
+FA2 ThriftAttention (5%) SageAttention2++
+K8V4-wide ZenMargin-FWHT (∆=1, rf) ZenMargin-FWHT (∆=2, rf) ZenMargin-Band (∆b=4)
+4K
+0.79
+0.40 (1.99×)
+0.34 (2.30×)
+0.23 (3.44×)
+0.26 (3.04×, 18.3%)
+0.27 (2.91×, 26.7%)
+0.33 (2.38×)
+8K
+2.81
+1.34 (2.10×)
+1.11 (2.53×)
+0.80 (3.53×)
+0.80 (3.52×, 9.5%)
+0.84 (3.33×, 14.2%)
+1.05 (2.67×)
+16K
+10.54
+4.59 (2.30×)
+4.10 (2.57×)
+3.05 (3.46×)
+2.75 (3.84×, 4.9%)
+2.86 (3.68×, 7.3%)
+3.36 (3.14×)
+32K
+41.20
+17.33 (2.38×)
+15.78 (2.61×)
+11.77 (3.50×)
+9.95 (4.14×, 2.5%)
+10.07 (4.09×, 3.8%)
+10.98 (3.75×)
+64K 163.20
+66.55 (2.45×)
+60.21 (2.71×)
+46.48 (3.51×)
+37.00 (4.41×, 1.2%)
+37.35 (4.37×, 1.9%)
+40.42 (4.04×)
+128K 646.35
+—
+235.48 (2.74×) 184.41 (3.50×)
+145.52 (4.44×, 0.7%)
+146.63 (4.41×, 1.2%)
+154.39 (4.19×)
+Table 10: Fused CUDA packing + in-register 128-pt FWHT overhead scaling on real Llama-3.1-8B Layer 16 activations (4K →128K,
+same unified run as Table 9). The 7-stage register/warp-shuffle FWHT adds ≤0.01 ms over plain packing and shrinks monotonically from
+19.33% at 8K to 1.78% of total E2E layer time at 128K (967.1 TFLOPS E2E). Individual components and E2E are independent medians
+(minor ±0.05–0.3 ms host/launch variance).
+T
+Pack plain
+Pack+FWHT
+FWHT ∆
+Attend (∆=1)
+E2E ZenMargin-FWHT
+Pack share
+E2E TFLOPS
+4,096
+0.032 ms
+0.045 ms
++0.012 ms
+0.184 ms
+0.260 ms
+17.17%
+528.0
+8,192
+0.153 ms
+0.154 ms
++0.001 ms
+0.645 ms
+0.800 ms
+19.33%
+690.5
+16,384
+0.323 ms
+0.325 ms
++0.002 ms
+2.430 ms
+2.750 ms
+11.83%
+801.0
+32,768
+0.659 ms
+0.659 ms
++0.000 ms
+9.129 ms
+9.950 ms
+6.63%
+884.4
+65,536
+1.358 ms
+1.364 ms
++0.005 ms
+35.591 ms
+37.000 ms
+3.69%
+950.9
+131,072
+2.615 ms
+2.592 ms
+−0.024 ms
+143.200 ms
+145.520 ms
+1.78%
+967.1
+19
+
+
+Table 11: Full-model end-to-end prefill TTFT (ms and speedup over BF16) across all Transformer layers + final-token lm_head across
+four open LLMs on RTX 5090.
+Model
+Method
+8K
+16K
+32K
+64K
+Llama-3.1-8B (32L)
+BF16 SDPA
+704 (1.00×)
+1552 (1.00×)
+3712 (1.00×)
+9954 (1.00×)
+ThriftAttention (5%)
+667 (1.06×)
+1375 (1.13×)
+2965 (1.25×)
+6900 (1.44×)
+SageAttention2++
+656 (1.08×)
+1358 (1.15×)
+2931 (1.28×)
+6775 (1.48×)
+K8V4-wide
+648 (1.09×)
+1321 (1.17×)
+2783 (1.33×)
+6310 (1.58×)
+ZenMargin-FWHT (∆=1)
+649 (1.09×)
+1311 (1.18×)
+2725 (1.36×)
+5967 (1.67×)
+Qwen2.5-7B (28L)
+BF16 SDPA
+630 (1.00×)
+1376 (1.00×)
+3254 (1.00×)
+8471 (1.00×)
+SageAttention2++
+590 (1.07×)
+1220 (1.13×)
+2624 (1.24×)
+5962 (1.42×)
+K8V4-wide
+585 (1.08×)
+1197 (1.15×)
+2532 (1.29×)
+5621 (1.51×)
+ZenMargin-FWHT (∆=1)
+585 (1.08×)
+1189 (1.16×)
+2491 (1.31×)
+5400 (1.57×)
+Qwen2.5-3B (36L, G=8)
+BF16 SDPA
+318 (1.00×)
+728 (1.00×)
+1809 (1.00×)
+5054 (1.00×)
+ThriftAttention (5%)
+289 (1.10×)
+621 (1.17×)
+1376 (1.31×)
+3293 (1.53×)
+K8V4-wide
+280 (1.14×)
+589 (1.24×)
+1270 (1.42×)
+2925 (1.73×)
+ZenMargin-FWHT (∆=1)
+280 (1.14×)
+583 (1.25×)
+1240 (1.46×)
+2775 (1.82×)
+Phi-4-mini (32L, G=3)
+BF16 SDPA
+368 (1.00×)
+875 (1.00×)
+2236 (1.00×)
+6430 (1.00×)
+SageAttention2++
+328 (1.12×)
+718 (1.22×)
+1611 (1.39×)
+3929 (1.64×)
+K8V4-wide
+319 (1.15×)
+691 (1.27×)
+1514 (1.48×)
+3572 (1.80×)
+ZenMargin-FWHT (∆=1)
+320 (1.15×)
+687 (1.27×)
+1473 (1.52×)
+3370 (1.91×)
+Table 12: Six-workload diffuse, QA, prose, and code stress profile on real Llama-3.1-8B activations (RTX 5090, SM120; 32K = all
+32 layers, 64K = 8 evenly spaced layers L0,4,…,28). E2E latency and throughput for ZenMargin-FWHT (∆=1) remain flat across peaked
+(niah_mk2), diffuse word aggregation (cwe, fwe), multi-doc QA (qa_2), dense prose (gov_report), and repetitive long-context code (lcc),
+ruling out any refinement cliff.
+T
+Workload (type)
+FA2 (ms) SageAttention2++ ZM ∆=1 E2E (max) TF/s ×FA2 ×SA2++ Warp flag (max) CTA fetch (max) Rel. err
+32K
+(32L)
+niah_mk2 (peaked)
+40.44
+14.56
+9.33 (9.76)
+943 4.33×
+1.56×
+3.45% (5.43%)
+8.08% (13.98%)
+0.0635
+cwe (diffuse agg.)
+40.57
+14.97
+9.36 (9.70)
+940 4.34×
+1.60×
+2.95% (4.75%)
+6.69% (13.91%)
+0.0608
+fwe (Zipf freq.)
+40.57
+15.23
+9.47 (9.92)
+929 4.28×
+1.61×
+2.89% (5.28%)
+6.80% (13.61%)
+0.0541
+qa_2 (multi-doc QA)
+40.73
+15.36
+9.36 (9.62)
+939 4.35×
+1.64×
+1.79% (3.42%)
+4.10% (7.05%)
+0.0578
+gov_report (prose)
+40.86
+15.46
+9.57 (9.82)
+919 4.27×
+1.61×
+2.52% (3.81%)
+5.69% (10.41%)
+0.0609
+lcc_code (long code)
+40.88
+15.54
+9.57 (9.80)
+919 4.27×
+1.62×
+2.54% (3.69%)
+5.31% (8.48%)
+0.0580
+64K
+(8L)
+niah_mk2 (peaked)
+161.63
+60.51
+37.32 (37.90)
+943 4.33×
+1.62×
+1.74% (2.37%)
+4.28% (7.33%)
+0.0643
+cwe (diffuse agg.)
+162.23
+60.68
+37.08 (37.75)
+949 4.38×
+1.64×
+1.39% (1.89%)
+3.27% (6.27%)
+0.0635
+fwe (Zipf freq.)
+162.57
+60.66
+37.21 (38.22)
+945 4.37×
+1.63×
+1.45% (2.95%)
+3.72% (9.16%)
+0.0572
+qa_2 (multi-doc QA)
+162.68
+60.74
+36.99 (38.62)
+951 4.40×
+1.64×
+1.06% (2.71%)
+2.76% (6.72%)
+0.0613
+gov_report (prose)
+162.84
+60.82
+37.11 (38.33)
+948 4.39×
+1.64×
+1.33% (2.44%)
+3.02% (5.16%)
+0.0638
+lcc_code (long code)
+163.27
+60.78
+37.09 (38.38)
+949 4.40×
+1.64×
+1.33% (2.37%)
+2.84% (5.19%)
+0.0598
+Single-layer FlashDecoding microbenchmarks vs. production FlashInfer XQA.
+On real Llama-3.1-8B Layer 16 activations
+(H=8, G=4, d=128, RTX 5090), at T=64K (B=1, 2, 4): PyTorch BF16 SDPA takes 0.648/1.280/2.544 ms (414–422 GB/s);
+production FlashInfer 0.7.6 XQA BF16 (512 B/key) takes 0.166/0.323/0.638 ms (1,622–1,684 GB/s, rel. err 0.0035); produc-
+tion FlashInfer XQA FP8 (256 B/key) takes 0.088/0.168/0.325 ms (1,530–1,650 GB/s, rel. err 0.0495 at 64K / 0.0652 at 32K);
+production FlashInfer XQA NVFP4 (144 B/key, 1-limb) takes 0.041/0.098/0.188 ms (1,542–1,859 GB/s, rel. err 0.1763 at 64K
+/ 0.2894 at 32K, plus 0.471 ms/layer = 15.1 ms/32L KV repacking via nvfp4_kv_quantize). Reading only 144.7 B/key (rf
+0.49%), ZenMargin-Cache (∆=1) takes 0.067/0.125/0.220 ms (1,131–1,379 GB/s effective, 1.31–1.48× faster than production
+XQA FP8) with rel. err 0.0191 (0.0169 at ∆=2; 0.0219/0.0209 at 32K)—2.6–3.0× lower error than XQA FP8 and 9.2–13.2×
+lower than XQA NVFP4 with 0.00 ms repacking. (Our custom isomorphic SM120 Fp8Cache baseline runs at 1,011–1,222 GB/s,
+err 0.0268, reaching 275.6/128.1 tok/s in HuggingFace E2E serving vs. ZenMargin-Cache’s 298.5/161.0 tok/s.)
+20
+
+
+Table 13: Real 32-layer Llama-3.1-8B single-GPU (32 GB) serving vs. production FlashInfer 0.7.6 SM120 XQA (left, identical zero-HF-
+overhead decode loop, real 32-layer gov_report KV, ZenMargin-Cache flag rate 1.04% at 32K and 0.54% at 64K) and unified prefill+decode
+accuracy (right). ZenMargin-Cache beats production XQA FP8 at every B ≥2–3 (1.15× at 32K B=7, 1.13× at 64K B=3) and reaches
+94–95% of 1-limb decode-only XQA NVFP4 throughput at matched B while cutting decode error 9–13×.
+(a) 32-Layer Batched Serving: Production FlashInfer XQA vs. ZenMargin-Cache (tok/s)
+(b) Unified Prefill+Decode Accuracy
+T
+B
+XQA BF16 XQA FP8 ZenMargin-Cache (∆=1) XQA NVFP4† ZM Peak ×XQA-FP8
+Mode
+R-16K R-32K R-67.6K
+LB-10
+32K
+1
+72.8
+81.2
+76.5
+84.5
+18.5 GB
+0.94×
+BF16 Dynamic (32 GB)
+100.0
+100.0
+OOM
+49.14
+2
+120.3
+142.0
+141.3
+152.6
+20.9 GB
+1.00×
+BF16 exact (CPU offl.)
+—
+—
+100.0
+—
+3
+156.6
+195.0
+204.0
+216.5
+23.3 GB
+1.05×
+Unified 1-limb (ctr)
+93.94
+93.44
+88.65
+47.28
+4
+OOM
+238.9
+262.0
+273.2
+25.7 GB
+1.10×
+Unified 1-limb+FWHT
+—
+—
+95.42
+—
+5
+OOM
+265.6
+294.6
+309.5
+28.2 GB
+1.11×
+ZenMargin-Cache (∆=1)
+100.0
+100.0
+100.0
+49.74
+6
+OOM
+292.9
+327.6
+346.3
+30.6 GB
+1.12×
+ZenMargin-Cache (∆=2)
+100.0
+99.69
+100.0
+49.74
+7
+OOM
+321.7
+369.5
+387.8
+33.0 GB
+1.15×
+67.6K: BF16 offload 970 s vs. ZenMargin-Cache 317 s (28.0 GB).
+8–10
+OOM
+OOM
+OOM
+424.7–492.3
+>32 GB
+—
+67.6K mk2: 1-limb 66.7%, 1-limb+FWHT 83.3%, ZM 100%.
+64K
+1
+61.6
+72.9
+72.8
+79.4
+20.9 GB
+1.00×
+†XQA NVFP4 (144 B/key) is 1-limb decode-only (9–13× higher
+2
+OOM
+120.1
+129.4
+137.5
+25.7 GB
+1.08×
+decode error, 15.1 ms/32L repack at 64K, separate prefill layout).
+3
+OOM
+156.5
+176.9
+187.3
+30.6 GB
+1.13×
+∆=2: 324.9 tok/s (32K B=6, rf 1.26%), 175.9 (64K B=3, 0.85%).
+4–5
+OOM
+OOM
+OOM
+228.4–252.8
+>32 GB
+—
+HF DynamicCache E2E: 298.5/161.0 tok/s (3.55/4.38× HF BF16).
+Table 14: 32-layer Long-CoT Test-Time Scaling serving on DeepSeek-R1-Distill-Llama-8B (single 32 GB RTX 5090, real 32-layer AIME
+Long-CoT KV, identical zero-HF decode harness). ZenMargin-Cache (∆=1, incremental 64-token flush) includes amortized flush latency
+(0.003–0.005 ms/step) and preallocated bounded < 64-token BF16 tail (8 MB/seq across 32L; real decode rf 5.8–5.9% at 8K, 3.9% at 16K;
+∆=2 achieves 1,367.3/678.3 tok/s at peak B=26/13 with rf 6.4%/4.5%). Despite storing 12.5% more KV bytes than FP8, ZenMargin-Cache
+outperforms production FlashInfer XQA FP8 peak at both 8K (1.05×; 1.14× at B=24) and 16K (1.06×; 1.10× at B=13), beats XQA BF16
+peak by 2.10–2.15×, and reaches 95–100% of 1-limb XQA NVFP4 at matched B=12–26.
+(a) 8K Long-CoT Batched Serving (T=8,192, tok/s)
+(b) 16K Long-CoT Batched Serving (T=16,384, tok/s)
+B
+Tail
+XQA BF16
+XQA FP8 ZM (∆=1) XQA NVFP4
+Peak
+×FP8 ×NV4
+B
+Tail
+XQA BF16 XQA FP8 ZM (∆=1) XQA NVFP4
+Peak
+×FP8 ×NV4
+1
+8 MB
+88.0
+90.4
+77.9
+91.1 16.7 GB 0.86× 0.86×
+1
+8 MB
+83.0
+87.6
+77.5
+89.4 17.3 GB 0.88× 0.87×
+4
+34 MB
+287.2
+316.0
+293.5
+328.3 18.5 GB 0.93× 0.89×
+4
+34 MB
+243.7
+287.6
+282.6
+309.3 20.9 GB 0.98× 0.91×
+8
+67 MB
+451.9
+526.2
+518.4
+560.7 21.0 GB 0.99× 0.92×
+6
+50 MB
+297.2
+365.0
+373.5
+402.8 23.4 GB 1.02× 0.93×
+12
+101 MB
+592.2
+725.7
+743.7
+781.0 23.4 GB 1.02× 0.95×
+7
+59 MB
+326.0
+410.1
+430.9
+458.5 24.6 GB 1.05× 0.94×
+14
+117 MB
+645.1
+814.4
+847.3
+901.8 24.7 GB 1.04× 0.94×
+8
+67 MB
+OOM
+451.2
+478.3
+510.0 25.8 GB 1.06× 0.94×
+16
+134 MB
+OOM
+891.2
+944.6
+1005.9 25.9 GB 1.06× 0.94×
+10
+84 MB
+OOM
+523.6
+573.0
+608.6 28.2 GB 1.09× 0.94×
+20
+168 MB
+OOM
+1073.5
+1160.9
+1252.0 28.3 GB 1.08× 0.93×
+12
+101 MB
+OOM
+589.7
+644.9
+668.2 30.7 GB 1.09× 0.97×
+24
+201 MB
+OOM
+1147.7
+1303.5
+1300.8 30.8 GB 1.14×
+1.00×
+13
+109 MB
+OOM
+620.8
+684.8
+719.3 31.9 GB 1.10× 0.95×
+26
+218 MB
+OOM
+1234.2
+1384.6
+1405.0 32.0 GB 1.12× 0.99×
+14
+—
+OOM
+645.8
+OOM
+768.8 >32 GB
+—
+—
+28/32
+—
+OOM 1317.6/OOM
+OOM
+1504/1748 >32 GB
+—
+—
+16–20
+—
+OOM
+OOM
+OOM
+851–1021 >32 GB
+—
+—
+Table 15: Multi-slot mean E2E and kernel timings on real 31K prompts (RTX 5090). Left: Nanbeige4.2-3B (T=31,360, 8 evenly spaced
+slots). Right: Qwen2.5-7B-Instruct (T=31,232, 5 slots).
+Nanbeige4.2-3B (8-slot mean)
+Qwen2.5-7B (5-slot mean)
+Variant
+ms
+×FA2
+×K8
+Flag
+Err
+ms
+×FA2
+×K8
+Flag
+Err
+FlashAttn-2 (BF16)
+57.10
+1.00×
+0.27×
+—
+0.0000
+33.28
+1.00×
+0.26×
+—
+0.0000
+K8V4-wide (kern / E2E)
+15.32 / 15.91
+3.59×
+0.96×
+—
+0.0889
+8.70 / 8.92
+3.73×
+0.97×
+—
+0.0977
+1-limb FP4 (kern / E2E)
+11.36 / 12.04
+4.74×
+1.27×
+0.000
+0.2532
+6.41 / 6.92
+4.81×
+1.26×
+0.000
+0.2144
+∆=1 (kern / E2E)
+12.56 / 13.13
+4.35×
+1.17×
+0.026
+0.0608
+7.17 / 7.57
+4.40×
+1.15×
+0.029
+0.0607
+∆=2 (kern / E2E)
+12.92 / 13.44
+4.25×
+1.14×
+0.047
+0.0548
+7.52 / 7.78
+4.28×
+1.12×
+0.058
+0.0567
+∆=1, ∆b=2 (kern / E2E)
+13.32 / 14.00
+4.08×
+1.09×
+0.026
+0.0560
+7.63 / 8.04
+4.14×
+1.08×
+0.028
+0.0504
+∆=1, ∆b=4 (kern / E2E)
+13.67 / 14.97
+3.82×
+1.02×
+0.026
+0.0496
+7.84 / 8.22
+4.05×
+1.06×
+0.028
+0.0461
+∆=1+band (kern / E2E)
+14.99 / 15.29
+3.74×
+1.00×
+0.026
+0.0470
+8.59 / 8.88
+3.75×
+0.98×
+0.028
+0.0431
+All refined (100%, kern)
+25.83
+2.21×
+0.59×
+1.000
+0.0436
+14.98
+2.22×
+0.58×
+1.000
+0.0406
+21
+
+
+E
+Teacher-Forced Diagnostics, Cross-Domain Transfer, and Extended Bench-
+marks
+Table 16: Teacher-forced LongBench likelihood diagnostics across four LLM families (n=32, 12K–30K tokens, mean 18.6K): paired
+∆logp (nats vs. BF16), greedy exact match tf-ok (/32), and tail failures bad (< −0.3 nats). Compiled CUDA kernels: ⋆.
+Nanbeige4.2-3B (-0.167)
+Qwen2.5-3B (-0.106)
+Qwen2.5-7B (-0.163) Phi-4-mini (-0.278)
+Method
+∆lp
+ok
+bad
+∆lp
+ok
+bad
+∆lp
+ok
+bad
+∆lp
+ok
+bad
+BF16 FlashAttn-2⋆
+0.000
+31
+0
+0.000
+28
+0
+0.000
+27
+0
+0.000
+25
+0
+SageAttention2++ (GQA)⋆
+−0.011
+24
+0
+—
+—
+—
+−0.003
+23
+0
+—
+—
+—
+K8V4-wide (8-bit K, 4-bit V )⋆
+−0.036
+15
+1
+−0.029
+20
+0
+−0.037
+19
+0
+−0.006 21
+0
+Plain NVFP4 (emul.)
+−0.134
+17
+5
+−10.628
+0
+32
+−10.539
+0
+32
+−1.876
+5
+17
+SageAttention3 FP4 (pbm=1)⋆
+−6.171
+1
+31
+—
+—
+—
+−9.804
+0
+32
+—
+—
+—
+ZenMargin (1-limb band, no ref.)⋆
+−0.112
+14
+5
+−0.527
+12
+14
+−0.310
+9
+11
+−0.258
+8
+10
+ThriftAttention (5%)⋆
+−0.064
+15
+1
+−1.903
+7
+25
+—
+—
+—
+—
+—
+—
+ThriftAttention (5% / 25%, centered)⋆
+— / −0.014 — / 24 — / 0
+−0.366/−0.284 11/16 11/6
+—
+—
+—
+—
+—
+—
+DeCo-Attention (32ch, centered)
+−0.047
+15
+1
+−0.096
+18
+3
+−0.049
+21
+3
+−0.087 12
+2
+ResQ (16-dim, centered)
+−0.039
+19
+1
+−0.125
+18
+7
+—
+—
+—
+—
+—
+—
+ZenMargin-FWHT (∆=1)⋆
+−0.013
+25
+0
+−0.042
+21
+1
+−0.018
+21
+0
+—
+—
+—
+ZenMargin-Band (offline, ∆=1)⋆
+−0.011
+24
+0
+−0.041
+22
+1
+−0.040
+25
+3
+—
+—
+—
+ZenMargin-Band (full band, ∆=1)⋆
+−0.002
+23
+0
+−0.020
+24
+1
+−0.032
+22
+0
+−0.034 17
+1
+ZenMargin-Band (full band, ∆=2)⋆
+−0.010
+21
+0
+−0.014
+24
+0
+−0.038
+25
+1
+−0.038 21
+1
+Table 17: 32K and 64K 2-hop JSON chain lookup (hop-2 ∆logp vs. BF16, bad < −0.3 nats, refined share rf). Compiled SM120 kernels:
+⋆.
+Model
+Method
+∆lp
+med
+bad
+rf
+Model
+Method
+∆lp
+med
+bad
+rf
+Nanbeige
+32K (n=16)
+ThriftAttention 5%/25%⋆−0.35/−0.11
+—
+— .05/.25
+Qwen-3B
+32K (n=16)
+ThriftAttention 5%/25%⋆−1.20/−0.15
+—
+13/4 .05/.25
+SageAttention2++⋆
+−0.041
+— 0/16
+—
+DeCo-Attention (32ch)
+−0.127 −0.076
+4/16
+0.000
+K8V4-wide⋆
+−0.130 −0.070 3/16
+—
+K8V4-wide⋆
+−0.081
+—
+2/16
+—
+FWHT (∆=1)⋆
++0.074 +0.001 1/16
+0.032
+Band (off, ∆b=2)⋆
++0.002
+—
+0/16
+0.040
+Band (off, ∆=1)⋆
++0.021 +0.000 0/16
+0.033
+Qwen-7B
+32K (n=16)
+SageAttention3⋆
+−3.372
+— 16/16
+—
+Nanbeige
+64K (n=8)
+Plain NVFP4
+−0.619 −0.550
+5/8
+0.000
+SageAttention2++⋆
++0.014
+—
+0/16
+—
+DeCo-Attention (32ch)
+−0.213 −0.091
+3/8
+0.000
+K8V4-wide⋆
+−0.059 −0.005
+1/16
+—
+Band (∆=1)
+−0.005 +0.001
+0/8
+0.019
+Band (off, ∆b=2)⋆
++0.004
+—
+0/16
+0.037
+Extended LongBench tasks and BF16 noise floor.
+On three additional LongBench tasks (triviaqa,
+qmsum,
+passage_count; Qwen2.5-3B, n=30, 12K–30K tokens), centered plain FP4 loses −1.035 nats (17/30 bad), centered Thrif-
+tAttention (5%) loses −0.265 nats (8/30 bad), DeCo-Attention loses −0.092 nats (3/30 bad), and emulated ZenMargin-Band
+(∆=2, 7.2% refined) achieves median 0.000 nats with 22/30 tf-ok (vs. BF16 24/30) and 1/30 bad example. Diagnostic in-
+spection of that single passage_count outlier showed that Qwen2.5-3B itself is sensitive to BF16 summation order on that
+prompt: switching BF16 FlashAttention-2 to exact chunked BF16 SDPA shifts mean logp by −0.037 nats, and switching to
+exact eager FP32-softmax shifts mean logp by −0.169 nats (1/10 bad), while refining 100% of stages reproduces the same out-
+lier (−0.428 nats). By contrast, on 32K 2-hop chain lookup (n=32), the BF16 arithmetic noise floor between FlashAttention-2,
+chunked SDPA, and eager FP32-softmax is within ±0.007 nats (0/32 bad).
+22
+
+
+Table 18: Extended ablations: (a) ∆sensitivity and cross-domain offline transfer (Llama-3.1-8B RULER 16K, n=15/task; offline spectral
+basis (R, s, µk) calibrated on 1–4 disjoint documents transfers zero-shot to synthetic needle retrieval); (b) necessity of two-limb V refinement
+(paired 1-limb vs. 2-limb V at matched refined stage budget rf, ∆=2) and decoupled cheap-only mref
+r (compiled SM120 kernel, ∆=1,
+Qwen2.5-3B LongBench n=32 and Nanbeige slot 16 kernel latency).
+(a) ∆Sensitivity and Zero-Shot Cross-Domain Calibration Transfer (Llama-3.1-8B RULER 16K)
+Setting
+niah_mk2
+niah_mv
+niah_mq
+vt
+AVG
+Refined rf
+ZenMargin-FWHT (∆=0.5)
+100.0
+100.0
+81.7
+100.0
+95.42%
+0.051
+ZenMargin-FWHT (∆=1)
+100.0
+100.0
+80.0
+100.0
+95.00%
+0.069
+ZenMargin-FWHT (∆=2)
+100.0
+100.0
+76.7
+100.0
+94.17%
+0.118
+ZenMargin-FWHT (∆=4)
+100.0
+100.0
+75.0
+100.0
+93.75%
+0.270
+Cal. gov_report (n=1 summary)
+100.0
+100.0
+78.3
+100.0
+94.58%
+0.069
+Cal. lcc (n=4 Python code)
+100.0
+100.0
+81.7
+100.0
+95.42%
+0.068
+Cal. qasper (n=4 science QA)
+100.0
+100.0
+73.3
+100.0
+93.33%
+0.068
+(b) Two-Limb V Refinement and Decoupled mref
+r Ablations (Paired Controls)
+Benchmark & Component Ablation
+Ablated (1-limb V / coupled mr)
+Full (2-limb V / decoupled mref
+r )
+rf
+Effect
+Qwen2.5-3B LB (n=32, 1- vs. 2-limb V )
+∆lp=−0.039, med −0.018, 23/32
+∆lp=−0.019, med 0.000, 26/32
+0.063
+2.1× lower loss, +3 ok
+Phi-4-mini LB (n=32, 1- vs. 2-limb V )
+∆lp=−0.014, med −0.007, 18/32
+∆lp=0.000, med +0.001, 20/32
+0.060
+Loss eliminated, +2 ok
+Phi-4-mini 32K chain (n=16, 1- vs. 2-limb V )
+hop-2 −0.134, med −0.136, bad 4/16
+hop-2 −0.024, med 0.000, bad 3/16
+0.037
+5.6× lower hop-2 loss
+Nanbeige 32K chain (n=16, 1- vs. 2-limb V )
+hop-2 +0.042, bad 3/16
+hop-2 +0.007, bad 0/16
+0.033
+Tail failures 3 →0
+Qwen2.5-3B LB (n=32, coupled mr vs. mref
+r )
+−0.024 nats shift (11.99 ms slot 16)
+∆lp=−0.020, 24/32 (11.87 ms)
+0.044
+Zero latency cost
+Table 19: Strict token-causal quantization consistency audit (Section 4.3) on 16 held-out LongBench prompts (hotpotqa + narrativeqa)
+under ZenMargin-FWHT (∆=1). Static offline (µoff
+k , goff
+Q , goff
+K , goff
+V ) calibrated on 4 disjoint prompts (gov_report, qasper; 5.2–6.2 s, 2×
+headroom) removes all future-token coupling from Q, K quantization with 0.000% E4M3 microscale clipping and matching attention relative
+error.
+Model
+Quantization parameter regime
+mean ∆lp
+med ∆lp
+tf-ok
+bad
+rel. err
+E4M3 clip (Q/K/V)
+Llama-3.1-8B
+Prompt default (prefix-2048 µk, prompt gX)
++0.0156
++0.0221
+4/16
+0
+0.1066
+0.000/0.000/0.000%
+Offline µoff
+k + prompt gX
++0.0674
++0.0545
+4/16
+1
+0.1046
+0.000/0.000/0.000%
+Strict token-causal static (µoff
+k , goff
+X )
+−0.0273
+−0.0093
+4/16
+1
+0.1042
+0.000/0.000/0.000%
+Qwen2.5-7B
+Prompt default (prefix-2048 µk, prompt gX)
+−0.0507
++0.0014
+2/16
+3
+0.0873
+0.000/0.000/0.001%
+Offline µoff
+k + prompt gX
++0.0040
+−0.0085
+2/16
+3
+0.0854
+0.000/0.000/0.001%
+Strict token-causal static (µoff
+k , goff
+X )
++0.3407
++0.0026
+2/16
+2
+0.0861
+0.000/0.000/0.000%
+DeepSeek-R1-
+Llama-8B (CoT)
+Zero-shot static (4 gov_report, 2.8 s, 2×)†
+—
+—
+—
+—
+0.0154‡
+—/0.000/0.000%
+†Audited across all 32 layers of 4 generated AIME Long-CoT trajectories (2,933–4,096 generated tokens): 0/32,198,656 K blocks and 1/32,112,640 V
+blocks clipped. ‡Bit-exact incremental 64-token chunk pack (pack_kv_chunk) vs. full-sequence static pack; left-padded decode rel. err 0.0154
+(cos =0.99988), 0.011 ms/layer at B=16 (0.0055 ms/step amortized over 64 steps).
+Table 20: Full 13-task RULER evaluation on Llama-3.1-8B-Instruct at 16K (n=20/task = 260 prompts) and 32K (n=15/task = 195
+prompts), adding niah_s3/mk1/mk3, diffuse aggregation (cwe, fwe), and multi-doc QA (qa_1 SQuAD, qa_2 HotpotQA). ZenMargin-FWHT
+(∆=1) matches BF16 within paired bootstrap 95% CIs at both lengths while running 1.16–1.34× faster E2E than BF16 (faster than SageAt-
+tention2++); diffuse and QA tasks exhibit lower prefill warp/CTA flag rates than peaked niah_mk2.
+T
+Method
+s1
+s2
+s3
+mk1
+mk2
+mk3
+mv
+mq
+vt
+cwe
+fwe
+qa1
+qa2 AVG13 Diff vs. BF16 (p) Time
+16K
+BF16 SDPA
+100
+100
+100
+100
+95.0
+100
+100
+87.5
+71.0
+3.5
+80.0
+90.0
+55.0 83.23%
++0.00 (1.000) 504 s
+SageAttention2++ (GQA)
+100
+100
+100
+100
+100
+100
+100
+87.5
+56.0
+3.5
+80.0
+90.0
+55.0 82.46%
+−0.77 (0.308) 447 s
+1-limb + FWHT
+100
+95.0
+100
+100
+100
+90.0
+100
+80.0
+89.0
+13.0
+78.3
+90.0
+55.0 83.87%
++0.64 (0.613) 425 s
+ZenMargin-FWHT (∆=1)
+95.0
+95.0
+100
+100
+100
+100
+100
+88.8
+88.0
+0.5
+80.0
+90.0
+50.0 83.63%
++0.40 (0.677) 433 s
+ZM warp/CTA flag (%)
+10.1/16 10.2/16 10.1/16 10.0/16 11.6/21 8.2/16 10.0/16 9.9/16 10.1/16
+7.1/14 8.9/16
+6.5/14 5.3/12
+—
+—
+—
+32K
+BF16 SDPA
+100
+100
+100
+100
+100
+100
+100
+83.3
+100
+1.3
+84.4
+93.3
+66.7 86.85%
++0.00 (1.000) 850 s
+SageAttention2++ (GQA)
+100
+100
+100
+100
+100
+100
+100
+83.3
+100
+0.0
+86.7
+93.3
+66.7 86.92%
++0.07 (0.949) 670 s
+1-limb + FWHT
+100
+100
+100
+100
+100
+93.3
+100
+88.3
+100
+6.0
+84.4
+100
+60.0 87.09%
++0.23 (0.805) 629 s
+ZenMargin-FWHT (∆=1)
+100
+100
+100
+100
+100
+100
+100
+83.3
+94.7
+2.0
+84.4
+93.3
+66.7 86.50%
+−0.36 (0.514) 634 s
+ZM warp/CTA flag (%)
+5.4/9.0 5.5/9.1 5.5/9.1 5.5/9.1 6.4/13.4 4.2/9.2
+5.4/9.0 5.4/9.0
+5.5/9.1 3.7/8.8 4.8/9.9 3.6/8.9 2.7/6.5
+—
+—
+—
+23
+
+
+Table 21: Paired bootstrap 95% confidence intervals vs. BF16 (10,000 resamples, per-prompt paired differences) on Llama-3.1-8B high-
+power RULER 48K (n=30/task = 180 prompts) and oﬀicial 10-task LongBench (n=300 prompts). Unrefined 1-limb+FWHT (p=0.0002) and
+raw ThriftAttention 5% (p=0.0342) significantly degrade on RULER 48K, whereas ZenMargin-FWHT (∆=1) and unified ZenMargin-Cache
+are statistically indistinguishable from BF16.
+Llama-3.1-8B RULER 48K (n=180 prompts)
+Llama-3.1-8B Oﬀicial LB-10 (n=300 prompts)
+Method
+Mean [95% CI] Diff vs. BF16 [95% CI]
+p-val
+Time
+Mean [95% CI] Diff vs. BF16 [95% CI]
+p-val
+BF16 SDPA
+99.86 [99.58, 100.00]
++0.00 [0.00, 0.00]
+1.0000
+1290 s
+49.14 [44.41, 53.79]
++0.00 [0.00, 0.00] 1.0000
+SageAttention2++ (GQA)
+100.00 [100.00, 100.00]
++0.14 [+0.00, +0.42]
+0.7260
+950 s
+49.22 [44.52, 53.76]
++0.08 [−1.33, +1.62] 0.9192
+ThriftAttention 5% (raw)
+98.36 [96.53, 99.72]
+−1.50 [−3.33, −0.14]
+0.0342
+976 s
+49.50 [44.83, 54.20]
++0.36 [−1.99, +2.84] 0.7602
+ThriftAttention 5% (+ctr+FWHT)
+99.44 [98.89, 99.86]
+−0.42 [−1.11, +0.14] 0.2464
+1161 s
+—
+—
+—
+ZenMargin (1-limb+FWHT)
+95.50 [92.56, 98.03]
+−4.36 [−7.33, −1.83]
+0.0002
+860 s
+48.10 [43.39, 52.75]
+−1.04 [−3.58, +1.43] 0.4268
+ZenMargin-FWHT (∆=1)
+100.00 [100.00, 100.00]
++0.14 [+0.00, +0.42]
+0.7260
+875 s
+49.80 [45.07, 54.44]
++0.66 [−1.40, +2.74]
+0.5364
+ZenMargin-Cache (unified)
+—
+—
+—
+—
+49.74 [45.04, 54.42]
++0.60 [−1.18, +2.45]
+0.4972
+24

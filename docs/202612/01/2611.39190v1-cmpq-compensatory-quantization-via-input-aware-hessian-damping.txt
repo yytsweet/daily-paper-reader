@@ -1,0 +1,1604 @@
+CMPQ: Compensatory Quantization via Input-Aware
+Hessian Damping
+Deng Pan
+University of Notre Dame
+dpan@nd.edu
+Grigorii Khvatskii
+University of Notre Dame
+gkhvatsk@nd.edu
+Xiaobao Huang
+University of Notre Dame
+xhuang2@nd.edu
+Peiyu Li
+University of Notre Dame
+pli9@nd.edu
+Shangqian Gao
+Florida State University
+sg24bi@fsu.edu
+Ting Hua
+University of Notre Dame
+thua@nd.edu
+Nitesh V. Chawla
+University of Notre Dame
+nchawla@nd.edu
+Abstract
+As large language models (LLMs) scale, post-training weight quantization (PTQ)
+has become a standard tool for deploying them on commodity hardware with little
+loss in quality. However, existing quantization solvers such as GPTQ calibrate each
+weight matrix against a corrupted signal: the calibration input observed at any deep
+layer is the output of the cumulative quantized chain, not a clean full-precision
+reference. We propose CMPQ (Compensatory Quantization), which reframes
+the corruption as evidence about which input directions have become unreliable
+and tells the solver to stop spending its compensation budget on them. CMPQ
+measures the divergence between the quantized and full-precision input and uses
+it to reshape the curvature that GPTQ already relies on, redirecting compensation
+onto weights attached to clean input subspaces and cutting the propagation path
+of upstream noise. On the Qwen3 family at three sizes (4B / 8B / 14B), CMPQ
+improves over GPTQ and is competitive with GPTAQ at 3-bit; at 2-bit, where
+GPTQ and AWQ collapse to near-random accuracy, it outperforms all baselines.
+Code is available at https://github.com/pd90506/CMP-Q.
+1
+Introduction
+Modern large language models have gained substantial capabilities by scaling their parameter count
+to hundreds of billions. For example, the LLaMA-3 family ranges up to 405B parameters [1], Qwen3
+spans dense models up to 32B and an MoE flagship of 235B [2], and DeepSeek-R1 totals 671B
+parameters [3]. However, this significant scaling comes with a memory footprint that quickly saturates
+the high-bandwidth memory of even server-class hardware, making both deployment and inference
+economically inefficient.
+Post-training weight quantization (PTQ) [4] has emerged as one of the most effective remedies.
+Among PTQ approaches, finetuning-free methods compress pre-trained weights to low-bit represen-
+tations (4-bit, 3-bit, or even 2-bit) using only a small calibration set, preserving most downstream
+quality without gradient-based retraining. For weight-only finetuning-free PTQ, Hessian-based
+solvers [5, 6, 7, 8, 9, 10, 11, 12] are the dominant approach: they use second-order information
+from the calibration input to identify weight perturbation directions that matter most and compen-
+sate for quantization error accordingly. GPTQ [6] is the canonical example, optimizing the weight
+40th Conference on Neural Information Processing Systems (NeurIPS 2026).
+arXiv:2611.39190v1  [cs.LG]  29 Nov 2026
+
+
+X(1)
+X(2)
+Xref
+X
+∆X
+H = XX⊤
+noise neighborhood
+(a)
+column q
+residual
+actual W (q)
+i,q:∆Xq:
+target W (0)
+i,q:∆Xq:
+missed
+correction
+(b)
+Figure 1: Two failure modes of existing weight-only solvers under upstream noise. (a) GPTQ builds
+its Hessian from a single corrupted realization X, anchored at the wrong center and blind to the
+surrounding upstream-noise neighborhood (haze). (b) GPTAQ’s per-column residual is defined
+against the running weight W (q), but the correct target is the original W (0). For q ≥1, W (q) has
+accumulated error-propagation updates from earlier columns, so the residual GPTAQ applies (orange)
+drifts away from the residual it should apply (dashed blue); the missed-correction gap (shaded)
+compounds across columns.
+matrix column by column to minimize quantization error. A parallel line of work exemplified
+by AWQ [13] migrates quantization difficulty via per-channel activation-aware scaling rather than
+residual compensation; we include it as an orthogonal baseline.
+At the core of these solvers is a per-layer reconstruction objective: the quantized weights should
+reproduce the full-precision layer’s output on a small calibration set. The input observed at calibration
+time, however, is the activation produced by the cumulative quantized chain, not the clean activation
+the full-precision model would produce. The two differ by an upstream-noise term that varies token
+by token, so what calibration sees is a single realization X drawn from a wider noise neighborhood
+around the FP16 reference Xref. Existing solvers silently treat this realization as if it were the clean
+reference. GPTQ in particular builds its Hessian from X alone, so the resulting curvature is anchored
+on one corrupted observation and remains blind to the rest of the neighborhood (Fig. 1a).
+A natural response is to compare the full-precision layer’s output on the clean input against the
+quantized layer’s output on the corrupted input. GPTAQ [14] does exactly this, deriving a closed-
+form per-column residual correction. The correction is theoretically sound, but its closed form is
+tied to the running weight W (q) rather than the original W (0). For q ≥1, W (q) has accumulated
+error-propagation updates from previously quantized columns and inevitably departs from W (0);
+the residual GPTAQ applies thus targets the wrong reference, and the missed correction compounds
+across columns, eroding the solution [15] (Fig. 1b).
+In this work, we propose CMPQ (Compensatory Quantization), which sidesteps both failure
+modes by acting on the curvature itself. Rather than fitting to a single realization or chasing it with a
+per-column residual, CMPQ treats upstream noise as evidence of which input directions have become
+unreliable and folds this signal directly into the Hessian that the GPTQ solver already relies on. Noisy
+directions then appear with inflated curvature, so the column-wise solver allocates less compensation
+to weights attached to them and concentrates its budget on the more reliable subspace.
+We summarize our main contributions as follows:
+• Noise-aware Hessian formulation. A closed-form noise-augmented Hessian, obtained as
+the expected GPTQ loss under an errors-in-variables model of upstream quantization noise.
+• Drop-in compatibility with GPTQ-family solvers. CMPQ modifies only the Hessian
+matrix and leaves the column-wise solver and the output checkpoint format unchanged, so it
+inherits GPTQ’s inference-time cost exactly while incurring only a moderate calibration-time
+overhead.
+2
+
+
+• Empirical validation. We evaluate CMPQ on three Qwen3-Base checkpoints (4B / 8B /
+14B) at 3-bit and 2-bit weight-only quantization with six zero-shot tasks, and additionally
+on Qwen2.5-7B and Mistral-Nemo-12B. We also combine CMPQ with QuIP#.
+2
+Related Work
+Post-training weight quantization. Post-training quantization (PTQ) [4] compresses pre-trained
+model weights to low-bit representations using only a small calibration set, without the gradient
+updates required by quantization-aware training. For weight-only PTQ of large language models, two
+algorithmic families have come to dominate practice. Hessian-based solvers [5, 6, 7, 8, 9, 10, 11, 12]
+model the per-layer reconstruction error as a quadratic in δW and minimize it column by column
+using second-order information from the calibration input. Activation-aware scalers [13, 16, 17]
+apply per-channel scale factors that migrate quantization difficulty between weights and activations,
+protecting channels with disproportionately large activation magnitudes. CMPQ targets the first
+family; the activation-aware line is parallel to and composable with the Hessian augmentation we
+propose.
+Hessian-based PTQ solvers. The dominant approach to finetuning-free weight-only PTQ frames
+each layer as a reconstruction problem: minimize ∥WX −ˆWX∥2
+F subject to a quantization grid,
+guided by the Hessian H = XX⊤of the calibration input. OBQ [5] laid the theoretical foundation by
+solving this problem one weight at a time; GPTQ [6] scaled it to LLMs via a column-wise lazy update
+scheme that propagates each column’s quantization error to the remaining unquantized columns.
+Subsequent work extends the reconstruction unit from individual layers to blocks (BRECQ [8],
+OmniQuant [10]), pre-processes the Hessian for incoherence before rounding (QuIP [11], QuIP# [12]),
+or uses Hessian sensitivity scores to retain outlier weights at higher precision (SpQR [9]). All of these
+methods treat the observed calibration input X as ground truth, without accounting for the upstream
+quantization noise it carries. Rotation- and incoherence-based methods such as QuIP and QuIP# act
+on the rounding side, changing the basis and the codebook, but still round with an LDLQ/GPTQ-style
+solver whose Hessian is computed from the quantized chain; CMPQ’s augmented Hessian can be
+passed to that solver unchanged (Section 5.3).
+Direct upstream-noise compensation. GPTAQ [14] explicitly addresses the discrepancy between
+the quantized calibration input X and its FP16 reference Xref by changing the per-layer objective to
+∥WXref−ˆWX∥2
+F . Its column-wise solver attaches a first-order correction in ∆X = X −Xref on top
+of the standard GPTQ update. However, because this correction depends on the partially-quantized
+weights W (q) at each column step, the injected residual drifts as more columns are quantized; [15]
+identifies this drift as the compensation-aware error and proposes a column-level fix that re-anchors
+the correction to the pre-quantization weights W (0). CMPQ takes a structurally different angle:
+rather than augmenting the column update with a first-order term, we encode ∆X as second-order
+information (V = ∆X ∆X⊤) and inject it into the Hessian as anisotropic damping. The augmented
+Hessian depends only on input statistics and is fixed before the column loop, so CMPQ inherits no
+analogue of the compensation-aware drift. Because the two corrections act at different places, they
+could in principle be combined.
+3
+Preliminaries
+GPTQ.
+Consider a single linear layer Y = WX, where W ∈Rdout×din and X ∈Rdin×N collects
+activations from N calibration tokens. GPTQ [6] finds the quantized weight matrix ˆW by minimizing
+the per-layer reconstruction error
+min
+ˆ
+W
+∥δW X∥2
+F ,
+δW = W −ˆW,
+(1)
+with Hessian H = XX⊤. The solver proceeds column by column: after quantizing column q to
+ˆwq = quant(wq), the quantization error eq = wq −ˆwq is propagated to all remaining columns k > q
+via
+wk ←wk −
+eq
+[H−1]qq
+[H−1]qk,
+(2)
+where each output row is processed independently and H−1 is obtained via Cholesky decomposition.
+3
+
+
+GPTAQ.
+GPTAQ [14] makes the quant-reference discrepancy explicit by changing the per-layer
+objective to
+min
+ˆ
+W
+∥WXref −ˆWX∥2
+F ,
+(3)
+so that the target uses clean FP16 activations. GPTAQ derives a column-wise solver for this objective.
+Denote by W (q) the weight matrix after columns 0, . . . , q −1 have been quantized and compensated,
+and let ei,q = w(q)
+i,q −ˆwi,q be the quantization error at column q for row i. The GPTAQ update for
+each remaining column k > q is
+wi,k ←wi,k −
+ei,q
+[H−1]qq
+[H−1]qk +
+
+ri X⊤H−1 
+k,
+(4)
+where the first term is the standard GPTQ compensation (Eq. 2) and the second is GPTAQ’s first-order
+correction, with residual
+ri = −w(q)
+i,q: ∆Xq: ∈R1×N,
+(5)
+where ∆X = X −Xref is the gap between the quantized-chain and FP16-chain activations.
+4
+Methodology
+Issue of GPTQ: cumulative upstream noise.
+GPTQ optimizes the per-layer reconstruction objec-
+tive (Eq. 1) against a single observed input X. However, layers are quantized sequentially, so X is
+not the clean full-precision activation but the output of the cumulative quantized chain. Denoting by
+Xref the activation produced by the FP16 chain, we define the upstream noise
+∆X ≡X −Xref ∈Rdin×N,
+(6)
+which accumulates with depth and grows rapidly at low bit-widths. By treating X as if it were Xref,
+GPTQ computes its Hessian H = XX⊤from a corrupted input, silently ignoring the upstream noise.
+At inference time, the input arriving at this layer is a different realization of the same upstream-noise
+process. What we need is a ˆW whose reconstruction error stays small across this noise-shaped
+neighborhood, not just at the calibration snapshot.
+Issue of GPTAQ: compensation drift.
+GPTAQ attempts to account for the noise via a first-order
+correction with residual
+ri = −W (q)
+i,q: ∆Xq:
+(7)
+(Eq. 5), but ri depends on the running weight state W (q). For columns q ≥1, the correction targets
+W (q)
+i,q:∆Xq: instead of W (0)
+i,q:∆Xq:, as shown in Figure 1b. Such compensation-aware error compounds
+with the number of quantized columns [15].
+Our approach.
+Our proposed CMPQ addresses both problems by incorporating the upstream noise
+structure into the Hessian as a static damping term. The damping term captures where upstream
+noise lies in input space, fixing GPTQ’s blindness to it. Since the term depends only on calibration
+statistics, it also sidesteps GPTAQ’s compensation drift.
+4.1
+Errors-in-Variables Formulation
+We formalize this neighborhood with an errors-in-variables (EIV) model, treating the calibration
+input as subject to a zero-mean Gaussian perturbation
+X′ = X + ξ,
+ξ ∼N(0, λ V ) ,
+V = ∆X ∆X⊤,
+(8)
+where λ ≥0 is a scalar weight. The covariance V is the sample second moment of the observed
+upstream noise across the N calibration tokens, which is the standard plug-in estimator for the noise
+distribution under the zero-mean assumption. Expanding the squared Frobenius norm and taking
+expectation, the cross term vanishes by E[ξ] = 0 and the quadratic term reduces to a trace against
+E[ξξ⊤] = λV , giving
+Eξ
+
+∥δW X′∥2
+F
+
+= Eξ
+
+∥δW (X + ξ)∥2
+F
+
+= ∥δW X∥2
+F + 2
+
+δW X, δW E[ξ]
+
+F + Eξ
+
+∥δW ξ∥2
+F
+
+= ∥δW X∥2
+F + λ ∥δW ∆X∥2
+F .
+(9)
+4
+
+
+The full derivation is in Appendix A. In Eq. (9), the first term ∥δW X∥2
+F is GPTQ’s standard
+reconstruction objective, while the second term λ ∥δW ∆X∥2
+F penalizes δW along the upstream-
+noise directions.
+4.2
+Noise-Augmented Hessian
+CMPQ objective.
+We define the CMPQ per-layer objective as minimizing the expected reconstruc-
+tion loss under the EIV perturbation. By Eq. (9),
+ˆW ⋆= arg min
+ˆ
+W
+Eξ
+
+∥δW X′∥2
+F
+
+= arg min
+ˆ
+W
+∥δW X∥2
+F + λ ∥δW ∆X∥2
+F ,
+λ ≥0.
+(10)
+The optimization yields a ˆW ⋆that reconstructs the observed input while remaining robust to upstream-
+noise perturbations, with λ controlling the trade-off; at λ = 0, the objective recovers vanilla GPTQ.
+Rewriting each squared Frobenius norm in Eq. (10) as a quadratic form in δW (see Appendix A),
+Eq. (10) reduces to tr(δW ˆH δW ⊤) with the noise-augmented Hessian formed by adding the noise
+covariance V = ∆X ∆X⊤to the GPTQ Hessian H = XX⊤:
+ˆH = H + λ V ∈Rdin×din.
+(11)
+The GPTQ column-wise solver (Eq. 2) is then applied verbatim with ˆH in place of H, requiring no
+other change to the solver. ˆH depends only on the calibration statistics X and Xref and is computed
+once before the column loop.
+Two equivalent views.
+ˆH admits two equivalent reinterpretations: (i) as the Gram matrix ˜X ˜X⊤of
+a widened calibration matrix ˜X = [ X |
+√
+λ ∆X ], a finite-sample realization of the EIV prior; and
+(ii) as generalized Tikhonov on H with anisotropic operator ∆X⊤, the direction-aware analogue of
+GPTQ’s ordinary ϵI damping. See Appendix A for details.
+Trace-normalized form.
+To give λ a uniform interpretation across layers, we normalize Vℓat each
+layer ℓby the trace ratio rℓ= tr(Hℓ)/(tr(Vℓ)+ε), yielding the trace-normalized noise-augmented
+Hessian:
+ˆHℓ= Hℓ+ λ rℓVℓ.
+(12)
+This rescaling enforces tr(rℓVℓ) = tr(Hℓ) at every layer, so a single global λ controls the overall
+damping strength uniformly across the network. We adopt Eq. (12) as the default CMPQ Hessian.
+4.3
+Full Algorithm
+The trace-normalized noise-augmented Hessian (Sec. 4.2) translates into a drop-in modification
+of GPTQ, shown in Algorithm 1: (i) forming ∆Xℓfrom a paired FP16-chain forward pass, (ii)
+accumulating Vℓ= ∆Xℓ∆X⊤
+ℓ, and (iii) building the trace-rescaled ˆHℓvia Eq. (12). The Cholesky
+factorization and per-column greedy quantization with error compensation carry over verbatim from
+GPTQ, leaving the column-wise solver untouched.
+Overhead.
+CMPQ adds one FP16-chain forward pass per block and an extra O(d2
+inN) accumulation
+for Vℓon top of GPTQ; the dominant O(d3
+in) Cholesky cost is unchanged (Section 5.6).
+5
+Experiments
+We evaluate CMPQ on three pretrained Qwen3-Base checkpoints across three size points (4B, 8B,
+14B) under 2-bit and 3-bit weight-only quantization settings. Section 5.1 describes the setup and
+Section 5.2 the main results against three baselines. Section 5.3 combines CMPQ with QuIP#,
+Section 5.4 ablates its components and damping structure, Section 5.5 examines sensitivity to λ, and
+Section 5.6 reports the calibration cost.
+5.1
+Experimental Setup
+Models. We use three pretrained Qwen3-Base checkpoints [2] across three size points: Qwen3-
+4B, Qwen3-8B, and Qwen3-14B. All models are evaluated at their released BF16 precision before
+5
+
+
+Algorithm 1 CMPQ quantization of one Transformer block.
+Require: FP16 weights {Wℓ}; calibration inputs Xref
+0 , X0; damping λ; numerical floor ε.
+1: Forward both the FP16 chain (Xref
+0 ) and Q chain (X0) through the block, capturing Xref
+ℓ, Xℓat each linear
+input.
+2: for each linear ℓin the block do
+3:
+∆Xℓ←Xℓ−Xref
+ℓ
+▷CMPQ
+4:
+Hℓ←XℓX⊤
+ℓ;
+Vℓ←∆Xℓ∆X⊤
+ℓ
+▷CMPQ
+5:
+ˆHℓ←Hℓ+ λ
+ tr(Hℓ)/(tr(Vℓ) + ε)
+
+Vℓ
+▷CMPQ: Eq. 12
+6:
+Lℓ←Cholesky( ˆHℓ)
+7:
+for each column q of Wℓdo
+8:
+ˆ
+Wℓ,:,q ←quant(Wℓ,:,q)
+9:
+Propagate error to remaining columns via Eq. (2).
+10:
+end for
+11: end for
+12: Forward X0 through the block with quantized weights { ˆ
+Wℓ} to update the Q chain for the next block.
+13: return { ˆ
+Wℓ}.
+PPL ↓
+Zero-shot Acc. (%) ↑
+Model
+Method
+WT2
+C4
+ARC-c
+ARC-e
+BoolQ
+HS
+PIQA
+WG
+Avg↑
+Qwen3-4B
+BF16
+7.90
+11.52
+51.45
+76.01
+82.72
+73.70
+77.80
+70.96
+72.11
+GPTQ
+328.78
+199.43
+23.89
+25.46
+44.95
+27.29
+51.47
+52.88
+37.66
+AWQ
+7.4e4
+4.9e4
+25.85
+26.01
+44.98
+26.37
+50.16
+51.30
+37.45
+GPTAQ
+36.91
+33.60
+26.37
+44.11
+62.32
+37.86
+63.22
+54.06
+47.99
+CMPQ
+26.74
+26.31
+31.83
+55.81
+64.98
+49.50
+67.36
+58.96
+54.74
+Qwen3-8B
+BF16
+7.00
+10.37
+56.57
+80.22
+83.12
+78.68
+79.43
+71.59
+74.93
+GPTQ
+114.0
+66.14
+25.00
+27.40
+47.52
+31.92
+54.19
+49.80
+39.30
+AWQ
+1.2e4
+5.2e3
+24.32
+28.03
+42.51
+27.88
+52.45
+49.57
+37.46
+GPTAQ
+27.24
+25.21
+29.52
+54.46
+62.20
+43.64
+66.10
+56.35
+52.05
+CMPQ
+23.01
+22.37
+36.60
+63.09
+65.69
+53.50
+69.86
+59.75
+58.08
+Qwen3-14B
+BF16
+6.38
+9.63
+59.04
+82.15
+86.64
+81.36
+82.05
+74.59
+77.64
+GPTQ
+46.22
+34.14
+25.26
+32.37
+54.04
+38.94
+55.66
+51.54
+42.97
+AWQ
+858.83
+339.54
+25.43
+28.45
+44.43
+30.10
+51.85
+48.86
+38.19
+GPTAQ
+14.44
+16.34
+40.70
+65.53
+67.43
+60.75
+72.85
+67.40
+62.45
+CMPQ
+14.90
+16.92
+43.43
+70.75
+72.69
+63.09
+73.83
+70.32
+65.68
+Table 1: Main results at 2-bit weight-only quantization. Within each model group, best per column
+is in bold and second-best is underlined; the unquantized checkpoint is shown as a reference and
+excluded from the ranking. λ selection and metrics follow Section 5.1; the full λ sweep is in Figure 2.
+quantization; instruction-tuned and chat variants are excluded. Appendix B.3 additionally reports
+Qwen2.5-7B and Mistral-Nemo-12B.
+Baselines. We compare against three baselines (see Section 3): (i) GPTQ [6], the vanilla column-wise
+Hessian-based solver; (ii) AWQ [13], activation-aware per-channel scaling; (iii) GPTAQ [14], which
+augments GPTQ with a first-order correction that compensates for upstream activation quantization
+noise. For all baselines, we follow the default settings from their original papers, except for AWQ:
+we use the llm_compressor package because its original implementation is numerically unstable
+on Qwen3 models.
+CMPQ configuration. All CMPQ experiments use the trace-normalized Hessian ˆHℓ= Hℓ+ λ rℓVℓ
+with rℓ= tr(Hℓ)/(tr(Vℓ) + ε) (Eq. 12), and the same per-group MSE-optimal clip search as in
+GPTAQ. We experiment with four damping strengths λ ∈{0.01, 0.1, 0.5, 1} for every model/bit-
+width combination and select, per model and bit-width, the λ with the lowest WikiText-2 perplexity;
+the zero-shot tasks are used only for evaluation and never for selection.
+Implementation details. We implement CMPQ on top of Hugging Face Transformers [18] and
+PyTorch [19]. Quantization is symmetric and weight-only, with group size 128, applied at 3- and
+2-bit precision; activations are kept at the released BF16 precision. For calibration, we use 128
+6
+
+
+PPL ↓
+Zero-shot Acc. (%) ↑
+Model
+Method
+WT2
+C4
+ARC-c
+ARC-e
+BoolQ
+HS
+PIQA
+WG
+Avg↑
+Qwen3-4B
+BF16
+7.90
+11.52
+51.45
+76.01
+82.72
+73.70
+77.80
+70.96
+72.11
+GPTQ
+10.12
+13.60
+45.39
+66.54
+60.52
+67.70
+74.97
+65.11
+63.37
+AWQ
+10.86
+14.67
+40.53
+59.89
+72.39
+67.58
+73.72
+65.35
+63.24
+GPTAQ
+9.54
+13.23
+48.29
+76.60
+82.26
+66.78
+75.79
+67.32
+69.51
+CMPQ
+9.58
+13.30
+47.95
+71.93
+70.67
+68.10
+75.24
+68.90
+67.13
+Qwen3-8B
+BF16
+7.00
+10.37
+56.57
+80.22
+83.12
+78.68
+79.43
+71.59
+74.93
+GPTQ
+8.63
+11.83
+49.57
+72.98
+80.18
+74.54
+77.37
+66.54
+70.20
+AWQ
+8.93
+12.12
+53.50
+76.94
+83.15
+74.84
+77.48
+67.48
+72.23
+GPTAQ
+8.25
+11.62
+55.89
+80.72
+85.11
+73.16
+78.94
+71.74
+74.26
+CMPQ
+8.38
+11.69
+55.38
+79.46
+84.46
+74.67
+79.05
+70.88
+73.98
+Qwen3-14B
+BF16
+6.38
+9.63
+59.04
+82.15
+86.64
+81.36
+82.05
+74.59
+77.64
+GPTQ
+7.76
+10.82
+56.57
+80.22
+81.65
+77.89
+79.27
+69.53
+74.19
+AWQ
+7.61
+10.84
+54.44
+75.72
+79.82
+78.45
+78.67
+70.32
+72.90
+GPTAQ
+7.19
+10.51
+57.59
+83.08
+86.88
+77.19
+80.09
+76.16
+76.83
+CMPQ
+7.24
+10.56
+60.41
+83.54
+85.14
+77.83
+80.52
+74.66
+77.02
+Table 2: Main results at 3-bit weight-only quantization. Columns and conventions match Table 1.
+sequences of length 2048 drawn from the C4 [20] train split with a fixed seed (42; Appendix B.1
+varies it), with act-order column permutation throughout; the full-precision and quantized forward
+chains required by CMPQ (Section 4.2) share this calibration set.
+Evaluation. Perplexity is reported on WikiText-2 [21] (concatenated end-to-end) and on 256
+randomly-sampled 2048-token sequences from C4 validation. We report zero-shot accuracy with
+lm-evaluation-harness [22] on six tasks (ARC-Easy, ARC-Challenge, HellaSwag, PIQA, Wino-
+Grande, BoolQ), using acc_norm for ARC/HellaSwag/PIQA and acc for BoolQ/WinoGrande, plus
+the six-task average (Avg).
+5.2
+Main Results
+Across both bit-widths and all three models, CMPQ improves over GPTQ on both perplexities and
+on the zero-shot average, with the largest gains at 2-bit.
+2-bit.
+At 2-bit (Table 1), the most aggressive regime, both GPTQ and AWQ collapse to near-random
+ZS averages (around 37–43 on all three models), indicating that neither column-wise compensation
+nor activation-aware scaling alone absorbs the upstream noise at this bit-width. CMPQ holds 54.74 /
+58.08 / 65.68 on Qwen3-4B / 8B / 14B, gains of +17.08 / +18.78 / +22.71 over GPTQ. CMPQ also
+pulls ahead of GPTAQ on every model (+6.75 / +6.03 / +3.23), winning every zero-shot column on
+all three. Translated into recovery relative to the BF16 reference, CMPQ retains roughly 76% / 78% /
+85% of the BF16 zero-shot average on the three models, versus 52%–55% for GPTQ and 67%–80%
+for GPTAQ, leaving CMPQ within 12–17 zero-shot points of BF16. GPTAQ also recovers much of
+the GPTQ collapse, but CMPQ recovers more.
+3-bit.
+At 3-bit (Table 2) CMPQ delivers clear improvements over GPTQ on every model: +3.76 on
+Qwen3-4B, +3.78 on Qwen3-8B, and +2.83 on Qwen3-14B, together with lower perplexity on all
+three. Against GPTAQ, results are mixed: CMPQ leads by 0.19 on Qwen3-14B and trails by 0.28 on
+Qwen3-8B and 2.38 on Qwen3-4B, while GPTAQ’s WikiText-2 perplexity is lower by at most 0.13.
+Calibration-seed variability.
+All main-table numbers come from a single calibration seed. Repeat-
+ing the 2-bit comparison with GPTAQ over four seeds (Appendix B.1, Table 5), CMPQ keeps the
+higher mean zero-shot accuracy on both Qwen3-8B and Qwen3-14B.
+Takeaways.
+CMPQ improves over GPTQ at both bit-widths; its advantage over GPTAQ is clear at
+2-bit and mixed at 3-bit.
+7
+
+
+PPL ↓
+Zero-shot Acc. (%) ↑
+Setting
+Method
+WT2
+C4
+ARC-c
+ARC-e
+BoolQ
+HS
+PIQA
+WG
+Avg↑
+Qwen3-8B
+2-bit
+CMPQ
+23.01
+22.37
+36.60
+63.09
+65.69
+53.50
+69.86
+59.75
+58.08
+QuIP# (no FT)
+9.33
+12.71
+46.93
+73.44
+79.76
+69.86
+77.48
+68.27
+69.29
+QuIP# + CMPQ
+9.18
+12.72
+51.45
+79.04
+82.51
+68.64
+76.77
+69.22
+71.27
+Qwen3-8B
+3-bit
+CMPQ
+8.38
+11.69
+55.38
+79.46
+84.46
+74.67
+79.05
+70.88
+73.98
+QuIP# (no FT)
+7.48
+10.96
+58.45
+82.49
+82.78
+75.93
+78.89
+72.45
+75.17
+QuIP# + CMPQ
+7.46
+10.97
+56.48
+82.03
+83.61
+75.52
+78.89
+71.90
+74.74
+Qwen3-14B
+2-bit
+CMPQ
+14.90
+16.92
+43.43
+70.75
+72.69
+63.09
+73.83
+70.32
+65.68
+QuIP# (no FT)
+8.25
+11.59
+52.56
+79.63
+85.05
+73.77
+77.91
+69.85
+73.13
+QuIP# + CMPQ
+8.14
+11.42
+53.33
+79.04
+83.70
+74.49
+78.62
+70.80
+73.33
+Qwen3-14B
+3-bit
+CMPQ
+7.24
+10.56
+60.41
+83.54
+85.14
+77.83
+80.52
+74.66
+77.02
+QuIP# (no FT)
+6.81
+10.10
+56.91
+80.98
+85.84
+79.35
+80.20
+73.48
+76.13
+QuIP# + CMPQ
+6.75
+10.06
+57.34
+82.03
+86.73
+79.19
+80.47
+75.30
+76.84
+Table 3: CMPQ combined with QuIP# (no fine-tuning). Best per column within each setting is in
+bold.
+PPL ↓
+Zero-shot Acc. (%) ↑
+Recipe
+WT2
+C4
+ARC-c
+ARC-e
+BoolQ
+HS
+PIQA
+WG
+Avg↑
+3-bit
+GPTQ
+7.76
+10.82
+56.57
+80.22
+81.65
+77.89
+79.27
+69.53
+74.19
++ V (no trace)
+7.25
+10.57
+59.73
+83.67
+81.56
+77.38
+80.85
+74.27
+76.24
++ V + trace (CMPQ)
+7.24
+10.56
+60.41
+83.54
+85.14
+77.83
+80.52
+74.66
+77.02
+2-bit
+GPTQ
+46.22
+34.14
+25.26
+32.37
+54.04
+38.94
+55.66
+51.54
+42.97
++ V (no trace)
+14.62
+17.01
+43.09
+67.72
+68.90
+63.33
+73.07
+69.38
+64.25
++ V + trace (CMPQ)
+14.90
+16.92
+43.43
+70.75
+72.69
+63.09
+73.83
+70.32
+65.68
+Table 4: Component ablation on Qwen3-14B at 3- and 2-bit. Best is in bold and second-best is
+underlined.
+5.3
+Composing with Rounding-Side Methods
+CMPQ changes only the Hessian handed to the solver, so it applies to any method whose rounding
+step is driven by a calibration Hessian. QuIP# [12] is such a method: it applies randomized Hadamard
+incoherence processing and rounds onto E8P lattice codebooks with BlockLDLQ, an LDL-based gen-
+eralization of the GPTQ update whose Hessian is computed on the quantized chain. We reimplement
+QuIP# without its fine-tuning stage in our pipeline and, for QuIP# + CMPQ, pass ˆH = H + λrV to
+the same BlockLDLQ step (Table 3). Adding CMPQ lowers WikiText-2 perplexity in all four settings
+and improves the zero-shot average in three of them, most on Qwen3-8B at 2-bit.
+5.4
+Ablation Study
+Table 4 decomposes CMPQ’s contribution on Qwen3-14B by adding one component at a time
+on top of GPTQ. On Qwen3-14B, adding the V -augmented Hessian on top of GPTQ lifts the
+zero-shot average by +2.05 at 3-bit (74.19 →76.24) and substantially recovers the 2-bit collapse
+(42.97 →64.25, +21.28). Adding trace normalization on top further improves the zero-shot average
+at both bit-widths (+0.78 at 3-bit, +1.43 at 2-bit) and changes perplexity by at most 0.3 WT2 in
+either direction. The V term carries most of the gain; trace normalization adds a smaller zero-shot
+improvement at both bit-widths.
+Damping structure.
+To isolate the role of the covariance structure, we replace λrV by isotropic
+(λ tr(H)/d · I) or diagonal (λr diag(V )) damping of the same trace on Qwen3-8B at 2-bit (Ap-
+pendix B.2, Table 6). Full V gives the lowest WikiText-2 and C4 perplexity at every λ ∈{0.01, 0.1, 1}
+and is the only variant whose perplexity and zero-shot accuracy stay stable as λ grows; isotropic and
+diagonal damping degrade sharply at larger λ.
+8
+
+
+0.01
+0.1
+0.5
+1
+65
+70
+75
+λ
+Zero-shot Avg (%)
+3-bit
+Qwen3-4B
+Qwen3-8B
+Qwen3-14B
+0.01
+0.1
+0.5
+1
+50
+55
+60
+65
+λ
+Zero-shot Avg (%)
+2-bit
+Qwen3-4B
+Qwen3-8B
+Qwen3-14B
+Figure 2: Zero-shot accuracy vs. damping strength λ for CMPQ across the three Qwen3 models, at
+3-bit (left) and 2-bit (right).
+5.5
+λ Sensitivity
+Figure 2 reports the full λ sweep for CMPQ across our three Qwen3 models at both bit-widths. Across
+λ ∈[0.01, 1], the zero-shot average of each model varies by 1.0–2.6 points at 3-bit and 1.3–2.3 points
+at 2-bit. Selecting λ by WikiText-2 perplexity picks λ=0.01 in five of the six model/bit-width cells
+(the exception is Qwen3-14B at 3-bit, λ=0.5), and the selected value is within 1.5 zero-shot points of
+the best value in hindsight in every cell.
+5.6
+Computational and Memory Overhead
+CMPQ adds work only at calibration time. Its output has the same per-group quantization parameters
+as GPTQ at the same bit-width, with no auxiliary state, so any kernel that loads a GPTQ checkpoint
+loads a CMPQ checkpoint without modification, and inference-time cost is identical.
+The calibration overhead is moderate. Forming Vℓ= ∆Xℓ∆X⊤
+ℓcosts O(d2
+inN), the same order as
+Hℓ= XℓX⊤
+ℓ; the addition Hℓ+ λ rℓVℓis O(d2
+in) and the trace ratio O(din), leaving the dominant
+O(d3
+in) Cholesky factorization unchanged. Memory adds one din × N activation buffer for ∆Xℓ
+(or equivalently Xref
+ℓ); alternatively, the widened-calibration form ˜Xℓ= [Xℓ|
+√
+λ ∆Xℓ] can be
+streamed in place of Xℓto avoid the explicit buffer. Capturing Xref
+ℓ
+requires one extra forward
+pass per block through the full-precision chain, shared across all linear projections in the block.
+Table 8 (Appendix B.4) reports measurements at 2-bit on a single A100. CMPQ needs modestly more
+peak memory than GPTQ and GPTAQ, and its quantization wall-clock time is within the run-to-run
+variation of the three methods.
+6
+Conclusion
+We presented CMPQ, a weight-only post-training quantization method that augments the GPTQ Hes-
+sian with a static covariance term capturing the cumulative upstream quantization noise. Computing
+this term once from calibration data avoids the column-wise drift inherent in first-order corrections
+like GPTAQ, while preserving the GPTQ checkpoint format and inference path. Empirically, CMPQ
+improves over GPTQ on every model and bit-width tested, and over GPTAQ in zero-shot accuracy on
+every model at 2-bit, with the largest gains at 2-bit.
+7
+Limitations
+We note two limitations. (i) Zero-mean assumption. The covariance estimator V is faithful only when
+the upstream noise has zero mean. On the Qwen3 models, the share of tr(V ) explained by a nonzero
+noise mean has a per-layer median of 0.06–0.09 and a maximum of 0.29–0.37 at 2-bit. (ii) Scope of
+comparison. Our combination with QuIP# [12] omits its fine-tuning stage and covers only two model
+sizes.
+9
+
+
+References
+[1] Aaron Grattafiori, Abhimanyu Dubey, Abhinav Jauhri, Abhinav Pandey, Abhishek Kadian,
+Ahmad Al-Dahle, Aiesha Letman, Akhil Mathur, Alan Schelten, Alex Vaughan, et al. The llama
+3 herd of models. arXiv preprint arXiv:2407.21783, 2024.
+[2] An Yang, Anfeng Li, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen Yu,
+Chang Gao, Chengen Huang, Chenxu Lv, et al. Qwen3 technical report. arXiv preprint
+arXiv:2505.09388, 2025.
+[3] Daya Guo, Dejian Yang, Haowei Zhang, Junxiao Song, Peiyi Wang, Qihao Zhu, Runxin Xu,
+Ruoyu Zhang, Shirong Ma, Xiao Bi, et al. Deepseek-r1: Incentivizing reasoning capability in
+llms via reinforcement learning. arXiv preprint arXiv:2501.12948, 2025.
+[4] Amir Gholami, Sehoon Kim, Zhen Dong, Zhewei Yao, Michael W Mahoney, and Kurt Keutzer.
+A survey of quantization methods for efficient neural network inference. In Low-power computer
+vision, pages 291–326. Chapman and Hall/CRC, 2022.
+[5] Elias Frantar and Dan Alistarh. Optimal brain compression: A framework for accurate post-
+training quantization and pruning. Advances in Neural Information Processing Systems, 35:4475–
+4488, 2022.
+[6] Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. Gptq: Accurate post-training
+quantization for generative pre-trained transformers. arXiv preprint arXiv:2210.17323, 2022.
+[7] Markus Nagel, Rana Ali Amjad, Mart Van Baalen, Christos Louizos, and Tijmen Blankevoort.
+Up or down? adaptive rounding for post-training quantization. In International conference on
+machine learning, pages 7197–7206. PMLR, 2020.
+[8] Yuhang Li, Ruihao Gong, Xu Tan, Yang Yang, Peng Hu, Qi Zhang, Fengwei Yu, Wei Wang,
+and Shi Gu. BRECQ: Pushing the limit of post-training quantization by block reconstruction.
+In International Conference on Learning Representations, 2021.
+[9] Tim Dettmers, Ruslan Svirschevski, Vage Egiazarian, Denis Kuznedelev, Elias Frantar, Saleh
+Ashkboos, Alexander Borzunov, Torsten Hoefler, and Dan Alistarh. Spqr: A sparse-quantized
+representation for near-lossless llm weight compression. International Conference on Learning
+Representations, 2024.
+[10] Wenqi Shao, Mengzhao Chen, Zhaoyang Zhang, Peng Xu, Lirui Zhao, Zhiqian Li, Kaipeng
+Zhang, Peng Gao, Yu Qiao, and Ping Luo. Omniquant: Omnidirectionally calibrated quantiza-
+tion for large language models. arXiv preprint arXiv:2308.13137, 2023.
+[11] Jerry Chee, Yaohui Cai, Volodymyr Kuleshov, and Christopher M De Sa. Quip: 2-bit quanti-
+zation of large language models with guarantees. Advances in neural information processing
+systems, 36:4396–4429, 2023.
+[12] Albert Tseng, Jerry Chee, Qingyao Sun, Volodymyr Kuleshov, and Christopher De Sa. QuIP#:
+Even better LLM quantization with hadamard incoherence and lattice codebooks. In Proceedings
+of the 41st International Conference on Machine Learning, volume 235 of Proceedings of
+Machine Learning Research, pages 48630–48656. PMLR, 2024.
+[13] Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen Wang, Guangxuan
+Xiao, Xingyu Dang, Chuang Gan, and Song Han. Awq: Activation-aware weight quantization
+for on-device llm compression and acceleration. Proceedings of machine learning and systems,
+6:87–100, 2024.
+[14] Yuhang Li, Ruokai Yin, Donghyun Lee, Shiting Xiao, and Priyadarshini Panda. Gptaq: Efficient
+finetuning-free quantization for asymmetric calibration. arXiv preprint arXiv:2504.02692, 2025.
+[15] Shuaiting Li, Juncan Deng, Kedong Xu, Rongtao Deng, Hong Gu, Minghan Jiang, Haibin Shen,
+and Kejie Huang. Rethinking residual errors in compensation-based llm quantization. arXiv
+preprint arXiv:2604.07955, 2026.
+10
+
+
+[16] Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu, Julien Demouth, and Song Han.
+Smoothquant: Accurate and efficient post-training quantization for large language models.
+In International conference on machine learning, pages 38087–38099. PMLR, 2023.
+[17] Tim Dettmers, Mike Lewis, Younes Belkada, and Luke Zettlemoyer. LLM.int8(): 8-bit matrix
+multiplication for transformers at scale. Advances in neural information processing systems,
+35:30318–30332, 2022.
+[18] Thomas Wolf, Lysandre Debut, Victor Sanh, Julien Chaumond, Clement Delangue, Anthony
+Moi, Pierric Cistac, Tim Rault, Rémi Louf, Morgan Funtowicz, et al. Huggingface’s transform-
+ers: State-of-the-art natural language processing. arXiv preprint arXiv:1910.03771, 2019.
+[19] Adam Paszke, Sam Gross, Francisco Massa, Adam Lerer, James Bradbury, Gregory Chanan,
+Trevor Killeen, Zeming Lin, Natalia Gimelshein, Luca Antiga, et al. Pytorch: An imperative
+style, high-performance deep learning library. Advances in neural information processing
+systems, 32, 2019.
+[20] Colin Raffel, Noam Shazeer, Adam Roberts, Katherine Lee, Sharan Narang, Michael Matena,
+Yanqi Zhou, Wei Li, and Peter J Liu. Exploring the limits of transfer learning with a unified
+text-to-text transformer. Journal of machine learning research, 21(140):1–67, 2020.
+[21] Stephen Merity, Caiming Xiong, James Bradbury, and Richard Socher. Pointer sentinel mixture
+models. arXiv preprint arXiv:1609.07843, 2016.
+[22] Leo Gao, Jonathan Tow, Stella Biderman, Sid Black, Anthony DiPofi, Charles Foster, Laurence
+Golding, Jeffrey Hsu, Kyle McDonell, Niklas Muennighoff, et al. A framework for few-shot
+language model evaluation. Zenodo, 2021.
+A
+Derivation of the Noise-Augmented Hessian
+This appendix collects the technical material behind CMPQ. We (i) derive the EIV expansion in
+Eq. (9) and the resulting noise-augmented Hessian ˆH = H + λV (Eq. 11); (ii) show that ˆH
+is equivalently obtained by running vanilla GPTQ on a widened calibration matrix, so CMPQ
+requires no modification to the solver; and (iii) place ˆH in the framework of generalized Tikhonov
+regularization, recovering GPTQ’s ϵ-floor as the isotropic special case.
+A.1
+Detailed expansion of the expected loss
+Starting from the perturbation model in Eq. (8), X′ = X+ξ with ξ ∼N(0, λV ) and V = ∆X ∆X⊤,
+expand the squared Frobenius norm:
+∥δW X′∥2
+F = ∥δW X + δW ξ∥2
+F
+= ∥δW X∥2
+F + 2
+
+δW X, δW ξ
+
+F + ∥δW ξ∥2
+F .
+(13)
+Take expectation over ξ. The cross term vanishes by linearity of the inner product and E[ξ] = 0:
+Eξ
+
+2
+
+δW X, δW ξ
+
+F
+
+= 2
+
+δW X, δW E[ξ]
+
+F = 0.
+(14)
+The remaining quadratic term simplifies via the cyclic trace identity ∥A∥2
+F = tr(A⊤A) = tr(AA⊤):
+Eξ
+
+∥δW ξ∥2
+F
+
+= Eξ
+
+tr
+ δW ξ ξ⊤δW ⊤
+= tr
+ δW E[ξ ξ⊤] δW ⊤
+= tr
+ δW · λV · δW ⊤
+= λ tr
+ δW ∆X ∆X⊤δW ⊤
+= λ ∥δW ∆X∥2
+F ,
+(15)
+where the third line uses E[ξξ⊤] = λV from Eq. (8) and the fourth substitutes V = ∆X∆X⊤.
+Combining:
+Eξ
+
+∥δW X′∥2
+F
+
+= ∥δW X∥2
+F + λ ∥δW ∆X∥2
+F ,
+(16)
+which is Eq. (9) of the main text.
+11
+
+
+A.2
+From the expected loss to the augmented Hessian
+Each squared Frobenius norm in Eq. (10) can be written as a quadratic form in δW via the identity
+∥AB∥2
+F = tr(ABB⊤A⊤):
+∥δW X∥2
+F = tr
+ δW (XX⊤) δW ⊤
+= tr
+ δW H δW ⊤
+,
+(17)
+∥δW ∆X∥2
+F = tr
+ δW (∆X ∆X⊤) δW ⊤
+= tr
+ δW V δW ⊤
+.
+(18)
+Adding the two with weight λ on the second:
+∥δW X∥2
+F + λ ∥δW ∆X∥2
+F = tr
+ δW (H + λV ) δW ⊤
+= tr
+ δW ˆH δW ⊤
+,
+(19)
+which identifies ˆH = H + λV as the curvature of the CMPQ objective with respect to δW, as
+claimed in Eq. (11).
+A.3
+Equivalence to the widened-calibration form
+The same Hessian arises from the augmented calibration matrix
+˜X ≡
+
+X
+ √
+λ ∆X
+
+∈Rdin×2N.
+(20)
+By block multiplication,
+˜X ˜X⊤= XX⊤+ (
+√
+λ ∆X)(
+√
+λ ∆X)⊤= XX⊤+ λ ∆X ∆X⊤= H + λV =
+ˆH,
+(21)
+and similarly ∥δW ˜X∥2
+F = ∥δW X∥2
+F + λ ∥δW ∆X∥2
+F . Geometrically, ˜X stacks the N real
+calibration tokens with N virtual noise samples scaled by
+√
+λ, a finite-sample realization of the EIV
+perturbation prior in Eq. (8). Running vanilla GPTQ on ˜X is therefore equivalent to running CMPQ
+on X with damping λ, requiring no modification to the solver.
+A.4
+Connection to anisotropic Tikhonov regularization
+Viewed as a regularizer, ˆH = H + λV instantiates generalized Tikhonov on the GPTQ Hessian
+with regularization operator ∆X⊤, in contrast to ordinary ridge (V = I) which is agnostic to where
+upstream noise lies in input space. GPTQ itself uses ordinary ridge in the form of a small numerical
+floor ϵI added to H for Cholesky stability; CMPQ replaces this isotropic floor with a direction-aware
+operator that concentrates penalty along the empirical noise subspace spanned by ∆X.
+B
+Additional Experimental Results
+All runs in this appendix use the protocol of Section 5.1 (A100 GPUs, 128 × 2048 C4 calibration
+sequences, group size 128, no BOS token).
+B.1
+Calibration-Seed Variability
+Table 5 repeats the 2-bit comparison between GPTAQ and CMPQ (λ=0.01, the WikiText-2 choice
+for both models) over four calibration seeds (42, 0, 1, 7); seed 42 is the run reported in Table 1.
+Model (2-bit)
+Method
+WT2 ↓
+C4 ↓
+Avg ↑
+Qwen3-8B
+GPTAQ
+27.54 ± 4.28
+24.43 ± 1.06
+52.59 ± 1.65
+CMPQ
+22.47 ± 0.88
+22.00 ± 0.49
+55.78 ± 4.43
+Qwen3-14B
+GPTAQ
+14.75 ± 0.45
+16.26 ± 0.23
+62.82 ± 0.54
+CMPQ
+17.23 ± 3.14
+17.28 ± 0.38
+64.89 ± 1.22
+Table 5: 2-bit results over four calibration seeds (mean ± sample standard deviation, n=4).
+B.2
+Damping Structure
+Table 6 compares three damping matrices D of equal trace, tr(D) = λ tr(H), added to the GPTQ Hes-
+sian on Qwen3-8B at 2-bit: isotropic (λ tr(H)/d · I), diagonal (λ r diag(V ) with r = tr(H)/tr(V )),
+and the full CMPQ term λ r V . All other settings are identical, including the MSE clip search.
+12
+
+
+PPL ↓
+Zero-shot Acc. (%) ↑
+λ
+Damping
+WT2
+C4
+ARC-c
+ARC-e
+BoolQ
+HS
+PIQA
+WG
+Avg↑
+0.01
+Isotropic
+24.38
+22.85
+37.46
+63.72
+69.48
+52.94
+69.15
+61.09
+58.97
+Diagonal
+23.49
+22.65
+34.73
+61.41
+65.29
+53.16
+67.36
+61.56
+57.25
+Full V
+23.01
+22.37
+36.60
+63.09
+65.69
+53.50
+69.86
+59.75
+58.08
+0.1
+Isotropic
+31.62
+27.69
+29.52
+45.03
+64.25
+47.50
+63.49
+56.35
+51.03
+Diagonal
+27.85
+26.02
+35.32
+61.99
+64.71
+49.99
+69.42
+58.33
+56.63
+Full V
+23.74
+22.99
+38.57
+65.45
+66.85
+54.25
+69.91
+61.17
+59.37
+1
+Isotropic
+49.48
+45.05
+29.27
+48.44
+62.69
+41.48
+63.49
+51.70
+49.51
+Diagonal
+47.03
+39.92
+31.40
+55.81
+64.31
+42.29
+65.45
+52.01
+51.88
+Full V
+27.10
+26.25
+39.42
+65.07
+67.19
+53.84
+70.29
+60.06
+59.31
+Table 6: Damping-structure ablation on Qwen3-8B at 2-bit with matched trace. Best per column
+within each λ block is in bold.
+B.3
+Other Model Families
+Table 7 applies the same protocol to Qwen2.5-7B and Mistral-Nemo-Base-2407 (12B) at 2-bit, with
+λ chosen by WikiText-2 perplexity from {0.01, 0.1, 0.5, 1}. On Qwen2.5-7B, CMPQ improves over
+GPTAQ on WikiText-2 perplexity and on the zero-shot average. On Mistral-Nemo, CMPQ improves
+the zero-shot average, while GPTAQ has the lower perplexity.
+PPL ↓
+Zero-shot Acc. (%) ↑
+Model (2-bit)
+Method
+WT2
+C4
+ARC-c
+ARC-e
+BoolQ
+HS
+PIQA
+WG
+Avg↑
+Qwen2.5-7B
+BF16
+6.85
+10.39
+51.19
+77.23
+84.71
+78.85
+79.82
+72.61
+74.07
+GPTQ
+64.47
+53.07
+24.49
+29.63
+46.39
+36.65
+55.82
+49.57
+40.42
+GPTAQ
+28.55
+21.72
+30.29
+57.03
+63.98
+53.12
+68.34
+60.22
+55.49
+CMPQ (λ=0.1)
+19.99
+22.28
+33.11
+59.85
+67.03
+57.69
+70.35
+61.17
+58.20
+Mistral-Nemo-12B
+BF16
+5.75
+8.41
+59.47
+83.33
+85.87
+83.06
+82.32
+76.40
+78.41
+GPTQ
+5741
+317.2
+22.70
+28.49
+41.47
+28.22
+51.85
+48.93
+36.94
+GPTAQ
+42.41
+24.61
+24.66
+43.10
+66.15
+51.79
+64.31
+55.25
+50.88
+CMPQ (λ=0.01)
+66.93
+40.79
+28.75
+50.13
+67.58
+49.67
+63.22
+58.96
+53.05
+Table 7: 2-bit results on other model families. Best quantized result per column within each model is
+in bold.
+B.4
+Calibration Cost
+Table 8 lists the measurements summarized in Section 5.6. Wall-clock time was measured on shared
+nodes and varies by about 10–20% between runs of the same configuration; peak allocated memory
+is identical across runs.
+Qwen3-8B
+Qwen3-14B
+Method
+Time (min)
+Mem. (GB)
+Time (min)
+Mem. (GB)
+GPTQ
+47.3
+9.2
+79.7
+13.6
+GPTAQ
+39.7 ± 5.0
+9.8
+69.1 ± 3.6
+14.8
+CMPQ
+46.5 ± 6.0
+10.3
+78.8 ± 9.6
+15.9
+Table 8: Quantization wall-clock time and peak allocated GPU memory at 2-bit on a single A100
+(mean ± std over 3 calibration seeds; GPTQ is a single run).
+13

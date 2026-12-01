@@ -1,0 +1,709 @@
+SelfQuant: How Language Models Quantize Themselves Under a
+Fixed Memory Budget
+Linghua Zhang
+Yunhe Li
+Abstract
+Recent systems that design quantization for large language models rely on outside help, such as
+a frontier coding agent. We ask whether a model can compress itself with no stronger model, API,
+teacher or gold label in the loop, and study this as fixed-budget self-quantization. In SELFQUANT, the
+frozen BF16 model is the only intelligence: starting from its own BF16 weights, eight independent
+sessions of the model per generation measure those weights with tools and write programs that return
+mixed-precision configurations over 2, 3, 4, 8 and 16 bits, stored in no more bytes than uniform 4-
+bit weight quantization. Each candidate is exported as a real low-bit checkpoint and scored by its KL
+divergence from the BF16 model on 256 of the model’s own reasoning traces; the lowest score below
+the incumbent’s is accepted. On Qwen3.8-27B, five generations lower this KL by 26.5%, from 0.003956
+to 0.002908, 10.9% below uniform 4-bit GPTQ. At 3.88 bits per linear weight on average, the self-
+quantized model reaches 80.11% avg@16 on AIME24 and AIME25, 97.5% of the BF16 model’s 82.19%
+and above uniform 4-bit GPTQ (79.27%), AWQ-lite (78.96%) and RTN (74.48%) on both sets.
+1
+Introduction
+Weight-only post-training quantization is the standard way to fit large reasoning models into a fixed memory
+budget [8, 20], and reasoning suffers most: accuracy falls as bits shrink and problems get harder [21, 34],
+chains of thought grow without gaining accuracy [23] or loop until the token budget runs out [1], and
+perplexity can hide the damage [7, 13].
+The strongest recent designs come from outside help. In QDA, a frontier coding agent (Claude Code
+with Claude Opus 5.5) composes a recipe from 21 PTQ methods, guided by KL divergence to the BF16
+model [19]. Coding agents and LLMs also build compressed models [36], search quantization group sizes
+[22], or choose pruning settings [10, 15, 16]. In none of these systems is the decider verifiably the model
+being compressed.
+We ask whether that help is needed: can a model quantize itself to a fixed memory budget with no
+stronger model, no API, no teacher and no gold label in the loop? The frozen BF16 model M0 is our
+system’s only intelligence: it measures its own weights with tools, writes the quantization configurations
+of its copies, and writes the reasoning traces on which those copies are judged. The object improved is the
+model’s deployable self at a fixed byte budget, whose ceiling is M0’s own BF16 competence, not that of any
+external model. The question is how much of that competence fits in the allowed bytes.
+Self-quantization is a clean test of self-improvement without external help. The target is internal and
+fixed, M0’s own next-token distribution, so an improvement cannot come from imitating a stronger model,
+and its ceiling is known. The constraint is byte-exact and checked by code, so a candidate cannot win by
+quietly using more memory. And because every candidate quantizes the same original weights, the result
+of each generation is attributable to the decisions the model wrote in that generation, informed by what it
+learned from earlier ones.
+SELFQUANT (Figure 1) runs in generations on Qwen3.8-27B, starting from the BF16 model itself. A
+candidate assigns each module group 2, 3, 4, 8 or 16 bits, and its packed checkpoint may not be larger
+1
+arXiv:2611.40586v1  [cs.LG]  30 Nov 2026
+
+
+than uniform 4-bit GPTQ with group size 128. In each generation, eight independent sessions of the frozen
+M0 read the incumbent’s score and the archive of earlier candidates, query tables of their own weights, and
+each write a program that returns one mixed-precision configuration within the budget. Every candidate
+is exported as a real low-bit checkpoint and scored by its KL divergence from M0 on 256 of M0’s own
+reasoning traces, and the lowest score below the incumbent’s is accepted. Every candidate quantizes M0’s
+original weights, so errors do not compound.
+Over five generations, the KL to M0 falls in every generation, by 26.5% in total, and ends 10.9% below
+uniform 4-bit GPTQ (Table 2). On AIME24 and AIME25, which the loop never sees, the self-quantized
+model, at 3.88 bits per linear weight on average, reaches 80.11% avg@16, 97.5% of the BF16 model’s
+82.19%, and scores above uniform 4-bit GPTQ, AWQ-lite and RTN on both sets (Table 3).
+Our contributions:
+• A setting. Self-improvement without external help as fixed-budget self-quantization by the frozen
+BF16 model (Section 3.1).
+• A method. SELFQUANT: the frozen model writes byte-exact mixed-precision quantization programs
+for its own deployable copy, and a KL score on its own reasoning traces picks the incumbent (Sec-
+tions 3.2 and 3.3).
+• Results. On Qwen3.8-27B, five self-written generations lower the KL to the BF16 model in every
+generation, and the resulting real low-bit model scores above uniform 4-bit RTN, GPTQ and AWQ-lite
+on AIME24 and AIME25 (Section 5).
+2
+Related Work
+LLM-designed compression.
+QDA [19], the closest work, has a frontier coding agent compose PTQ
+methods into fixed-format recipes scored by KL divergence from the BF16 model. CompressionBench [36]
+gives coding agents a storage limit and perplexity feedback, AutoQS [22] has an LLM propose group sizes
+that GPTQ executes, and TAP [14] evolves mixed-precision proxies. Self-Pruner [10], AutoPrune [15] and
+Kodathala and Vunnam [16] use LLMs to guide pruning. In none of these is the decider verifiably the model
+being compressed.
+Mixed-precision allocation and post-training quantization.
+HAWQ [6] ranks layers by Hessian spec-
+tra, EvoPress [27] searches non-uniform profiles evolutionarily, and AMQ [18] pairs a quality predictor
+with memory-constrained search. Quantizers include GPTQ [8], AWQ [20], QuaRot [2] and GSQ [5];
+self-calibration [28] calibrates on model-generated text. We reuse GPTQ and RTN as back-ends and self-
+generated text as calibration data; our question is who chooses the allocation, not how it is executed.
+Quantization damage to reasoning.
+Perplexity can hide capability loss [13], and near-baseline accuracy
+can hide flipped answers [7]. Low bit-widths hurt reasoning models on math, science and code [21, 34],
+lengthen chains of thought [23] and cause loops and budget exhaustion [1]. Recovery methods distill the
+low-bit model on-policy from a full-precision teacher [3, 35]; we train no weights. We score candidates
+by their divergence from M0 on M0’s own long thinking-mode traces, not on generic text, and report task
+accuracy on competition math.
+Self-improvement and recursive self-improvement.
+The idea goes back to Good [9] and the Gödel ma-
+chine [26], which rewrites its own code once a rewrite is proven useful. Current systems replace proof with
+empirical validation and mostly change code around a fixed model: STOP [32] improves its own scaffold,
+2
+
+
+1 Observe
+2 Write
+3 Select
+Frozen BF16 M0 (Qwen3.8-27B): the only model in the loop
+writes every program · its weights become every candidate · writes the reference traces
+no stronger model, API, teacher or gold label
+Incumbent Ig−1
+its real low-bit copy
+Score D(Ig−1)
+KL to M0, percentiles
+Archive
+every earlier candidate
+(config, size, D, note)
+K=8 independent sessions of M0
+thinking, ≤50 tool rounds
+Tools (no D)
+run_python
+profile_table
+hessian_table
+group_error
+solve_allocation
+read_record
+Program
+main(api)
+→config q
+bytes(q) ≤B
+calls
+returns
+256 reference traces of M0
+never shown to the editor
+Export and score: real low-bit
+checkpoint, D(c) = KL(M0 ∥c)
+Accept the lowest valid D
+if D(c⋆) < D(Ig−1)
+accepted Ig starts generation g+1; every candidate’s D goes to the archive
+Figure 1: One generation of SELFQUANT. The editor reads the incumbent’s KL to M0 and the archive of
+every earlier candidate (Observe); eight independent sessions of the frozen M0 with self-measurement tools
+each return a program whose mixed-precision configuration fits B (Write); every candidate is exported as
+a real low-bit checkpoint, reads M0’s 256 fixed reference traces under teacher forcing, and the lowest KL
+below the incumbent’s is accepted (Select). The traces are never shown to the editor.
+the Darwin Gödel Machine [33] edits its agent code with an archive, and AlphaEvolve [24] evolves pro-
+grams under evaluator feedback. Other work changes weights from the model’s own outputs: self-rewarding
+models [31], SEAL [37], self-written edit templates [4], and self-written merging algorithms [11]. SELF-
+QUANT takes the empirical acceptance test and archive from the first group and the object of change, its own
+weights, from the second, without training or any outside model. We claim no introspection, since LLMs
+fail to report their own quantization state [12]; the model learns about its weights only through tools. In
+short, SELFQUANT differs from prior LLM-designed compression in that the decider is verifiably the model
+whose own weights are quantized, and candidates are judged only against that model’s own next-token
+distributions.
+3
+Method
+In SELFQUANT the model quantizes itself. The frozen BF16 model M0 fills every role that needs intelli-
+gence (Figure 1): it writes the reference traces that define the objective, answers its own calibration prompts,
+writes every candidate quantization, and supplies the original weights that every candidate quantizes. The
+object that improves is M0’s quantized self within a fixed storage budget B, and the target is M0 itself: a
+candidate is scored only by how closely it reproduces M0’s next-token distributions on 256 of M0’s own
+reasoning traces. Fixed code builds, sizes and scores candidates; no other model, API, teacher or gold label
+takes part.
+3.1
+Setting
+Model and candidates.
+M0 is Qwen3.8-27B [25], a dense 64-layer decoder that uses gated full attention
+in every fourth layer and Gated DeltaNet linear attention elsewhere. Its linear layers form |K| = 368
+module groups: per layer the MLP groups gate_up and down, plus qk, v and o in full-attention layers
+3
+
+
+or four DeltaNet projections otherwise. A candidate is a weight-only mixed-precision configuration q that
+sets, for every group k, the bit width bk ∈{2, 3, 4, 8, 16} (16 keeps the group in BF16), the group size
+gk ∈{32, 64, 128} and the quantizer ak ∈{RTN, GPTQ} [8] with asymmetric per-group grids. Only the
+decoder’s linear weights are quantized; the embedding and LM head stay in BF16. Groups that the inference
+engine fuses into one matrix share a setting (qk with v, and the DeltaNet query–key–value projection with
+its gate projection), so that every configuration is a deployable checkpoint. Every candidate quantizes the
+original weights, Q(M0; q), so errors never compound across generations.
+Budget.
+bytes(q) is the size of the packed checkpoint: for every quantized [dout, din] weight, the integer
+codes (doutdinb/8 bytes) and the per-group scales and zero points, plus every other tensor of the model
+in BF16. The budget B is the size of uniform 4-bit GPTQ with group size 128 on every linear group,
+B = 17.38 GiB. A candidate is valid only if bytes(q) ≤B: the self-quantized model may never store more
+than uniform 4-bit weight quantization. Each candidate is exported as a real low-bit checkpoint (integer
+codes with their scales, in GPTQ format) and served by vLLM [17] with mixed-precision low-bit kernels;
+the score below is computed on exactly the model that would be deployed.
+Objective: KL to M0 on its own traces.
+Before the first generation, M0 writes one thinking-mode answer
+(temperature 0.6, top-p 0.95, top-k 20, at most 16,384 tokens) to each of n=256 problems X of a training
+pool, disjoint from the calibration texts and from every evaluation set, and we cache M0’s top-20 next-token
+log-probabilities at every position. A candidate Q reads these fixed prompt–answer texts under teacher
+forcing, so nothing is sampled. For item x with answer positions Ax, let Tt be M0’s top-20 tokens at
+position t, and let pt and qt be the distributions of M0 and Q on the partition Tt ∪{rest}. The score is
+D(Q) =
+1
+|X|
+X
+x∈X
+1
+|Ax|
+X
+t∈Ax
+X
+v∈Tt∪{rest}
+pt(v) log pt(v)
+qt(v),
+(1)
+a lower bound on the full-vocabulary KL by the log-sum inequality [19]. A reference token missing from
+Q’s top-20 receives Q’s smallest reported log-probability. The task is
+min
+q
+D
+ Q(M0; q)
+
+s.t.
+bytes(q) ≤B.
+(2)
+D needs no gold answer and no other model: M0 is both the reference and the judge of its own copy.
+Self-measurement.
+Once, M0 answers 400 further pool problems greedily (at most 16,384 tokens), and
+each problem with its answer forms a calibration text [28], so calibration covers reasoning tokens and not
+only questions. The first 256 texts calibrate GPTQ and give per-layer Hessians and activation statistics.
+From them, code builds four fixed tables of M0: a profile table (whole-model KL increase when only one
+group is quantized to 2, 3 or 4 bits), a Hessian table (Hessian-weighted error tr(∆WH∆W ⊤) of each
+group, quantizer and bit width), an activation table (input outlier statistics) and a bytes table.
+3.2
+The self-quantization loop
+Generation g starts from the incumbent Ig−1. The loop starts from the BF16 model itself, I0 = M0, which
+has D = 0 but exceeds B; no quantized starting point is given, so M0 also chooses its first quantization.
+Observe.
+Each session’s context holds the model’s layer and parameter summary, the incumbent’s config-
+uration with D(Ig−1) and the percentiles of its per-trace KL, the most sensitive groups of the profile table,
+activation outlier flags, and an archive with one row per earlier candidate (configuration, size, D and the
+4
+
+
+Table 1: The editor’s tools. The tables are built once from M0 before generation 1; no tool evaluates the
+selection score D.
+Tool
+Returns
+model_info()
+layer types, groups per layer type, parameters per group, budget B, action
+space and the incumbent’s configuration
+profile_table(),
+profile_summary()
+whole-model KL increase when only one group is quantized to 2, 3 or 4
+bits; the most and least sensitive groups
+hessian_table()
+Hessian-weighted error of quantizing each group with each quantizer and
+bit width
+activation_table()
+per module input: RMS statistics, outlier fraction and an outlier flag
+bytes_table(),
+bytes(config)
+packed size of every group at every setting; validity, size, average bits and
+budget check of a configuration
+group_error(config, top)
+per-group Hessian-weighted error of a configuration and its largest con-
+tributors
+solve_allocation(...)
+the configuration minimizing a weighted sum of per-group damage under
+a byte budget, for weights, bit widths, group sizes, quantizer and fixed
+groups chosen by the editor
+run_python(code)
+runs exploratory code with this API in a persistent sandbox
+read_record(id),
+search_history()
+the full program and feedback of an earlier candidate; one line per earlier
+candidate
+session’s own note). Tools open any earlier candidate with its program and feedback, including the groups
+with the largest Hessian-weighted error. The editor never sees the reference traces, only scores computed
+on them.
+Write.
+K=8 independent thinking-mode sessions of M0 run in parallel; a session does not see the others’
+candidates of the same generation. Each may call tools for up to 50 rounds, with a 131,072-token con-
+text, and then returns a program def main(api) that outputs a configuration. Table 1 lists the tools.
+A persistent Python sandbox runs exploratory code with the same api as the final program: it reads the
+four tables, sizes a configuration, computes the Hessian-weighted error of any configuration per group
+(group_error), and solves a multiple-choice knapsack over per-group (bytes, damage) trade-offs with
+inputs the editor chooses (solve_allocation). The editor decides what to optimize, and code does the
+arithmetic. No tool evaluates D.
+A configuration has a default setting (bits, group size, quantizer), an ordered list of rules that override
+it for layer ranges or group types (for example 60-63.down), and per-group overrides applied last, so
+a program can express anything from a uniform setting to a different choice for each of the 368 groups.
+Programs run in an isolated subprocess without network access, with 16 GB of memory and 1,800 s of wall-
+clock time; tool calls are answered by the trusted parent process, which validates the configuration, computes
+its size and rejects it if it exceeds B. Programs never see the model weights or the reference traces. A failed,
+invalid or over-budget program yields no candidate.
+3.3
+Selection by KL
+Every valid candidate c is exported, served and scored once by Equation (1). The candidate with the lowest
+score, c⋆= arg minc D(c), becomes Ig if D(c⋆) < D(Ig−1); otherwise Ig = Ig−1. In generation 1,
+where I0 = M0 is over budget, the lowest-scoring valid candidate is accepted. Every candidate’s score,
+percentiles and top error groups are stored, and later generations read them, accepted or not. The loop runs a
+5
+
+
+fixed number of generations without early stopping (Algorithm 1 in Section A). Task accuracy is measured
+outside the loop, on benchmarks the loop never sees (Section 4).
+3.4
+Design choices
+Why KL to M0 on its own traces.
+The selection signal must come from the model itself and must not
+reward anything beyond M0’s own competence. The KL to M0 meets both conditions: its minimum, D = 0,
+is M0 itself, so the objective cannot be satisfied by imitating a stronger model or by fitting a benchmark, and
+it needs neither gold answers nor a judge. Computing it on M0’s own thinking-mode answers, rather than on
+generic text, measures the quantized model on the long reasoning sequences it will produce when deployed,
+where quantization damage accumulates [21, 23]. Teacher forcing on fixed traces makes D deterministic
+for a given checkpoint: two candidates are compared on exactly the same tokens, and a score never depends
+on sampling luck.
+Why start from BF16.
+Starting from a uniform 4-bit configuration would hand the loop a strong human-
+designed solution and blur what the model contributes. Starting from I0 = M0, the first quantization is
+written by the model itself, and every later incumbent descends from its own decisions. Uniform GPTQ,
+which defines B, is used only to set the budget and as a reference row in the results; it is never shown to the
+editor as a configuration.
+Why a frozen editor, independent sessions and an archive.
+The editor is the original BF16 model in
+every generation, so its competence is fixed and every gain comes from what it learns about its own weights
+through tools and feedback, not from a changed model. Independent sessions explore different allocations
+in parallel without converging on one session’s idea, and the archive turns every scored candidate, accepted
+or not, into evidence for the next generation: each session sees which configurations were tried, how large
+they were and how far each was from M0.
+4
+Experimental Setup
+Model, budget and loop.
+M0 is Qwen3.8-27B [25] in BF16 (Section 3.1). The model quantizes itself
+with mixed precision over {2, 3, 4, 8, 16} bits per module group, under the storage budget of uniform 4-bit
+GPTQ [8] with group size 128 (B = 17.38 GiB, embedding and LM head in BF16). The 256 KL reference
+traces and the 400 calibration texts come from the DAPO-Math-17K [30] training pool, decontaminated
+against the evaluation sets, and are answered by M0 itself, so no gold answer enters the loop. The loop starts
+from the BF16 model and runs five generations; each generation runs K=8 editor sessions of the frozen M0
+and scores every valid candidate by Equation (1) on the same 256 traces. Every candidate is a real packed
+low-bit checkpoint served by vLLM [17] on one GPU; the run uses eight NVIDIA H20 GPUs, all of which
+serve the editor while it writes and the candidates while they are scored.
+Implementation.
+A candidate is exported as a GPTQ-format checkpoint: integer codes packed into 32-
+bit words, BF16 scales and packed zero points per group, and BF16 tensors for groups kept at 16 bits.
+vLLM 0.24 [17] serves these checkpoints with mixed-precision low-bit kernels, so the score D and the
+reported accuracies are those of the deployable low-bit model. GPTQ and the Hessian table use the 256 self-
+generated calibration texts of up to 18,432 tokens each, so the Hessians cover long reasoning answers and
+not only prompts. The tables of Table 1 are built once before generation 1 and reused by every generation;
+every candidate is quantized from M0’s original weights through a shared layer cache, so two candidates
+that choose the same setting for a group share the same quantized weights.
+6
+
+
+1
+2
+3
+4
+5
+2.8
+3.0
+3.2
+3.4
+3.6
+3.8
+4.0
+uniform GPTQ W4
+Generation
+KL to M0 (×10−3)
+Figure 2: Best candidate KL per generation on the
+256 fixed reference traces (lower is better); each was
+accepted as the new incumbent. Dashed: uniform 4-
+bit GPTQ.
+Table 2: KL to M0 per generation (Equation (1)).
+In/out: incumbent at the start/end of the generation;
+valid: candidates within B and scored, out of K=8.
+Gen.
+In
+Best candidate
+Out
+Valid
+1
+0 (BF16)
+0.003956
+0.003956
+8/8
+2
+0.003956
+0.003269
+0.003269
+6/8
+3
+0.003269
+0.003061
+0.003061
+8/8
+4
+0.003061
+0.002921
+0.002921
+5/8
+5
+0.002921
+0.002908
+0.002908
+7/8
+Uniform GPTQ W4, g128 (not given to the loop): 0.003263
+Baselines.
+We compare with three uniform one-shot quantizers at 4 bits and group size 128, built from
+the same self-generated calibration texts: RTN, GPTQ [8], whose packed size defines B, and AWQ-lite,
+our implementation of AWQ [20] that applies activation-aware channel scaling on the RTN grid. Like every
+SELFQUANT candidate, each baseline is exported as a real packed low-bit checkpoint and served with the
+same low-bit kernels. The BF16 model M0 is the ceiling of any quantization of itself.
+Evaluation.
+We evaluate on AIME24 and AIME25 (30 problems each), which the loop never sees. For
+each problem a model samples 16 answers in Qwen3 thinking mode [29] (temperature 0.6, top-p 0.95, top-k
+20, at most 32,768 output tokens, thinking included), and we report avg@16, the mean accuracy over the
+16 answers, graded by deterministic math-answer equivalence. Every quantized model is evaluated from its
+real packed low-bit checkpoint; the model evaluated for SELFQUANT is the incumbent after five generations,
+which takes 17.38 GiB (≤B) against 50.96 GiB for M0.
+5
+Results
+KL to M0 across generations.
+Table 2 and Figure 2 give, for each generation, the KL of the incumbent
+the generation starts from, the lowest KL among its valid candidates, and the KL of the incumbent it ends
+with. Generation 1 starts from the BF16 model (D = 0, over budget), so its best in-budget candidate, with
+D = 0.003956, is the model’s first quantization of itself. In every later generation the best candidate is
+below the incumbent and is accepted, so the KL falls in every generation, to 0.002908 after generation 5,
+26.5% below generation 1. The largest step comes in generation 2 (−17.4%), when the sessions first read
+the scores of earlier candidates. Uniform 4-bit GPTQ with group size 128, whose size defines B and which
+is never given to the loop, has D = 0.003263: the model’s own quantization passes it in generation 3 and
+ends 10.9% below it after generation 5.
+Accuracy on AIME.
+Table 3 reports avg@16 on AIME24 and AIME25. After five generations, the self-
+quantized model stores its linear weights at 3.88 bits on average, in 17.38 GiB against 50.96 GiB for BF16,
+and reaches 80.11% on average, 97.5% of the BF16 model’s 82.19%. With fewer bits per linear weight on
+average than the uniform 4-bit baselines, it is the most accurate 4-bit-budget model on both AIME24 and
+AIME25, ahead of GPTQ, AWQ-lite and RTN; uniform RTN, in contrast, loses 10.21 points on AIME25.
+The loop never sees AIME problems or gold answers: its only signal is the KL to M0 on M0’s own traces.
+7
+
+
+Table 3: AIME accuracy (avg@16, %; 30 problems per set, 16 answers each). Bits: parameter-weighted
+average bits of the linear weights. The 4-bit baselines are uniform with group size 128; SELFQUANT uses
+mixed precision within the same storage budget. Every quantized model is evaluated from its real packed
+low-bit checkpoint.
+Model
+Bits
+AIME24
+AIME25
+Avg.
+BF16 M0 (ceiling)
+16
+84.58
+79.79
+82.19
+RTN W4
+4
+79.38
+69.58
+74.48
+GPTQ W4
+4
+81.25
+77.29
+79.27
+AWQ-lite W4
+4
+81.67
+76.25
+78.96
+SELFQUANT (generation 5)
+3.88
+82.50
+77.71
+80.11
+The self-referential signal transfers to held-out accuracy.
+The two measurements are independent: D is
+computed by teacher forcing on 256 DAPO-Math traces written by M0, while AIME accuracy is measured
+by free generation of up to 32,768 tokens on problems from a different source that the loop never sees. They
+agree. The self-quantized model has a lower KL to M0 than uniform GPTQ (0.002908 against 0.003263)
+and a higher AIME accuracy on both sets. Lowering the divergence from its own distribution, the only
+target the model is given, thus moves the quantized model toward the BF16 model’s competence on unseen
+problems.
+Where the bits go.
+The final configuration averages 3.88 bits per linear weight, below the 4 bits of every
+uniform baseline, while its packed size stays within the same budget B. Because the budget counts every
+byte of the packed checkpoint, including per-group scales and zero points, a self-written configuration can
+trade code bits against what a uniform format cannot express: different bit widths over {2, 3, 4, 8, 16} for
+different groups, different group sizes, and the choice between RTN and GPTQ for each group. A uniform
+4-bit format spends every byte the same way; the self-written configuration spends them where the model’s
+own measurements say they matter.
+6
+Discussion
+Who makes the decisions.
+The tools of Table 1 measure and do arithmetic: they size configurations,
+report errors and solve a knapsack for the weights and constraints they are given. What to measure, which
+signal to trust, which groups to protect, how to weigh the profile table against the Hessian table, which bit
+widths, group sizes and quantizers to allow, and how to react to the scores in the archive are all decided in
+the programs that M0 writes. No tool returns the selection score, and no configuration enters the loop except
+through a program written by M0.
+7
+Conclusion
+We asked whether a model can quantize itself with no stronger model, API, teacher or gold label in the
+loop. In SELFQUANT, the frozen BF16 model starts from its own weights, measures them with tools, writes
+mixed-precision configurations for its real low-bit copy, and judges each copy by its KL divergence on its
+own reasoning traces. On Qwen3.8-27B, within the storage of uniform 4-bit weights, five generations end
+10.9% below uniform GPTQ in KL, and the self-quantized model reaches 80.11% avg@16 on AIME24
+and AIME25, 97.5% of the BF16 model and above uniform 4-bit RTN, GPTQ and AWQ-lite. A model can
+improve its deployable self using only itself.
+8
+
+
+References
+[1] Ekaterina Alimaskina, Darya Rudas, Denis Shveykin, Gleb Molodtsov, Pavel Vasiliev, and Aleksandr
+Beznosikov. Extreme low-bit inference in reasoning models: Failure modes and targeted recovery. arXiv preprint
+arXiv:2606.02011, 2026.
+[2] Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L. Croci, Bo Li, Pashmina Cameron, Martin Jaggi, Dan
+Alistarh, Torsten Hoefler, and James Hensman.
+QuaRot: Outlier-free 4-bit inference in rotated LLMs.
+In
+Advances in Neural Information Processing Systems (NeurIPS), 2024.
+[3] Yuanteng Chen, Zhilei Liu, Peisong Wang, Yuantian Shao, Chuangyi Li, Weining Wang, Shuang Qiu, Gang Li,
+Jing Liu, and Jian Cheng. Train where the quantized model goes: On-policy distillation for low-bit reasoning.
+arXiv preprint arXiv:2609.26708, 2026.
+[4] Alistair Cheong, Haolin Cong, Tyler Yang, and Dustin Miao. Search over self-edit strategies for LLM adaptation.
+arXiv preprint arXiv:2601.14532, 2026.
+[5] Alireza Dadgarnia, Soroush Tabesh, Mahdi Nikdan, Michael Helcig, Eldar Kurtic, Maximilian Kleinegger, and
+Dan Alistarh. GSQ: Highly-accurate low-precision scalar quantization for LLMs via Gumbel-Softmax sampling.
+arXiv preprint arXiv:2604.18556, 2026. Accepted at NeurIPS 2026.
+[6] Zhen Dong, Zhewei Yao, Amir Gholami, Michael W. Mahoney, and Kurt Keutzer. HAWQ: Hessian AWare
+quantization of neural networks with mixed-precision. In Proceedings of the IEEE/CVF International Conference
+on Computer Vision (ICCV), 2019.
+[7] Abhinav Dutta, Sanjeev Krishnan, Nipun Kwatra, and Ramachandran Ramjee. Accuracy is not all you need. In
+Advances in Neural Information Processing Systems (NeurIPS), 2024.
+[8] Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. OPTQ: Accurate quantization for generative
+pre-trained transformers. In International Conference on Learning Representations (ICLR), 2023. URL https:
+//iclr.cc/virtual/2023/poster/10855. arXiv:2210.17323 (preprint titled GPTQ).
+[9] Irving John Good. Speculations concerning the first ultraintelligent machine. In Advances in Computers, vol-
+ume 6, pages 31–88. Academic Press, 1966. doi: 10.1016/S0065-2458(08)60418-0.
+[10] Weizhong Huang, Yuxin Zhang, Xiawu Zheng, Fei Chao, and Rongrong Ji. Towards efficient automatic self-
+pruning of large language models. arXiv preprint arXiv:2502.14413, 2025.
+[11] Yoichi Ishibashi, Taro Yano, and Masafumi Oyamada. Can large language models invent algorithms to im-
+prove themselves?: Algorithm discovery for recursive self-improvement through reinforcement learning. In Pro-
+ceedings of the 2025 Conference of the Nations of the Americas Chapter of the Association for Computational
+Linguistics (NAACL), pages 10332–10363, 2025. doi: 10.18653/v1/2025.naacl-long.519.
+[12] Yoshihiro Izawa, Gouki Minegishi, and Yoko Yamakata. Anosognosia in LLMs: Probing self-awareness of
+quantized computational substrate. arXiv preprint arXiv:2610.06174, 2026.
+[13] Ajay Jaiswal, Zhe Gan, Xianzhi Du, Bowen Zhang, Zhangyang Wang, and Yinfei Yang. Compressing LLMs:
+The truth is rarely pure and never simple. In International Conference on Learning Representations (ICLR),
+2024.
+[14] Haidong Kang, Jun Du, and Guo Yu. Towards training-free automatic proxy discovery via large language models
+for mixed precision quantization. arXiv preprint arXiv:2512.07419, 2025.
+[15] Haidong Kang, Lihong Lin, Enneng Yang, Hong-Ning Dai, and Hao Wang. Automatic pruning discovery for
+large language models. In Proceedings of the 43rd International Conference on Machine Learning, volume 306
+of Proceedings of Machine Learning Research, pages 55672–55686, 2026. URL https://proceedings.
+mlr.press/v306/kang26l.html.
+[16] Sai Varun Kodathala and Rakesh Vunnam. LLMs can compress LLMs: Adaptive pruning by agents. arXiv
+preprint arXiv:2601.09694, 2026.
+[17] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph Gonzalez, Hao
+Zhang, and Ion Stoica. Efficient memory management for large language model serving with PagedAttention.
+In Proceedings of the 29th Symposium on Operating Systems Principles, pages 611–626, 2023. doi: 10.1145/
+3600006.3613165.
+[18] Sangjun Lee, Seung-taek Woo, Jun-gyu Jin, Changhun Lee, and Eunhyeok Park. AMQ: Enabling AutoML for
+mixed-precision weight-only quantization of large language models. In Proceedings of the 2025 Conference on
+9
+
+
+Empirical Methods in Natural Language Processing (EMNLP), pages 35532–35550, 2025. doi: 10.18653/v1/
+2025.emnlp-main.1799. arXiv:2509.12019.
+[19] Xingyang Li, Tianlang Zhao, Song Han, and Ligeng Zhu. QDA: Closed-loop LLM quantization design with
+agents. arXiv preprint arXiv:2611.23388, 2026.
+[20] Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen Wang, Guangxuan Xiao, Xingyu
+Dang, Chuang Gan, and Song Han. AWQ: Activation-aware weight quantization for on-device LLM compression
+and acceleration. In Proceedings of Machine Learning and Systems (MLSys), 2024.
+[21] Ruikang Liu, Yuxuan Sun, Manyi Zhang, Haoli Bai, Xianzhi Yu, Tiezheng Yu, Chun Yuan, and Lu Hou. Quan-
+tization hurts reasoning? An empirical study on quantized reasoning models.
+In Conference on Language
+Modeling (COLM), 2025.
+[22] Zhen Liu, Zhiqin Yang, Yonggang Zhang, Jianyi Liu, Jinjun Wang, and Jingwen Fu.
+AutoQS: Automated
+quantization strategy design with large language models. arXiv preprint arXiv:2611.11975, 2026.
+[23] Sanae Lotfi, Polina Kirichenko, Steven Li, and Zechun Liu. Quantized reasoning models think they need to think
+longer, but they do not. arXiv preprint arXiv:2606.00206, 2026.
+[24] Alexander Novikov, Ngân V˜u, Marvin Eisenberger, Emilien Dupont, Po-Sen Huang, Adam Zsolt Wagner, Sergey
+Shirobokov, Borislav Kozlovskii, Francisco J. R. Ruiz, Abbas Mehrabian, M. Pawan Kumar, Abigail See, Swarat
+Chaudhuri, George Holland, Alex Davies, Sebastian Nowozin, Pushmeet Kohli, and Matej Balog. AlphaEvolve:
+A coding agent for scientific and algorithmic discovery. arXiv preprint arXiv:2506.13131, 2025.
+[25] Qwen Team. Qwen3.8-27B. Hugging Face model card, 2026. URL https://huggingface.co/Qwen/
+Qwen3.8-27B.
+[26] Jürgen Schmidhuber. Goedel machines: Self-referential universal problem solvers making provably optimal
+self-improvements. arXiv preprint arXiv:cs/0309048, 2003.
+[27] Oliver Sieberling, Denis Kuznedelev, Eldar Kurtic, and Dan Alistarh.
+EvoPress: Accurate dynamic model
+compression via evolutionary search. In Proceedings of the 42nd International Conference on Machine Learn-
+ing, volume 267 of Proceedings of Machine Learning Research, pages 55556–55590, 2025. URL https:
+//proceedings.mlr.press/v267/sieberling25a.html.
+[28] Miles Williams, George Chrysostomou, and Nikolaos Aletras. Self-calibration for language model quantization
+and pruning. In Proceedings of the 2025 Conference of the Nations of the Americas Chapter of the Association
+for Computational Linguistics (NAACL), 2025. doi: 10.18653/v1/2025.naacl-long.509.
+[29] An Yang, Anfeng Li, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen Yu, Chang Gao, Chengen
+Huang, Chenxu Lv, Chujie Zheng, Dayiheng Liu, Fan Zhou, Fei Huang, Feng Hu, Hao Ge, Haoran Wei, Huan
+Lin, Jialong Tang, Jian Yang, Jianhong Tu, Jianwei Zhang, Jianxin Yang, Jiaxi Yang, Jing Zhou, Jingren Zhou,
+Junyang Lin, Kai Dang, Keqin Bao, Kexin Yang, Le Yu, Lianghao Deng, Mei Li, Mingfeng Xue, Mingze Li, Pei
+Zhang, Peng Wang, Qin Zhu, Rui Men, Ruize Gao, Shixuan Liu, Shuang Luo, Tianhao Li, Tianyi Tang, Wenbiao
+Yin, Xingzhang Ren, Xinyu Wang, Xinyu Zhang, Xuancheng Ren, Yang Fan, Yang Su, Yichang Zhang, Yinger
+Zhang, Yu Wan, Yuqiong Liu, Zekun Wang, Zeyu Cui, Zhenru Zhang, Zhipeng Zhou, and Zihan Qiu. Qwen3
+technical report. arXiv preprint arXiv:2505.09388, 2025.
+[30] Qiying Yu, Zheng Zhang, Ruofei Zhu, Yufeng Yuan, Xiaochen Zuo, Yu Yue, Weinan Dai, Tiantian Fan, Gaohong
+Liu, Juncai Liu, LingJun Liu, Xin Liu, Haibin Lin, Zhiqi Lin, Bole Ma, Guangming Sheng, Yuxuan Tong, Chi
+Zhang, Mofan Zhang, Ru Zhang, Wang Zhang, Hang Zhu, Jinhua Zhu, Jiaze Chen, Jiangjie Chen, Chengyi
+Wang, Hongli Yu, Yuxuan Song, Xiangpeng Wei, Hao Zhou, Jingjing Liu, Wei-Ying Ma, Ya-Qin Zhang, Lin
+Yan, Yonghui Wu, and Mingxuan Wang. DAPO: An open-source LLM reinforcement learning system at scale.
+In Advances in Neural Information Processing Systems, volume 38, pages 125532–125554, 2025. doi: 10.52202/
+085713-3775.
+[31] Weizhe Yuan, Richard Yuanzhe Pang, Kyunghyun Cho, Xian Li, Sainbayar Sukhbaatar, Jing Xu, and Jason
+Weston. Self-rewarding language models. In Proceedings of the 41st International Conference on Machine
+Learning, volume 235 of Proceedings of Machine Learning Research, pages 57905–57923, 2024. URL https:
+//proceedings.mlr.press/v235/yuan24d.html.
+[32] Eric Zelikman, Eliana Lorch, Lester Mackey, and Adam Tauman Kalai. Self-taught optimizer (STOP): Recur-
+sively self-improving code generation. In Conference on Language Modeling (COLM), 2024.
+10
+
+
+[33] Jenny Zhang, Shengran Hu, Cong Lu, Robert Lange, and Jeff Clune. Darwin Gödel machine: Open-ended
+evolution of self-improving agents. In International Conference on Learning Representations (ICLR), 2026.
+[34] Nan Zhang, Eugene Kwek, Yusen Zhang, Ngoc-Hieu Nguyen, Prasenjit Mitra, and Rui Zhang. When reasoning
+meets compression: Understanding the effects of LLMs compression on large reasoning models. In International
+Conference on Learning Representations (ICLR), 2026.
+[35] Boyuan Zheng, Jing Xiong, Chenwei Wu, Hui Shen, Zesen Zhao, Hei Ting Una Chan, Xueshen Liu, Zhen
+Zhang, Liyue Shen, Zechun Liu, and Z. Morley Mao. Right on Q: Recovering reasoning under quantization via
+self-generated trajectories. arXiv preprint arXiv:2610.29378, 2026.
+[36] Xinrui Zhong, Zhifeng Li, Zhiming Wang, Xinze Feng, Yongqi Liu, Shanglin Yang, Yang Zhou, Zikun Li,
+Zhuoming Chen, and Beidi Chen. CompressionBench: How can your coding agents compress LLMs? arXiv
+preprint arXiv:2611.06858, 2026.
+[37] Adam Zweiger, Jyo Pari, Han Guo, Yoon Kim, and Pulkit Agrawal. Self-adapting language models. In Advances
+in Neural Information Processing Systems (NeurIPS), 2025.
+11
+
+
+A
+Algorithm and Settings
+Algorithm 1 gives the loop of Sections 3.2 and 3.3, and Table 4 lists the settings of the reported run.
+Algorithm 1 SELFQUANT: the self-quantization loop
+Require: frozen BF16 model M0; budget B; generations G; sessions K
+1: M0 writes 256 reference traces X (top-20 log-probabilities cached) and 400 calibration answers
+2: build the profile, Hessian, activation and bytes tables of M0; archive A ←∅
+3: I0 ←M0, D(I0) ←0
+▷start from BF16; I0 exceeds B
+4: for g = 1, . . . , G do
+5:
+for sessions k = 1, . . . , K in parallel do
+6:
+M0 reads D(Ig−1) and A, calls tools (≤50 rounds), returns a program πk
+7:
+qk ←SANDBOX(πk); if valid and bytes(qk) ≤B then export Q(M0; qk) as a low-bit checkpoint and
+score D(qk) (Equation (1))
+8:
+c⋆←arg mink D(qk)
+9:
+if g = 1 or D(c⋆) < D(Ig−1) then
+10:
+Ig ←c⋆
+11:
+else
+12:
+Ig ←Ig−1
+13:
+A ←A ∪{every candidate’s configuration, size, D, percentiles, note}
+14: return IG
+12
+
+
+Table 4: Settings of the reported run.
+Setting
+Value
+Model and editor
+Model M0
+Qwen3.8-27B, BF16
+Editor
+frozen M0 in every generation; thinking mode; temperature 0.6, top-p 0.95, top-k
+20
+Editor limits
+131,072-token context; ≤50 tool rounds of ≤16,384 tokens each; final turn (thinking
+and program) ≤32,768 tokens
+Loop
+start from BF16; G = 5 generations, no early stopping; K = 8 sessions × 1
+candidate
+Program sandbox
+no network; run_python: 300 s and 8 GB per call
+Action space and budget
+Quantized weights
+the decoder’s linear weights; embedding and LM head in BF16
+Bits / group sizes
+{2, 3, 4, 8, 16} (16 = BF16) / {32, 64, 128}, per module group
+Quantizers
+RTN, GPTQ (damping 0.01), asymmetric per-group grids
+Budget B
+packed size of uniform 4-bit GPTQ, g128: 17.38 GiB
+Checkpoint
+GPTQ-format packed integer codes with scales and zero points; fused modules share
+a setting
+Data and objective
+Pool
+DAPO-Math-17K, decontaminated against AIME24 and AIME25
+KL reference traces
+256 problems, one M0 answer each (thinking; temperature 0.6, top-p 0.95, top-k
+20; ≤16,384 tokens); top-20 log-probabilities
+Calibration texts
+400 further problems with M0’s greedy answer (≤16,384 tokens); 256 calibrate
+GPTQ
+Profile table
+one group at a time at 2/3/4 bits, g128; 64 texts of ≤512 tokens
+Evaluation
+Benchmarks
+AIME24, AIME25 (30 problems each)
+Decoding
+thinking; temperature 0.6, top-p 0.95, top-k 20; ≤32,768 output tokens; 16 samples
+(avg@16)
+Hardware and software
+GPUs
+8 NVIDIA H20; the editor runs tensor parallel on all 8 and sleeps while the candi-
+dates, one per GPU, are scored
+Software
+vLLM 0.24.0 with mixed-precision low-bit (Humming) kernels
+13

@@ -1,0 +1,2069 @@
+NESTMSQ: NESTED MULTI-STATE QUANTIZATION FOR FAST AND
+ACCURATE LLM PREFILL AND DECODING
+Simon Kurz 1 Sebastian Buschj¨ager 2 Basile Lewandowski 3 Lydia Y. Chen 3 4 Jian-Jia Chen 5
+ABSTRACT
+Nested quantization of large language models embeds lower-precision models in the bits of a higher-precision
+one, so one checkpoint serves requests with different latency and accuracy needs without deploying a separate
+model for each precision. We present NestMSQ (Nested Multi-State Quantization), a post-training quantization
+(PTQ) method whose INT8 checkpoint provides 4-bit weights for speed and 8-bit weights for accuracy, each with
+low-bit activations for arithmetic-heavy long prefill (W4A4, W8A8) or with 16-bit activations for bandwidth-heavy
+low-batch decoding (W4A16, W8A16). The shared checkpoint can switch precision per request and between
+prefill and decoding without loading another model. During calibration, different weight and activation precisions
+give the four modes different layer inputs and rounding errors. Compensation-based PTQ offsets rounding errors
+by adjusting weights still to be quantized. Nested weight precisions already favor different adjustments, while
+varying activation precision also makes the modes evaluate these errors on different inputs. NestMSQ therefore
+calibrates each mode on its own inputs and keeps its preferred adjustments separate while choosing each INT8
+weight jointly for all modes. Compared with sharing inputs and adjustments, this closes 73 % of the W4A4
+perplexity gap to a separately quantized model. Across two 8B models, the nested checkpoint stays within 1.3
+average-accuracy points of separately quantized models in every mode. For single requests, W4A16 decoding
+after a W4A4 prefill keeps W4A4 speed and matches W4A16 accuracy on MATH-500. When long-input W4A4
+prefill costs accuracy, W8A8 prefill with W4A16 decoding stays within 2.6 points of BF16 on three tasks at 1.96
+to 2.61 times its output throughput. This flexibility extends to continuous-batching serving, where precision adapts
+as the number of parallel requests changes.
+1
+INTRODUCTION
+Quantization makes it possible to run large language models
+(LLMs) on a single GPU with limited memory, such as
+a 24 GB consumer GPU (Frantar et al., 2023; Lin et al.,
+2024). The precision chosen at quantization time, however,
+sets one speed and one accuracy for every request, whereas
+applications and requests differ in the speed and accuracy
+they need (Park et al., 2024; Kleinegger et al., 2026; Park
+et al., 2026; Kim et al., 2026). An interactive reply may
+favor speed, while a math or coding task may favor accuracy.
+A second model for the other need occupies memory that the
+KV cache would otherwise use (Kwon et al., 2023), which
+limits how many requests the GPU serves at once or how
+long their sequences can be. Nested quantization avoids the
+need for a second model. It embeds lower-precision models
+in the bits of a higher-precision one (Nair et al., 2025; Park
+1TU Dortmund University, Dortmund, Germany 2Lamarr In-
+stitute for Machine Learning and Artificial Intelligence, TU Dort-
+mund University, Dortmund, Germany 3University of Neuchˆatel,
+Neuchˆatel, Switzerland 4Delft University of Technology, Delft,
+The Netherlands 5RWTH Aachen University, Aachen, Germany.
+Preprint.
+et al., 2024; Kleinegger et al., 2026), so one checkpoint
+provides several precision choices at the memory cost of the
+largest model. We introduce NestMSQ (Nested Multi-State
+Quantization), a post-training quantization (PTQ) method
+for such nested checkpoints.
+Which precision is fast depends on the phase of inference.
+Decoding few requests is bound by loading weights, so 4-bit
+weights with 16-bit activations suffice (Pope et al., 2023),
+whereas long prefill is bound by arithmetic and is fast only
+with low-bit activations on integer Tensor Cores (NVIDIA,
+2023; Ashkboos et al., 2024; Lin et al., 2025). One request
+therefore needs different precisions over its lifetime, and
+the best precision for decoding changes again with load,
+so a single fixed precision gives up speed or accuracy for
+part of the work. Many nested methods quantize only the
+weights (Nair et al., 2025; Park et al., 2024; Kleinegger et al.,
+2026), so their fast model barely speeds up prefill. Some
+methods serve several precisions with quantized activations
+but give up either low-bit prefill arithmetic or the memory
+savings of a fully quantized checkpoint. BitNest (Yang et al.,
+2026) prefills with 16-bit arithmetic, whereas NestedFP (Lee
+et al., 2025) and QuEPT (Xu et al., 2026a) retain a high-
+arXiv:2611.39201v1  [cs.LG]  29 Nov 2026
+
+
+NestMSQ: Nested Multi-State Quantization for Fast and Accurate LLM Prefill and Decoding
+precision weight representation. NestMSQ instead stores
+8-bit weights that also serve as 4-bit weights and runs both
+with 16-bit activations or with activations of the same bit
+width, which gives the modes W4A16, W8A16, W4A4 and
+W8A8. The two WxAx modes match established weight-
+activation settings and integer Tensor Core formats (Xiao
+et al., 2023; Ashkboos et al., 2024; NVIDIA, 2023).
+Fast W4A4 prefill requires PTQ that handles quantized acti-
+vations, which GPTAQ (Li et al., 2025) provides but with
+one model per precision. A single nested checkpoint addi-
+tionally requires W4 and W8 to be calibrated jointly, which
+MatGPTQ (Kleinegger et al., 2026) provides for weight-
+only modes. MatGPTQ compensates each rounding error
+by adjusting weights still to be quantized, while all preci-
+sions share the same layer inputs and remaining weights.
+W4 and W8 already induce different rounding errors and
+therefore prefer different adjustments. Varying activation
+precision also gives each mode different layer inputs, so
+the modes evaluate these errors differently. One shared set
+of remaining weights can only average these mode-specific
+adjustments (Fig. 1).
+NestMSQ therefore calibrates each mode on its own layer
+inputs and keeps a separate copy of the remaining weights
+for each mode. We call these the calibration flow and the
+working state of the mode. Each mode can thus apply its
+own adjustment instead of the average, while every stored
+INT8 weight is chosen jointly for all modes. This separation
+exists only during PTQ. At inference, all four modes use the
+same checkpoint, which makes runtime switching possible
+without another model.
+Our contributions are as follows.
+• NestMSQ. A nested PTQ method that calibrates one
+checkpoint of 8-bit weights for W4A4, W8A8, W4A16
+and W8A16 with a calibration flow and a working state
+per mode. Together, the per-mode flows and working
+states close 73 % of the W4A4 perplexity gap from
+one shared flow and state to a separately quantized
+model (Table 1). In average accuracy, the checkpoint
+stays within 0.7 points of dedicated GPTQ and GPTAQ
+models in three modes on Llama-3.1-8B-Instruct and
+Qwen3-8B, and within 1.3 points at W4A4 (Table 3).
+• Flexibility from one checkpoint. Precision can be
+raised where it improves accuracy and lowered where
+it buys speed, both across prefill and decoding and as
+serving load changes. W4A16 decoding after W4A4
+prefill keeps W4A4 speed and matches W4A16 accu-
+racy on MATH-500. When prompt processing needs
+higher precision, W8A8 prefill with W4A16 decoding
+stays within 2.6 points of BF16 across the three tasks
+of Table 2 at 1.96 to 2.61 times its speed, which no
+fixed mode reaches. Under continuous batching in our
+vLLM integration, the same checkpoint adapts its acti-
+vation precision to the load and is more accurate than
+fixed W4A4 on MATH-500 and GSM8K at 0.96 to
+1.05 times its throughput (Fig. 4, Table 4).
+2
+RELATED WORK
+Dedicated quantization methods optimize one model for
+one precision setting, and they fall into the two regimes our
+checkpoint has to serve. Weight-only methods (WxA16)
+reduce the weight traffic that dominates memory-bound de-
+code. They store integer codes (Frantar et al., 2023; Lin
+et al., 2024) or indices into non-uniform or lattice code-
+books (Kim et al., 2024; Tseng et al., 2024), whose ker-
+nels target matrix–vector products. Weight-activation meth-
+ods (WxAx) also quantize the activations, so that compute-
+bound matrix multiplications run in low-precision arith-
+metic. At 8 bits, methods commonly handle activation out-
+liers (Dettmers et al., 2022; Xiao et al., 2023), and at 4 bits
+they often rotate weights and activations (Ashkboos et al.,
+2024; Liu et al., 2025b). Each of these methods commits
+to one regime when the model is compressed. A WxA16
+model gains little speed in compute-bound prefill, whereas a
+WxAx model keeps its low-bit activations in decode, where
+they bring little speed but can cost accuracy. Serving both
+phases well thus takes one model per regime. Most of them
+are post-training methods that need only a small calibra-
+tion set, whereas dedicated quantization-aware training (Liu
+et al., 2024; Chen et al., 2025b) retrains the model for every
+precision. GPTQ (Frantar et al., 2023) and GPTAQ (Li et al.,
+2025) serve as our dedicated references for the WxA16 and
+the WxAx modes.
+Nested and any-precision quantization keeps several weight
+precisions in one stored model. Training-based methods
+learn such a model directly.
+Any-Precision DNNs (Yu
+et al., 2021) train networks that run at several bit-widths,
+and MatQuant (Nair et al., 2025) co-trains an INT8 model
+whose most significant bits form INT4 and INT2 views, on
+top of QAT or OmniQuant (Shao et al., 2024). Its lower
+views round this 8-bit code rather than truncate it (Nair
+et al., 2025), so an r-bit view also reads the next bit and
+cannot be served from its own r bits (Kleinegger et al.,
+2026). MF-QAT (Xu et al., 2026b) trains one 8-bit mi-
+croscaling model and derives lower formats with a con-
+version step instead of a bit prefix. Post-training methods
+avoid this cost. Any-Precision LLM (Park et al., 2024)
+upscales a low-bit post-training model into overlaid 3- to
+8-bit variants, MatGPTQ (Kleinegger et al., 2026) adapts
+GPTQ (Frantar et al., 2023) to optimize one stored 8-bit
+model jointly for all precisions read as exact bit prefixes of
+it, and GRINQH (Oberl¨ander et al., 2026) truncates such
+a stored model in 2-bit steps. RRQ (Luo et al., 2026) and
+StagQ (Wei et al., 2026) extend a 2-bit base by stages that
+
+
+NestMSQ: Nested Multi-State Quantization for Fast and Accurate LLM Prefill and Decoding
+quantize the remaining error. Any-Precision LLM, Any-
+BCQ (Park et al., 2026) and MoBiQuant (Wang et al., 2026)
+build their views from bit-planes or residual slices. The
+kernels of Any-Precision LLM and AnyBCQ serve only
+small-batch decode and fall back to dequantization and a 16-
+bit matrix multiplication in prefill (Kleinegger et al., 2026).
+All of these methods vary only the weight precision and keep
+16-bit activations, so none of them uses low-bit arithmetic
+when compute dominates.
+Methods that serve several precisions with low-bit activa-
+tions differ in which combinations they cover and in how
+they obtain them. BitNest (Yang et al., 2026) and, for
+vision models, NestQuant (Xie et al., 2025) run both of
+their weight precisions with one fixed activation precision,
+QSpec (Zhao et al., 2025) runs its 4-bit weights with both
+4-bit and 16-bit activations, and QuEPT (Xu et al., 2026a)
+evaluates coupled weight and activation bit widths on LLMs,
+and NestedFP (Lee et al., 2025) lowers both together from
+FP16 to FP8. Disaggregated quantization (Panferov et al.,
+2026) specializes one low-precision operating point to each
+phase, using low-bit weight-activation compute for prefill
+and compact weight-only decoding, from either one stored
+weight representation or separate prefill weights. BitNest
+and QSpec use one stored model for speculative decoding,
+in which the lower-precision mode drafts tokens and the
+higher-precision mode checks them. BitNest rounds the re-
+maining error of a 4-bit GPTQ model to four additional bits
+without calibrating the 8-bit result, and its current implemen-
+tation prefills with 16-bit arithmetic. NestedFP nests FP8
+in FP16 weights and therefore retains a 16-bit checkpoint.
+DPS (Nguyen et al., 2026) instead switches between nested
+FP16 and FP8 weights under KV-cache pressure and re-
+purposes the residual-weight memory for KV-cache blocks.
+QuEPT calibrates several bit widths jointly on shared full-
+precision weights, so its modes do not come from one shared
+quantized code, and it reports accuracy without low-bit ker-
+nels. During calibration, it merges the outputs of several
+bit widths into one input for the next block. MatGPTQ
+calibrates all its precisions on one shared flow, so neither
+propagates the calibration data separately through the quan-
+tized network of each precision setting.
+Runtime precision switching chooses among the precisions
+a model keeps resident. DP-LLM (Kwon et al., 2025) as-
+signs a precision to each layer based on the input, MoBi-
+Quant (Wang et al., 2026) selects a precision per token
+and GRINQH (Oberl¨ander et al., 2026) per input channel,
+and PMPD (Chen et al., 2025a) lowers the precision as de-
+coding proceeds. FlexQuant (Liu et al., 2025a) prefills in
+W8A8 and replaces the INT8 weights of individual layers
+by separately stored INT4 weights during decoding. These
+methods switch among weight precisions only. We addition-
+ally switch the activation precision with the load of each
+iteration, using low-bit activations when arithmetic limits
+speed and 16-bit activations when weight loading limits it.
+3
+BACKGROUND
+3.1
+Post-Training Quantization and Sequential
+Compensation
+Our method builds on GPTQ (Frantar et al., 2023), which
+alternates quantization and compensation, so every quantiza-
+tion decision changes the weights from which later decisions
+are made. GPTQ quantizes a trained model one linear layer
+at a time with a small calibration set and minimizes the error
+of each layer’s output on the observed inputs. Each output
+feature of the layer depends only on one row of the weight
+matrix, so the loss is a sum of independent per-row terms,
+and we write it for one row. For a weight row w ∈R1×K
+over K input features, its quantized counterpart bw ∈G1×K
+on a quantization grid G, and the layer’s inputs X ∈RK×n
+on n calibration tokens, the row-wise loss L and its mini-
+mization are
+min
+bw
+L(bw) = min
+bw
+bwX −wX
+2
+F
+= min
+bw
+1
+2(bw −w) H (bw −w)⊤.
+(1)
+The first form states what is reconstructed, namely the layer
+output on the calibration inputs. The second exposes H =
+2XX⊤, the Hessian of this loss with respect to the weights.
+The inputs X are obtained by propagating the calibration
+samples through the already quantized preceding layers, so
+each layer is calibrated on the inputs the quantized network
+actually produces. We call this sequence of layer inputs the
+calibration flow. H is computed from these inputs in full
+precision before the layer is quantized and is not part of the
+checkpoint.
+GPTQ solves Eq. (1) greedily and quantizes the row one
+input index j = 0, . . . , K −1 at a time. At step j, let
+F = {k ∈{0, . . . , K −1} : k > j} be the indices that
+are still unquantized, and H−1 the inverse of the submatrix
+of H on the rows and columns {j} ∪F. It changes with
+j, which we leave implicit in the notation. GPTQ fixes
+bwj at the value in G with the smallest loss increase and
+then compensates its error ej = wj −bwj in the remaining
+weights,
+bwj = arg min
+g∈G
+(g −wj)2
+[H−1]jj
+,
+∆wF = −
+ej
+[H−1]jj
+H−1
+jF,
+wF ←wF + ∆wF,
+(2)
+where H−1
+jF is row j of H−1 restricted to F. GPTQ obtains
+all required rows of H−1 from one Cholesky factorization,
+
+
+NestMSQ: Nested Multi-State Quantization for Fast and Accurate LLM Prefill and Decoding
+which makes the procedure tractable at LLM scale.
+The update turns wF into a working state. It is neither the
+original weights nor yet the quantized ones, and every later
+decision is made from it. The working state carries the
+history of all earlier compensations. It exists only during
+quantization, and the checkpoint stores only the codes it
+leads to.
+3.2
+Nested Multi-Precision GPTQ
+MatGPTQ (Kleinegger et al., 2026) extends GPTQ to sev-
+eral weight precisions read from one stored parent code,
+which is the nesting we build on. Let Qc = {0, . . . , 2c −1}
+be the set of c-bit parent codes and R the target weight
+precisions. The r-bit view of a parent code q keeps its r
+most significant bits,
+S′(q, r) =
+j
+q
+2c−r
+k
+2c−r,
+δr = 2c−r −1
+2
+,
+bwr(q) = s
+ S′(q, r) + δr −z
+
+,
+(3)
+with a scale s ∈R+ and a zero point z ∈R shared by all
+views. Every lower-precision view is a prefix of the same
+stored code, so the precision can be selected at runtime
+without requantizing the model or storing separate weights.
+Truncation maps all codes that share a prefix to the smallest
+of them, and the offset δr moves the reconstruction to their
+midpoint and removes this systematic downward bias.
+MatGPTQ keeps one working state for all views, which
+we write wsh. Because every view reads the same code,
+MatGPTQ chooses the code at index j jointly for all target
+precisions from the working weight wsh
+j . It weights each
+precision r with a factor λr > 0. With equal factors, as in
+the code selection of NestMSQ, the selection is
+q⋆
+j = arg min
+q∈Qc
+X
+r∈R
+ bwr(q) −wsh
+j
+2.
+(4)
+In its released code, MatGPTQ propagates the calibration
+data through its highest-precision view. All views thus share
+one calibration flow and one Hessian, and the GPTQ factor
+1/[H−1]jj of Eq. (2) is common to all terms and drops out.
+The committed code leaves a different residual ej,r =
+wsh
+j −bwr(q⋆
+j ) in every view, and each view would compen-
+sate its own residual with its own GPTQ update. Because
+MatGPTQ keeps only one working state, it applies the mean
+∆wsh
+F of these preferred updates, weighted with the same
+factors λr, to wsh, which for equal factors is
+∆w⋆
+F,r = −
+ej,r
+[H−1]jj
+H−1
+jF,
+∆wsh
+F =
+1
+|R|
+X
+r∈R
+∆w⋆
+F,r.
+(5)
+MatGPTQ thus shares three objects across its views, the
+stored parent code, the calibration flow and the temporary
+working state.
+4
+NESTMSQ
+NestMSQ calibrates one nested 8-bit parent code for the four
+modes W4A4, W8A8, W4A16 and W8A16. The modes
+differ in weight and in activation precision, and both differ-
+ences create conflicts that the calibration must resolve. The
+activation precision gives every mode its own layer inputs,
+which NestMSQ captures in one calibration flow per mode
+(Sec. 4.1). Together with the two weight precisions, these
+flows make the modes prefer different updates of the not yet
+quantized weights at every greedy PTQ step (Sec. 4.2). Sec-
+tion 4.3 resolves this second conflict via per-mode working
+weights.
+4.1
+Two Precision Axes, One Calibration Problem
+The four modes add an activation axis to the weight axis of
+nested weight-only quantization and pair both 16-bit and
+low-bit activations with a fast 4-bit and an accurate 8-bit
+weight precision. We build on MatGPTQ to obtain the 4-
+bit and 8-bit weights as views (Eq. (3)) of one 8-bit parent
+code, read at r ∈R = {4, 8} of its 8 bits. So that the
+WxAx modes can feed both views directly to integer Tensor
+Cores, we store the parent code as a signed INT8 value
+q = 16C + R, whose upper four bits form the signed INT4
+value C ∈{−8, . . . , 7} and whose lower four bits form the
+refinement R ∈{0, . . . , 15}. With one scale s8 per output
+channel, the two views are
+bw8(q) = s8 q,
+bw4(q) = s8
+ 16C + 15
+2
+
+,
+(6)
+which is Eq. (3) for the unsigned code q + 128 and the zero
+point z = 128. From here on, q denotes this signed code.
+W4 reads only C, and W8 reads all of q.
+Supporting 4-bit activations requires a PTQ method de-
+signed for W4A4. We therefore build the calibration of all
+four modes on GPTAQ (Li et al., 2025). Like GPTAQ, all
+four modes multiply weights and activations by the same
+fixed randomized Hadamard rotation of QuaRot (Ashkboos
+et al., 2024), which spreads activation outliers over many
+entries and makes 4-bit activations easier to quantize. The
+modes must share this rotation, because they read the same
+stored code. GPTAQ also changes the calibration target.
+GPTQ (Eq. (1)) gives the quantized and the original weights
+the same input X, which already carries the errors of the
+quantized preceding layers. GPTAQ instead targets the out-
+put w eX of the full-precision model, where eX is the layer’s
+input when the calibration samples pass through the unquan-
+tized model,
+
+
+NestMSQ: Nested Multi-State Quantization for Fast and Accurate LLM Prefill and Decoding
+min
+bw
+bwX −w eX
+2
+F ,
+(7)
+so that each layer also compensates the error accumulated
+upstream. Because eX does not depend on the mode, the
+full-precision output also serves as the common reference
+for all four modes.
+A single calibration flow cannot distinguish W4A4 from
+W4A16 or W8A8 from W8A16, because each pair reads the
+same weights on the same inputs. The activation precision
+would therefore disappear from the calibration problem. We
+instead propagate the calibration samples separately through
+the quantized network of each mode, which gives mode m
+its own calibration flow Xm and Hessian Hm. The flows
+differ from the first layer on, because each mode quantizes
+its own activations.
+The checkpoint stores one row of parent codes q per row of
+the weight matrix, which mode m reads at its weight preci-
+sion rm. With all modes weighted equally, the calibration
+problem is
+q⋆= arg min
+q
+X
+m∈M
+bwrm(q)Xm −w eX
+2
+F ,
+M = {W4A4, W8A8, W4A16, W8A16},
+Hm = 2XmX⊤
+m.
+(8)
+The four networks are coupled only through q, which carries
+no mode index because it is deployed. Only Xm and Hm
+are specific to mode m. Like GPTQ and GPTAQ, we solve
+this problem greedily, one input index at a time.
+4.2
+Shared Code, Conflicting Corrections
+A GPTQ step selects a code and then compensates its error
+(Eq. (2)). MatGPTQ runs the selection and the compen-
+sation on one flow, and the per-mode flows change both.
+Like MatGPTQ’s views, the four modes share one working
+state wsh (Sec. 3.2), and the code at step j is chosen jointly
+for all modes from its working weight wsh
+j . For a candi-
+date q, a mode with weight precision r causes the residual
+ej,r(q) = wsh
+j
+−bwr(q) of Sec. 3.2, and the multi-mode
+selection sums the GPTQ selection cost of Eq. (2) over the
+modes,
+q⋆
+j =
+arg min
+q∈{−128,...,127}
+X
+m∈M
+ej,rm(q)2
+[H−1
+m ]jj
+.
+(9)
+Unlike in Eq. (4), the factors 1/[H−1
+m ]jj differ between
+modes and no longer drop out. They come from the flow
+of each mode and thus carry its activation precision and the
+errors propagated from earlier layers. W4A4 and W4A16
+thus cause the same residual ej,4 but weight it differently.
+After q⋆
+j is committed, each mode prefers its own GPTAQ
+update of the remaining weights,
+∆wF,m = −ej,rm(q⋆
+j )
+[H−1
+m ]jj
+H−1
+m,jF + wsh
+j Pm,jF,
+Pm,jF = α Gm,jF H−1
+m,FF,
+Gm = 2( eX −Xm)X⊤
+m.
+(10)
+The first term is the GPTQ compensation of the committed
+residual under the mode’s own Hessian. The second term is
+GPTAQ’s compensation of the input error that the mode’s
+flow has inherited from earlier layers, scaled by α.
+The four modes thus prefer different updates, because W4
+and W8 read different values from the same code and be-
+cause each flow has its own Hessian and upstream error.
+MatGPTQ’s single working state cannot follow these dis-
+tinct preferences, because it can apply only one update ( 1⃝
+in Fig. 1). The shared-state baseline applies their mean, as
+MatGPTQ does for its views (Eq. (5)). The mean averages
+away the preference of each mode, so the modes carry an
+additional loss into the next step. Even with MatGPTQ’s
+single flow, it leaves the additional loss, averaged over the
+two views,
+∆state = κj
+8
+ ej,4 −ej,8
+2 ≥0,
+(11)
+where κj ≥0 depends only on H. The residual difference
+never vanishes, because W4 discards the lower four bits R
+that W8 keeps. For every code, ej,4−ej,8 = s8(R−15
+2 )̸ = 0,
+so every step with κj > 0 pays at least κjs2
+8/32.
+4.3
+One Working State per Mode
+Rather than searching for a better common update,
+NestMSQ removes the requirement for one. The parent
+code must be common because it is deployed. The work-
+ing state is temporary, so nothing forces it to be common.
+NestMSQ therefore keeps one working state w(m) per mode
+and applies each mode’s update to its own state. Eqs. (9)
+and (10) keep their form, but mode m reads its own work-
+ing weight w(m)
+j
+in place of wsh
+j . Its residual then depends
+on the mode and no longer only on its weight precision.
+We therefore write em,j(q) = w(m)
+j
+−bwrm(q) in place of
+ej,rm(q) in both equations. The shared-state baseline of
+Sec. 4.2 instead applies the mean of the four updates to wsh,
+baseline
+wsh
+F ←wsh
+F +
+1
+|M|
+X
+m∈M
+∆wF,m,
+NestMSQ
+w(m)
+F
+←w(m)
+F
++ ∆wF,m
+∀m ∈M.
+(12)
+
+
+NestMSQ: Nested Multi-State Quantization for Fast and Accurate LLM Prefill and Decoding
+3
+columns of W at step j
+2
+committed La,m(j)
+j
+remaining working weights F
+shared code q⋆
+j
+scores q⋆
+j+1
+shared-state (sh)
+∆WF,1..4
+avg
+1
+Wsh
+F (shared)
+NestMSQ (MS)
+∆WF,1
+W(1)
+F
+(mode 1)
+∆WF,2
+W(2)
+F
+(mode 2)
+∆WF,3
+W(3)
+F
+(mode 3)
+∆WF,4
+W(4)
+F
+(mode 4)
+2
+0
+5000
+10000
+step j
+0
+1
+2
+RMS(̃WF, m −̃ WF) [10−3]
+Future: state difference
+MS − sh, columns k > j
+W4A4
+W8A8
+W4A16
+W8A16
+0
+5000
+10000
+step j
+0
+5
+10
+15
+20
+Lsh, m(j) −LMS, m(j)
+Past: error difference
+sh − MS, columns 0…j
+Per-mode (MS) vs. shared (sh) state
+2
+3
+Dm(j) [10−3]
+Lsh,m(j) −LMS,m(j)
+Figure 1. One PTQ step with one shared working state against one working state per mode (Sec. 4.3). On the left, the GPTQ pass of
+Sec. 3.1 is at input index j of one layer. Columns 0, . . . , j −1 are already quantized, column j receives the joint code q⋆
+j , and the
+working state of the remaining columns F scores the next code.
+1⃝The baseline averages the four updates, whereas NestMSQ keeps
+them apart.
+2⃝The shared working state thus drifts from that of each mode, plotted on the right as Dm(j).
+3⃝The drift changes the
+future quantized weights and raises the committed loss, plotted as Lsh,m(j) −LMS,m(j). Both follow Eq. (13) for layer 31 down proj
+of Llama-3.1-8B-Instruct.
+Figure 1 compares NestMSQ with the shared-state base-
+line on one projection. Both runs use the same per-mode
+flows and the same selection rule (Eq. (9)) and differ only
+in the working state ( 1⃝), so any difference between them
+comes from the working state alone. Averaging the pre-
+ferred updates makes the shared working state drift from the
+per-mode states ( 2⃝). Because later quantized weights are
+chosen from the current working weights, this drift changes
+future choices and raises the committed loss ( 3⃝). We write
+the rows of the projection as a matrix W, whose rows share
+the Hessian Hm of mode m. After step j, we measure the
+drift and the committed loss as
+Dm(j) = RMS
+ W(m)
+F
+−Wsh
+F
+
+,
+La,m(j) =
+c
+Wa,m
+≤j Xm −W eX
+2
+F .
+(13)
+Dm(j) compares the shared working state of the baseline
+with the working state of mode m in NestMSQ on the re-
+maining columns F. Both come from separate calibration
+runs at the same step j. La,m(j) is the loss of the layer
+output of mode m against the full-precision model (Eq. (8)),
+with the columns up to j quantized by NestMSQ (a = MS)
+or by the baseline (a = sh). The drift grows over the pass,
+most steeply in the last columns ( 2⃝), and the committed-
+loss gap Lsh,m(j) −LMS,m(j) grows with it ( 3⃝). The W4
+modes separate more strongly than the W8 modes. Per-
+mode working states thus commit less loss in every mode.
+In all 140 cases of 35 measured projections and four modes,
+the per-mode working states end with the lower loss.
+Table 1 measures on the whole model what the per-mode
+flows and working states contribute. Starting from MatG-
+PTQ’s structure, with one shared flow and one shared work-
+ing state, we give each mode its own flow, its own working
+state or both. Per-mode flows alone lower the W4A4 per-
+Table 1. Contribution of per-mode flows and per-mode working
+states, alone and combined. WikiText-2 perplexity of Llama-3.1-
+8B-Instruct (lower is better). One dot means that the four modes
+share one calibration flow or working state, four dots that each
+mode keeps its own. Bold marks the best quantized method and
+underline the best one-checkpoint method. Per-mode flows with a
+shared state form the shared-state baseline.
+Flows
+States
+W4A4 W4A16 W8A8 W8A16
+•
+shared
+•
+shared
+9.604
+7.819
+7.329
+7.322
+•
+shared
+•••• per mode
+9.093
+7.573
+7.261
+7.256
+•••• per mode •
+shared
+9.141
+7.670
+7.381
+7.376
+•••• per mode •••• per mode
+8.791
+7.528
+7.256
+7.252
+Dedicated GPTAQ / GPTQ
+8.496
+7.598
+7.224
+7.219
+plexity but raise it at W8, whereas per-mode working states
+alone help in every mode. Both together close 73 % of the
+W4A4 gap to the dedicated GPTAQ model, so the per-mode
+flows pay off once each mode also keeps its own working
+state.
+5
+FLEXIBILITY AND ACCURACY
+This section first shows what one checkpoint offers beyond
+its four fixed modes and then measures what nesting costs
+against quantizing one model per mode and against other
+nested methods.
+5.1
+Experimental Setup
+Models
+and
+format.
+We
+quantize
+Llama-3.1-8B-
+Instruct (Grattafiori et al., 2024) and Qwen3-8B (Yang
+et al., 2025), the latter with thinking disabled. All NestMSQ
+modes share one scale s8 per output channel, which maps
+the integer codes of W8 and W4 back to the range of the
+original weights and thereby sets the stride of their discrete
+
+
+NestMSQ: Nested Multi-State Quantization for Fast and Accurate LLM Prefill and Decoding
+quantization grids. As in MatGPTQ, we optimize it jointly
+for all modes by an MSE grid search, but weight the error of
+each mode by the diagonal of its own Hessian Hm instead
+of one shared Hessian. Per-channel scales follow GPTAQ
+and are typical for W4A4, whereas weight-only methods
+use group-wise scales. Activations are quantized per token
+at runtime and clipped to 0.9 of their range in the A4 modes
+as in GPTAQ, and the KV cache stays in 16 bits.
+Calibration.
+All methods calibrate on the same 256 se-
+quences of 2048 tokens from FineWeb-Edu (Penedo et al.,
+2024), so that they differ only in the method. All GPTAQ-
+based runs use GPTAQ’s default α = 0.25 (Eq. (10)).
+Compared methods.
+Dedicated models quantize one
+model per mode and show what each mode reaches without
+nesting. We use GPTAQ (Li et al., 2025), adapted to Llama-
+3.1 and Qwen3, for W4A4 and W8A8 and GPTQ (Frantar
+et al., 2023) from llm-compressor (Red Hat AI & vLLM
+Project, 2024) for W4A16 and W8A16. Round-to-nearest
+(RTN) rounds every weight to its nearest grid point without
+calibration and serves as a lower reference, and BF16 shows
+the accuracy before quantization. Among nested methods,
+we compare against every method for LLMs with released
+code that calibrates without gradient training and serves at
+least two of our four modes from one stored integer code.
+These are MatGPTQ (Kleinegger et al., 2026) and Any-
+Precision LLM (Park et al., 2024), which serve W4A16 and
+W8A16.
+Evaluation.
+We evaluate with the LM Evaluation Har-
+ness (Gao et al., 2023) at batch size 1 on common-
+sense reasoning (CSR, the mean of ARC-Challenge, ARC-
+Easy (Clark et al., 2018), HellaSwag (Zellers et al., 2019),
+PIQA (Bisk et al., 2020) and WinoGrande (Sakaguchi et al.,
+2020)), GSM8K (Cobbe et al., 2021), MMLU (Hendrycks
+et al., 2021a) and IFEval (Zhou et al., 2023), and report their
+mean as Avg. Sections 5.2 and 6 additionally measure accu-
+racy and speed in served vLLM runs on GSM8K, the harder
+MATH-500 (Hendrycks et al., 2021b; Lightman et al., 2023)
+and five LongBench-E subtasks (Bai et al., 2024) (Qasper,
+HotpotQA, passage retrieval, SAMSum and TREC) with in-
+puts of up to 4k words, 100 requests each, scored with their
+official metrics and averaged. All evaluations and timings
+use NVIDIA RTX 4090 GPUs.
+5.2
+Flexibility of One Checkpoint
+One checkpoint can prefill a request in one mode and decode
+it in another, so it offers more choices than its four fixed
+modes. We call such a combination a precision switch and
+write it as X→Y. The precision switch W4A4→W4A16, for
+example, prefills with 4-bit activations and decodes with 16-
+bit activations, both with the 4-bit weights. Table 2 measures
+Table 2. Switching precision between prefill and decoding of single
+requests. The BF16 row gives the reference score (%). All other
+rows give the change in points (∆) and the speedup in output
+throughput relative to it. A precision switch X→Y prefills in mode
+X and decodes in mode Y. Every speed comes from one timed run.
+MATH-500
+GSM8K
+Long input
+Mode
+∆speed
+∆speed
+∆speed
+BF16 (%)
+47.2
+1.00
+85.3
+1.00
+63.0
+1.00
+W4A4
+−20.0
+2.53 −14.3
+2.54 −4.2
+2.67
+W4A16
+−6.8
+2.57
+−2.7
+2.34 −0.6
+1.12
+W8A8
+−0.8
+1.64
++0.2
+1.64
++0.2
+1.67
+W8A16
++1.8
+1.61
+−0.4
+1.50
++0.2
+0.80
+W4A4→W4A16
+−6.2
+2.62
+−8.2
+2.63 −4.0
+2.67
+W4A4→W8A16
+−8.6
+1.65
+−7.5
+1.68 −3.3
+2.15
+W8A8→W4A16
+−2.6
+2.61
+−0.9
+2.55
++0.1
+1.96
+W8A8→W8A16
+−1.0
+1.64
++0.1
+1.64
++0.4
+1.66
+these choices for single requests, where every forward pass
+is either prefill or decode. For each task, it lists the change
+in accuracy and the speedup in output throughput over BF16
+of every fixed mode and every precision switch, from the
+same runs of Llama-3.1-8B-Instruct with our vLLM integra-
+tion (Sec. 6.1) on an RTX 4090. MATH-500 and GSM8K
+generate long solutions from short prompts, whereas long
+input processes long prompts, scored as the mean of five
+LongBench-E subtasks.
+Decoding with 16-bit activations recovers accuracy without
+costing speed. The W4A4→W4A16 switch runs at least as
+fast as fixed W4A4 and gains 13.8 points on MATH-500 and
+6.1 on GSM8K over fixed W4A4, which closes the full gap
+to W4A16 on MATH-500 and about half of it on GSM8K.
+Long input shows the limit of this switch. W4A4→W4A16
+recovers almost nothing there, and even decoding with the
+8-bit weights after a W4A4 prefill still loses 3.3 points. The
+errors thus arise while processing the prompt and propagate
+to decoding. Processing it with the 8-bit weights avoids
+them, and fixed W8A8 is 0.2 points above BF16 at 1.67
+times its speed.
+Reading the input with the 8-bit weights and generating
+with the 4-bit weights combines both observations. It is 0.1
+points above BF16 on long input at 1.96 times its speed
+and stays within 2.6 points of BF16 on all three tasks at
+1.96 to 2.61 times its speed, which no fixed mode of the
+checkpoint reaches. Weight-only nested checkpoints such
+as MatGPTQ only offer the two WxA16 rows of Table 2.
+Fully disaggregated quantization (Panferov et al., 2026) and
+FlexQuant (Liu et al., 2025a) also prefill and decode with
+different weights, but store both sets of weights.
+
+
+NestMSQ: Nested Multi-State Quantization for Fast and Accurate LLM Prefill and Decoding
+Table 3. Accuracy of the nested checkpoint against dedicated models in all four modes, with nested references and BF16 for context.
+Accuracy (%) in the setting of Sec. 5.1. Bold marks the best quantized method.
+Llama-3.1-8B-Instruct
+Qwen3-8B
+Mode
+Method
+CSR
+GSM8K
+MMLU
+IFEval
+Avg
+CSR
+GSM8K
+MMLU
+IFEval
+Avg
+BF16
+BF16
+73.70
+85.97
+69.41
+77.19
+76.57
+71.45
+87.41
+75.00
+83.30
+79.29
+W8A16
+RTN
+73.76
+85.44
+69.33
+78.31
+76.71
+71.62
+87.72
+74.97
+85.19
+79.88
+W8A16
+GPTQ
+73.60
+85.75
+69.31
+76.82
+76.37
+71.54
+87.49
+74.92
+84.98
+79.73
+W8A16
+MatGPTQ
+73.64
+84.91
+69.41
+78.86
+76.71
+71.45
+87.34
+75.16
+85.04
+79.75
+W8A16
+Any-Precision LLM
+73.80
+85.97
+69.40
+77.19
+76.59
+71.70
+87.04
+74.92
+84.01
+79.42
+W8A16
+NestMSQ
+73.73
+85.60
+69.11
+78.50
+76.74
+71.59
+87.57
+74.87
+84.01
+79.51
+W8A8
+RTN
+73.57
+84.46
+69.04
+78.31
+76.35
+71.66
+87.64
+74.79
+85.68
+79.94
+W8A8
+GPTAQ
+73.72
+85.60
+69.21
+78.32
+76.71
+71.53
+88.17
+74.87
+84.80
+79.84
+W8A8
+NestMSQ
+73.65
+84.46
+69.01
+78.19
+76.33
+71.74
+87.11
+74.76
+83.28
+79.22
+W4A16
+RTN
+71.98
+79.15
+64.97
+79.72
+73.96
+68.82
+84.76
+72.08
+83.67
+77.33
+W4A16
+GPTQ
+72.59
+82.34
+66.98
+76.70
+74.65
+70.21
+85.82
+73.61
+86.42
+79.02
+W4A16
+MatGPTQ
+72.57
+81.96
+67.51
+76.34
+74.60
+71.42
+86.88
+73.98
+83.49
+78.94
+W4A16
+Any-Precision LLM
+72.74
+80.44
+67.40
+77.38
+74.49
+71.16
+86.28
+73.93
+82.82
+78.55
+W4A16
+NestMSQ
+73.06
+82.49
+68.30
+76.30
+75.04
+71.16
+85.37
+73.97
+83.73
+78.56
+W4A4
+RTN
+66.26
+55.80
+53.94
+68.27
+61.07
+63.20
+63.46
+63.41
+77.52
+66.90
+W4A4
+GPTAQ
+70.00
+74.22
+62.20
+73.27
+69.92
+67.34
+81.05
+69.31
+81.70
+74.85
+W4A4
+NestMSQ
+69.10
+71.19
+61.63
+72.59
+68.63
+66.39
+78.32
+68.43
+82.21
+73.84
+5.3
+Comparison with Dedicated and Nested
+References
+Table 3 shows that the nested checkpoint loses little accuracy
+against dedicated models except at W4A4. In both W8
+modes, NestMSQ scores between 0.24 points below and
+0.22 points above BF16 on both models and at most 0.62
+points below the dedicated models. At W4A16, NestMSQ
+is 0.46 points below dedicated GPTQ on Qwen and 0.39
+points above it on Llama, with 75.04 against 74.65. IFEval
+reacts strongly to small changes of the weights. Its standard
+error is about 1.9 points on Llama, and dedicated W8A16
+GPTQ spans 2.74 points over three calibration seeds. We
+therefore read the IFEval score of W4A16 RTN on Llama,
+2.53 points above BF16, as an outlier. The gap concentrates
+at W4A4, where dedicated GPTAQ leads by 1.29 points on
+Llama and 1.01 on Qwen. Nesting prevents the W4 view
+from fitting its weight scale for 4 bits alone, as the dedicated
+W4A4 model does. The dedicated model also quantizes
+weights and activations with zero points, so part of the gap
+may come from this difference in format.
+MatGPTQ and Any-Precision LLM provide only WxA16
+modes. MatGPTQ, with finer group-wise scales, reaches
+about the accuracy of NestMSQ there, and Any-Precision
+LLM does not exceed it. Neither can vary the activation pre-
+cision or use low-bit arithmetic from the same checkpoint.
+Whether these choices hold when many requests are pro-
+cessed in parallel depends on the kernels and the scheduler,
+which Sec. 6 examines.
+6
+RUNNING THE FOUR MODES FROM ONE
+CHECKPOINT
+A shared checkpoint pays off only if its modes run nearly
+as fast as the kernels that serve dedicated models of each
+precision, just as Sec. 5.3 measures its accuracy against dedi-
+cated models. We show that all four modes run directly from
+the common INT8 weights with little overhead (Sec. 6.1)
+and that switching between them pays off end to end in
+vLLM (Kwon et al., 2023), for single requests and under
+continuous batching (Sec. 6.2), all on an RTX 4090.
+6.1
+Shared Representation and Operator Efficiency
+The kernels of the four modes have to share one weight
+representation in memory. We therefore build one kernel
+for each mode, and all four read the same stored parent
+code (Eq. (6)). The WxAx kernels additionally quantize
+the activations to 4 or 8 bits within timed kernel calls. For
+W4A4, this quantization also sums the 4-bit activations of
+each token in the same pass, and the matrix multiplication
+uses these sums in its epilogue to add the midpoint 7.5 of
+the W4 view to the integer result. The kernels build on
+Humming (Ant Group and the vLLM community, 2026)
+for W4A4, on the W8A8 kernel of OmniServe (Lin et al.,
+2025) and on Marlin (Frantar et al., 2025) for W4A16 and
+W8A16.
+The layout of the stored code decides which kernel pays for
+reading it. As in BitNest (Yang et al., 2026), we store the
+coarse codes C and the refinement codes R in two separate
+planes, one tensor holding all C and one holding all R, so
+the W4 kernels read only the C plane. Each kernel expects
+its weights in the register order of its Tensor Core instruction
+
+
+NestMSQ: Nested Multi-State Quantization for Fast and Accurate LLM Prefill and Decoding
+0
+2
+4
+WxA16
+speedup
+vs BF16
+qkv (4096x6144)
+o_proj (4096x4096)
+gate_up (4096x28672)
+down_proj (14336x4096)
+1
+4
+16
+64
+256
+1024
+4096
+0
+2
+4
+6
+WxAx
+speedup
+vs BF16
+1
+4
+16
+64
+256
+1024
+4096
+1
+4
+16
+64
+256
+1024
+4096
+1
+4
+16
+64
+256
+1024
+4096
+tokens per matrix multiplication M
+NestMSQ W4A16
+vLLM Marlin W4A16
+NestMSQ W8A16
+vLLM Marlin W8A16
+NestMSQ W4A4
+vLLM Humming W4A4
+NestMSQ W8A8
+vLLM CUTLASS SM89 W8A8
+BF16 (PyTorch/cuBLAS)
+Figure 2. Operator execution from one resident nested checkpoint. Projection speedup over BF16 versus the number of tokens per matrix
+multiplication, M, for the four Llama-3.1-8B projection shapes. Top, W4A16/W8A16. Bottom, W4A4/W8A8. Filled markers execute
+from the shared representation, hollow markers are reference kernels with their own layouts, vLLM Marlin (A16), vLLM CUTLASS
+(W8A8) and vLLM Humming (W4A4). The measured crossover between WxA16 and WxAx depends on projection shape and weight
+precision rather than following a single universal M threshold. Medians of three sessions, RTX 4090.
+and, for the A16 kernels, of Marlin’s conversion to BF16.
+These orders differ, so the stored order can match only
+one kernel. The W8 kernels have to merge C and R into
+q = (C ≪4) | R by a shift and a bitwise OR in any case,
+so the matching order goes to a W4 kernel. We give it to
+W4A4, the W4 mode used at large M, because its compute-
+bound INT4 multiplication leaves the least time to hide
+extra instructions, whereas W4A16 runs memory-bound at
+small M and hides them behind the weight loads. Its kernel
+loads C into registers unchanged. The other three kernels
+rearrange C on the CUDA cores, and the W8 kernels also
+merge it with R there. Meanwhile, asynchronous copies
+load the next tiles and the Tensor Cores multiply the current
+ones, so loading, rearranging and multiplying run in parallel.
+Figure 2 plots the speedup of each kernel over BF16 against
+the number of tokens M of a matrix multiplication, for the
+four projection shapes of Llama-3.1-8B. The A16 kernels
+are faster at M = 1 and the WxAx kernels at large M,
+with a crossover between 8 and 64 tokens that depends on
+the matrix shape. The kernels that vLLM runs for each
+precision, shown as hollow markers with their own layouts,
+show the same crossover. Where each mode is used, our
+kernels keep most of the reference kernels’ throughput. The
+A16 kernels reach at least 94 % of Marlin up to 16 tokens,
+and from 512 tokens on, W8A8 reaches at least 85 % of
+CUTLASS and W4A4 at least 88 % of Humming. From 256
+tokens on, even Marlin is at most 1.16 times as fast as BF16,
+whereas our W4A4 and W8A8 kernels are 2.8 to 6.2 and 1.3
+to 2.3 times as fast as BF16. Our A16 kernels fall behind
+Marlin there, because the stored layout is ordered for W4A4
+and they have to rearrange the weights. W4A16 reaches 82
+to 87 % of Marlin and W8A16 60 to 73 %. Weight packing
+happens before timing.
+1/128
+1/64
+1/32
+1/16
+1/8
+1/4
+1
+output/input tokens ρ = G/P
+40
+80
+120
+160
+output tokens/s
+(complete request)
+W8A8 and switch nearly overlap
+W4
+W8
+W4A4
+W4A16
+W8A8
+W8A16
+W4A4→W4A16
+W8A8→W8A16
+Marlin W4A16
+Stock W8A8
+Marlin W8A16
+Figure 3. Throughput of single requests from prefill-heavy to
+decode-heavy workloads. Output tokens per second of complete
+requests of Llama-3.1-8B-Instruct on an RTX 4090 over the ratio
+ρ = G/P of generated to prompt tokens, for the fixed modes, the
+two switches and the dedicated models. Medians of three sessions.
+6.2
+Serving with Continuous Batching
+Sec. 5.2 switches precision within single requests. Under
+continuous batching, the load decides which of the modes
+pays off, and the one resident checkpoint serves each of
+them without loading another model. Under load, vLLM
+batches the running requests continuously (Kwon et al.,
+2023). Each iteration is one forward pass of the model over
+a budget of at most 2048 tokens. It takes one decode token
+from every running request and fills the rest of the budget
+with prompt tokens of waiting requests, which it splits into
+chunks if a prompt does not fit. Prompt chunks of new
+requests and decode tokens of running ones therefore often
+share an iteration. We vary the maximum number of running
+requests, K.
+A precision switch therefore chooses its mode per iteration,
+
+
+NestMSQ: Nested Multi-State Quantization for Fast and Accurate LLM Prefill and Decoding
+0
+50
+100
+decode tokens
+with A16 (%)
+K = 16
+K = 32
+K = 128
+1/32
+1/8
+1/2
+2
+8
+output/input tokens ρ = G/P (P = 128)
+0.25
+0.50
+0.75
+1.00
+throughput rel.
+to fixed W4A4
+K = 32
+K = 16
+K = 32
+K = 128
+W4A4 →W4A16 switch
+fixed W4A16
+fixed W8A8
+Figure 4. The precision switch W4A4→W4A16 as the load grows.
+Batches of K requests with P = 128 prompt tokens and equal
+G start together, with K shown by shade, on an RTX 4090. Top,
+the A16 share of the switch. Bottom, throughput relative to fixed
+W4A4 at the same K and ρ, with fixed W4A16 and, at K = 32,
+fixed W8A8. Means of three sessions, fixed W4A16 one session.
+with a deliberately simple rule that needs neither the context
+length nor a cost model. An iteration that contains prompt
+tokens runs the prefill mode, so that the prompt is always
+read in the precision on which the accuracy on long input
+depends (Sec. 5.2). Decode tokens in such an iteration run
+in the prefill mode as well. A decode-only iteration holds
+one token per running request. It runs the decode weights
+with 16-bit activations if it holds at most 32 tokens and with
+low-bit activations otherwise. With few tokens, loading the
+weights limits its speed, and 16-bit activations cost almost
+nothing. With many tokens, the arithmetic limits it, and low-
+bit activations pay off. We locate this boundary by timing
+decoding iterations of the full model in every precision
+mode. Up to 32 tokens, an A16 iteration costs at most
+5 % more than a WxAx iteration at every measured context.
+Beyond, the WxAx modes are faster by an amount that
+depends on the context. The 32 tokens are a conservative
+threshold, not a general crossover.
+How much of the decoding runs with 16-bit activations
+therefore depends on the load. We call the fraction of decode
+tokens that a switch computes with 16-bit activations its
+A16 share. Our rule lowers it below 100 % whenever decode
+tokens share an iteration with prompt tokens or more than 32
+requests decode at once. Figures 3 and 4 measure the speed
+in controlled runs with fixed prompt and output lengths,
+first for single requests and then under load. Figure 5 and
+Table 4 measure the accuracy in natural runs on the tasks of
+Sec. 5.2.
+Single requests.
+For single requests, a switch is at most
+0.6 % slower than either of its two fixed modes, from prefill-
+heavy to decode-heavy requests. Figure 3 measures the
+switches of Sec. 5.2 end to end over the phase mix of single
+requests, against the ratio ρ = G/P of generated to prompt
+tokens, from prefill-heavy requests at ρ = 1/128 to decode-
+heavy ones at ρ = 1. At W4, the W4A4→W4A16 switch
+runs each phase in its faster mode and is at least as fast
+as both fixed modes in all 28 measured combinations of
+P and ρ. At W8, fixed W8A8 is as fast as fixed W8A16
+for decode-heavy requests, so the W8A8→W8A16 switch
+decodes with 16-bit activations at the speed of fixed W8A8.
+At the decode-heavy end, the dedicated W4A16 and W8A16
+models are up to 4.6 % faster than the best mode or switch
+of the shared checkpoint with the same weights, because
+Marlin reads their weights in its native layout, while our
+layout favors W4A4 (Sec. 6.1).
+Speed under load.
+Figure 4 serves batches of K = 16, 32
+and 128 requests with prompts of P = 128 tokens over the
+ratio ρ = G/P from 1/32 to 8. Its top panel shows the A16
+share, and its bottom panel the throughput relative to fixed
+W4A4. At low load, almost all decode tokens run with A16,
+and the share falls for short outputs and when more than 32
+requests decode at once. The switch nevertheless keeps 0.96
+to 1.05 times the throughput of fixed W4A4 at every load,
+so the decode tokens it computes with 16-bit activations
+come at almost no cost in speed. Fixed W4A16 with our
+kernels instead reaches at most 63 % of the throughput of
+fixed W4A4 at K = 128.
+Accuracy under load.
+A lower A16 share costs no speed,
+but it lowers the accuracy that the switch recovers. Figure 5
+plots, for each task and load, how much of the W4A4 ac-
+curacy gap to W4A16 the W4 switch recovers, against its
+A16 share. On MATH-500, the recovery grows almost in
+proportion to the share. On GSM8K it reaches about half of
+it, and on long input it stays near zero, as for single requests.
+In the natural runs of Table 4, new requests keep arriving,
+and their prompts share iterations with the decoding of the
+others. Table 4 gives the resulting A16 shares.
+Reading with 8 bits under load.
+Where decoding with
+16-bit activations recovers little, reading the prompt with
+the 8-bit weights keeps the accuracy. Table 4 gives accuracy
+and speed of every fixed mode and precision switch under
+load, at one load per task. On long input, W4A4→W4A16
+stays 4.1 points below BF16, because decoding with 16-bit
+activations cannot repair the errors made while W4A4 reads
+the prompt. The precision switch W8A8→W4A16 instead
+reads the prompt in W8A8 and decodes in W4A16. It is 0.5
+points above BF16 on long input at 1.72 times its speed and
+stays within 2.1 points of BF16 on all three tasks at 1.72
+to 2.36 times its speed. At the same loads, it reaches 1.02
+to 1.64 times the output throughput of the dedicated GPTQ
+W4A16 model and scores 1.1 to 3.0 points higher, but none
+of these accuracy differences is statistically significant at the
+5 % level (paired bootstrap over requests). The dedicated
+
+
+NestMSQ: Nested Multi-State Quantization for Fast and Accurate LLM Prefill and Decoding
+Table 4. The same precision switches with K concurrent requests
+per task. The BF16 row gives the reference score (%) at the same
+load. All other rows give the change in points (∆) and the speedup
+in output throughput relative to it. The GPTQ rows are dedicated
+models, quantized separately with GPTQ, one per precision. A
+switch X→Y prefills in mode X and decodes in mode Y. With the
+per-iteration rule of Sec. 6.2, the switches decode 98 to 99 % of
+their tokens with 16-bit activations on MATH-500, 74 to 77 % on
+GSM8K and 38 to 45 % on long input. Every cell comes from one
+run.
+MATH-500, K = 8 GSM8K, K = 32 Long input, K = 6
+Mode
+∆
+speed
+∆
+speed
+∆
+speed
+BF16 (%)
+45.8
+1.00
+85.7
+1.00
+62.7
+1.00
+W4A4
+−18.4
+2.38 −15.1
+2.24 −4.0
+2.61
+W4A16
+−5.6
+2.15
+−2.8
+1.02 −0.4
+0.89
+W8A8
++4.0
+1.61
+−0.2
+1.56 +0.4
+1.71
+W8A16
++1.8
+1.45
+−0.3
+0.77 +0.2
+0.67
+GPTQ W4A16
+−4.8
+2.31
+−3.2
+1.23 −0.9
+1.05
+GPTQ W8A16
+−0.2
+1.57
+−0.3
+1.05 +0.6
+0.93
+W4A4→W4A16
+−7.6
+2.43 −10.1
+2.22 −4.1
+2.64
+W4A4→W8A16
+−7.8
+1.64 −10.0
+1.93 −4.8
+2.55
+W8A8→W4A16
+−1.8
+2.36
+−2.0
+1.72 +0.5
+1.72
+W8A8→W8A16
++1.2
+1.61
+−0.9
+1.53 +0.4
+1.71
+0
+25
+50
+75
+100
+A16 share of the switch (%)
+0
+50
+100
+recovered gap
+W4A4 to W4A16 (%)
+W4A16 level
+W4A4 level
+recovery = A16 share
+MATH-500
+GSM8K
+Long input
+single request
+K ≤32
+K > 32
+Figure 5. Accuracy
+recovered
+by
+the
+precision
+switch
+W4A4→W4A16
+against
+its
+A16
+share.
+Recovery
+is
+(switch −W4A4)/(W4A16 −W4A4), with all three scores from
+natural runs at the same task and K.
+model cannot prefill in W8A8, so serving this switch with
+dedicated models takes a W8A8 model next to it, whereas
+NestMSQ reads both from one INT8 checkpoint.
+Scope.
+The threshold of 32 tokens comes from the cost
+of a decoding iteration of Llama-3.1-8B-Instruct with our
+kernels on the RTX 4090 and has to be measured again
+for other GPUs, kernels and models. We keep the rule
+simple because it only has to show that one checkpoint can
+follow the phase and the load. Finer policies that choose
+the precision per layer, per token or over the course of
+decoding (Kwon et al., 2025; Wang et al., 2026; Chen et al.,
+2025a) could run on the same checkpoint.
+7
+DISCUSSION AND LIMITATIONS
+Scope.
+We demonstrate NestMSQ on two 8B models for
+accuracy and on Llama-3.1-8B-Instruct with one 24 GB
+RTX 4090 for speed, where decoding is limited by weight
+loading and the choice of activation precision matters most.
+With more memory, more requests run at once, so the A16
+share has to be measured again for each GPU and model.
+Number format and scales.
+We start with integer formats,
+because their bits nest cleanly. The 4-bit code is the upper
+half of the 8-bit code, and both share one scale per output
+channel that is applied once after integer accumulation. At-
+tention and the KV cache stay in 16 bits. Newer GPUs move
+their low-bit arithmetic to floating point. Hopper lists INT8
+and FP8 but no INT4 Tensor Core format (NVIDIA, 2026b),
+and Blackwell adds 4-bit floating point (NVIDIA, 2026a).
+Nesting floating-point formats is harder, because their low-
+order bits act on the value multiplicatively (Kleinegger et al.,
+2026), and nested floating-point formats (Lee et al., 2025)
+show one way. Group-wise scales also improve accuracy in
+W4A4 quantization (Ashkboos et al., 2024) but add work
+to the main loop of the integer matrix multiplication, which
+requires applying a scale for every group (Lin et al., 2025).
+The per-mode flows and working states carry over to both
+extensions, because they do not depend on the number for-
+mat.
+Policy and calibration cost.
+The checkpoint provides the
+choices, and Secs. 5.2 and 6 measure what each is worth.
+Which choice to make for a request depends on its task and
+on what the deployment optimizes. A policy that chooses
+per request, or per token as for WxA16 models (Wang
+et al., 2026), can build on these measurements. Four cali-
+bration flows take 3 h 8 min for Llama-3.1-8B-Instruct on
+one RTX 4090, against 2 h 34 min for one shared flow. This
+cost is paid once per model, and the per-mode working
+states need one copy of the current layer per mode during
+calibration. Neither adds to the stored checkpoint or to the
+inference latency.
+8
+CONCLUSION
+We presented NestMSQ, which shares the deployed nested
+code across the four modes W4A4, W8A8, W4A16 and
+W8A16 but keeps a calibration flow and a working state
+per mode during PTQ. The resulting INT8 checkpoint loses
+at most 1.3 points of average accuracy against dedicated
+models in every mode and runs all four modes directly
+from its stored code. Their speed differences persist from
+single requests to continuous batching, so one checkpoint
+can prefill and decode a request in different modes. Reading
+the input with the 8-bit weights and generating with the 4-bit
+weights stays within 2.6 points of BF16 for single requests
+
+
+NestMSQ: Nested Multi-State Quantization for Fast and Accurate LLM Prefill and Decoding
+and within 2.1 points under load, at 1.72 to 2.61 times the
+output throughput of BF16. Choosing among the modes for
+a given workload remains a separate policy problem.
+ACKNOWLEDGEMENTS
+This work has received funding from the German Federal
+Ministry of Research, Technology and Space (BMFTR) in
+the course of the 6GEM+ transfer hub under grant number
+16KIS2412. It has also been funded by the BMFTR and
+the state of North Rhine-Westphalia as part of the Lamarr
+Institute for Machine Learning and Artificial Intelligence.
+REFERENCES
+Ant Group and the vLLM community. Humming: A JIT-
+compiled GEMM kernel library for quantized inference.
+https://github.com/vllm-project/hummi
+ng, 2026. Release v0.1.12.
+Ashkboos, S., Mohtashami, A., Croci, M. L., Li, B.,
+Cameron, P., Jaggi, M., Alistarh, D., Hoefler, T., and
+Hensman, J. QuaRot: Outlier-free 4-bit inference in ro-
+tated LLMs. In The Thirty-eighth Annual Conference
+on Neural Information Processing Systems, 2024. URL
+https://openreview.net/forum?id=dfqs
+W38v1X.
+Bai, Y., Lv, X., Zhang, J., Lyu, H., Tang, J., Huang, Z., Du,
+Z., Liu, X., Zeng, A., Hou, L., Dong, Y., Tang, J., and Li,
+J. LongBench: A bilingual, multitask benchmark for long
+context understanding. In Ku, L.-W., Martins, A., and
+Srikumar, V. (eds.), Proceedings of the 62nd Annual Meet-
+ing of the Association for Computational Linguistics (Vol-
+ume 1: Long Papers), pp. 3119–3137, Bangkok, Thailand,
+August 2024. Association for Computational Linguistics.
+doi: 10.18653/v1/2024.acl-long.172. URL https:
+//aclanthology.org/2024.acl-long.172/.
+Bisk, Y., Zellers, R., Le Bras, R., Gao, J., and Choi, Y. PIQA:
+Reasoning about physical commonsense in natural lan-
+guage. Proceedings of the AAAI Conference on Artificial
+Intelligence, 34(05):7432–7439, April 2020. ISSN 2159-
+5399. doi: 10.1609/aaai.v34i05.6239. URL http:
+//dx.doi.org/10.1609/aaai.v34i05.6239.
+Chen, H. M., Tan, F., Kouris, A., Lee, R., Fan, H., and
+Venieris, S. Progressive mixed-precision decoding for
+efficient LLM inference. In The Thirteenth International
+Conference on Learning Representations, 2025a. URL
+https://openreview.net/forum?id=OVxm
+pus9NA.
+Chen, M., Shao, W., Xu, P., Wang, J., Gao, P., Zhang, K.,
+and Luo, P. EfficientQAT: Efficient quantization-aware
+training for large language models. In Che, W., Nabende,
+J., Shutova, E., and Pilehvar, M. T. (eds.), Proceed-
+ings of the 63rd Annual Meeting of the Association for
+Computational Linguistics (Volume 1: Long Papers), pp.
+10081–10100, Vienna, Austria, July 2025b. Association
+for Computational Linguistics. ISBN 979-8-89176-251-
+0. doi: 10.18653/v1/2025.acl-long.498. URL https:
+//aclanthology.org/2025.acl-long.498/.
+Clark, P., Cowhey, I., Etzioni, O., Khot, T., Sabharwal,
+A., Schoenick, C., and Tafjord, O.
+Think you have
+solved question answering?
+Try ARC, the AI2 Rea-
+soning Challenge. arXiv:1803.05457v1, 2018. URL
+https://arxiv.org/abs/1803.05457.
+Cobbe, K., Kosaraju, V., Bavarian, M., Chen, M., Jun, H.,
+Kaiser, L., Plappert, M., Tworek, J., Hilton, J., Nakano,
+R., Hesse, C., and Schulman, J. Training verifiers to
+solve math word problems. CoRR, abs/2110.14168, 2021.
+doi: 10.48550/ARXIV.2110.14168. URL https:
+//doi.org/10.48550/arXiv.2110.14168.
+Dettmers, T., Lewis, M., Belkada, Y., and Zettlemoyer,
+L. GPT3.int8(): 8-bit matrix multiplication for trans-
+formers at scale. In Koyejo, S., Mohamed, S., Agarwal,
+A., Belgrave, D., Cho, K., and Oh, A. (eds.), Advances
+in Neural Information Processing Systems, volume 35,
+pp. 30318–30332. Curran Associates, Inc., 2022. doi:
+10.52202/068431-2198. URL https://proceedi
+ngs.neurips.cc/paper_files/paper/202
+2/file/c3ba4962c05c49636d4c6206a97e9
+c8a-Paper-Conference.pdf.
+Frantar, E., Ashkboos, S., Hoefler, T., and Alistarh, D.
+GPTQ: Accurate post-training quantization for generative
+pre-trained transformers. In The Eleventh International
+Conference on Learning Representations, 2023. URL
+https://openreview.net/forum?id=tcbB
+PnfwxS.
+Frantar, E., Castro, R. L., Chen, J., Hoefler, T., and Alistarh,
+D. MARLIN: Mixed-precision auto-regressive parallel
+inference on large language models. In Proceedings of the
+30th ACM SIGPLAN Annual Symposium on Principles
+and Practice of Parallel Programming, PPoPP ’25, pp.
+239–251. ACM, February 2025. doi: 10.1145/3710848.
+3710871. URL http://dx.doi.org/10.1145/3
+710848.3710871.
+Gao, L., Tow, J., Abbasi, B., Biderman, S., Black, S., DiPofi,
+A., Foster, C., Golding, L., Hsu, J., Le Noac’h, A., Li,
+H., McDonell, K., Muennighoff, N., Ociepa, C., Phang,
+J., Reynolds, L., Schoelkopf, H., Skowron, A., Sutawika,
+L., Tang, E., Thite, A., Wang, B., Wang, K., and Zou,
+A. A framework for few-shot language model evaluation,
+December 2023. URL https://zenodo.org/rec
+ords/10256836.
+
+
+NestMSQ: Nested Multi-State Quantization for Fast and Accurate LLM Prefill and Decoding
+Grattafiori, A., Dubey, A., Jauhri, A., Pandey, A., Kadian,
+A., Al-Dahle, A., Letman, A., Mathur, A., Schelten, A.,
+Vaughan, A., et al. The Llama 3 herd of models, 2024.
+URL https://arxiv.org/abs/2407.21783.
+Hendrycks, D., Burns, C., Basart, S., Zou, A., Mazeika, M.,
+Song, D., and Steinhardt, J. Measuring massive multitask
+language understanding. In International Conference on
+Learning Representations, 2021a. URL https://op
+enreview.net/forum?id=d7KBjmI3GmQ.
+Hendrycks, D., Burns, C., Kadavath, S., Arora, A., Basart,
+S., Tang, E., Song, D., and Steinhardt, J. Measuring
+mathematical problem solving with the MATH dataset,
+2021b. URL https://arxiv.org/abs/2103.0
+3874.
+Kim, J., Lee, H., Shin, S., Kim, H., Lee, D., and Kim, S.
+DPA-MoE: A runtime precision control framework for
+MoE inference. In Lee, H.-Y., Dev, S., Li, J., and Elliott,
+D. (eds.), Findings of the Association for Computational
+Linguistics: EMNLP 2026, pp. 22761–22778, Budapest,
+Hungary, October 2026. Association for Computational
+Linguistics. ISBN 979-8-89176-462-0. doi: 10.18653/2
+026.findings-emnlp.1076. URL https://aclantho
+logy.org/2026.findings-emnlp.1076/.
+Kim, S., Hooper, C. R. C., Gholami, A., Dong, Z., Li, X.,
+Shen, S., Mahoney, M. W., and Keutzer, K. SqueezeLLM:
+Dense-and-sparse quantization. In Salakhutdinov, R.,
+Kolter, Z., Heller, K., Weller, A., Oliver, N., Scarlett,
+J., and Berkenkamp, F. (eds.), Proceedings of the 41st
+International Conference on Machine Learning, volume
+235 of Proceedings of Machine Learning Research, pp.
+23901–23923. PMLR, 21–27 Jul 2024. URL https:
+//proceedings.mlr.press/v235/kim24f.
+html.
+Kleinegger, M., Crnˇcevi´c, E., and Alistarh, D. MatGPTQ:
+Efficient and accurate inference over nested quantized
+models, 2026. URL https://arxiv.org/abs/26
+02.03537.
+Kwon, S., Seo, S. H., Lee, J. W., and Park, Y. DP-LLM:
+Runtime model adaptation with dynamic layer-wise preci-
+sion assignment. In The Thirty-ninth Annual Conference
+on Neural Information Processing Systems, 2025. URL
+https://openreview.net/forum?id=ppKD
+Xf55lY.
+Kwon, W., Li, Z., Zhuang, S., Sheng, Y., Zheng, L., Yu,
+C. H., Gonzalez, J., Zhang, H., and Stoica, I. Efficient
+memory management for large language model serving
+with PagedAttention. In Proceedings of the 29th Sym-
+posium on Operating Systems Principles, SOSP ’23, pp.
+611–626. ACM, October 2023. doi: 10.1145/3600006.
+3613165. URL http://dx.doi.org/10.1145/3
+600006.3613165.
+Lee, H., Kwon, O., Park, Y., and Lee, J. W. NestedFP: High-
+performance, memory-efficient dual-precision floating
+point support for LLMs. In Belgrave, D., Zhang, C., Lin,
+H., Pascanu, R., Koniusz, P., Ghassemi, M., and Chen,
+N. (eds.), Advances in Neural Information Processing
+Systems, volume 38, Main Conference, pp. 46409–46431.
+Curran Associates, Inc., 2025. doi: 10.52202/085713-1
+545. URL https://proceedings.neurips.cc
+/paper_files/paper/2025/file/42215a7
+453772c9cd277c7e75a2b2387-Paper-Confe
+rence.pdf.
+Li, Y., Yin, R., Lee, D., Xiao, S., and Panda, P. GPTAQ:
+Efficient finetuning-free quantization for asymmetric cal-
+ibration. In Singh, A., Fazel, M., Hsu, D., Lacoste-Julien,
+S., Berkenkamp, F., Maharaj, T., Wagstaff, K., and Zhu, J.
+(eds.), Proceedings of the 42nd International Conference
+on Machine Learning, volume 267 of Proceedings of
+Machine Learning Research, pp. 36690–36706. PMLR,
+13–19 Jul 2025. URL https://proceedings.ml
+r.press/v267/li25dn.html.
+Lightman, H., Kosaraju, V., Burda, Y., Edwards, H., Baker,
+B., Lee, T., Leike, J., Schulman, J., Sutskever, I., and
+Cobbe, K. Let’s verify step by step, 2023. URL https:
+//arxiv.org/abs/2305.20050.
+Lin, J., Tang, J., Tang, H., Yang, S., Chen, W.-M., Wang,
+W.-C., Xiao, G., Dang, X., Gan, C., and Han, S. AWQ:
+Activation-aware weight quantization for on-device LLM
+compression and acceleration. In Gibbons, P., Pekhi-
+menko, G., and Sa, C. D. (eds.), Proceedings of Machine
+Learning and Systems, volume 6, pp. 87–100, 2024. URL
+https://proceedings.mlsys.org/paper_
+files/paper/2024/file/42a452cbafa9dd
+64e9ba4aa95cc1ef21-Paper-Conference.
+pdf.
+Lin, Y., Tang, H., Yang, S., Zhang, Z., Xiao, G., Gan, C., and
+Han, S. QServe: W4A8KV4 quantization and system co-
+design for efficient LLM serving. In Zaharia, M., Joshi,
+G., and Lin, Y. (eds.), Proceedings of Machine Learning
+and Systems, volume 7. MLSys, 2025. URL https:
+//proceedings.mlsys.org/paper_files/
+paper/2025/file/fbe2b2f74a2ece8070d8
+fb073717bda6-Paper-Conference.pdf.
+Liu, F., Wang, Z., Xia, J., Zhao, J., Zhao, S., Li, J., Liu, J.,
+Jiang, L., and Guan, H. FlexQuant: A flexible and effi-
+cient dynamic precision switching framework for LLM
+quantization. In Christodoulopoulos, C., Chakraborty, T.,
+Rose, C., and Peng, V. (eds.), Findings of the Association
+for Computational Linguistics: EMNLP 2025, pp. 4152–
+4161, Suzhou, China, November 2025a. Association for
+
+
+NestMSQ: Nested Multi-State Quantization for Fast and Accurate LLM Prefill and Decoding
+Computational Linguistics. ISBN 979-8-89176-335-7.
+doi: 10.18653/v1/2025.findings-emnlp.221. URL
+https://aclanthology.org/2025.findin
+gs-emnlp.221/.
+Liu, Z., Oguz, B., Zhao, C., Chang, E., Stock, P., Mehdad,
+Y., Shi, Y., Krishnamoorthi, R., and Chandra, V. LLM-
+QAT: Data-free quantization aware training for large lan-
+guage models. In Ku, L.-W., Martins, A., and Srikumar,
+V. (eds.), Findings of the Association for Computational
+Linguistics: ACL 2024, pp. 467–484, Bangkok, Thailand,
+August 2024. Association for Computational Linguis-
+tics. doi: 10.18653/v1/2024.findings-acl.26. URL
+https://aclanthology.org/2024.findin
+gs-acl.26/.
+Liu, Z., Zhao, C., Fedorov, I., Soran, B., Choudhary, D., Kr-
+ishnamoorthi, R., Chandra, V., Tian, Y., and Blankevoort,
+T. SpinQuant: LLM quantization with learned rotations.
+In The Thirteenth International Conference on Learning
+Representations, 2025b. URL https://openrevi
+ew.net/forum?id=ogO6DGE6FZ.
+Luo, Y., Dong, B., Cheng, W., and Shen, H. Recurrent
+residual quantization: A progressive multi-precision rep-
+resentation for LLMs, 2026. URL https://arxiv.
+org/abs/2608.04048.
+Nair, P. A., Datta, P., Dean, J., Jain, P., and Kusupati,
+A. Matryoshka quantization. In Singh, A., Fazel, M.,
+Hsu, D., Lacoste-Julien, S., Berkenkamp, F., Maharaj,
+T., Wagstaff, K., and Zhu, J. (eds.), Proceedings of the
+42nd International Conference on Machine Learning,
+volume 267 of Proceedings of Machine Learning Re-
+search, pp. 45484–45506. PMLR, 13–19 Jul 2025. URL
+https://proceedings.mlr.press/v267/n
+air25a.html.
+Nguyen, X. T., Pham, T. S., Chu, T. D., Jung, W., and Dao,
+T. T. DPS: Dual-mode precision LLM serving with semi-
+unified memory, 2026. URL https://arxiv.org/
+abs/2609.34380.
+NVIDIA. NVIDIA Ada GPU Architecture. Whitepaper,
+version 2.02, 2023. URL https://images.nvidi
+a.com/aem-dam/Solutions/geforce/ada/n
+vidia-ada-gpu-architecture.pdf.
+NVIDIA. NVIDIA GB200 NVL72. https://www.nv
+idia.com/en-us/data-center/gb200-nvl
+72/, 2026a. Product page, accessed 2026-11-19.
+NVIDIA. NVIDIA H100 Tensor Core GPU. https://ww
+w.nvidia.com/en-us/data-center/h100/,
+2026b. Product page, accessed 2026-11-19.
+Oberl¨ander, J., Finkbeiner, J., Sch¨ofmann, C. M., and Neftci,
+E. GRINQH: Graded input-based quantization hierarchy
+for efficient LLM generation, 2026. URL https://ar
+xiv.org/abs/2606.23419.
+Panferov, A., Kleinegger, M., Priyadarshi, S., Blankevoort,
+T., and Alistarh, D. Disaggregated quantization: Spe-
+cializing LLM prefill and decode, 2026. URL https:
+//arxiv.org/abs/2609.26333.
+Park, G., Bae, J., Kwon, B., Kim, B., Kwon, S. J., and Lee,
+D. AnyBCQ: Hardware efficient flexible binary-coded
+quantization for multi-precision LLMs. In The Fourteenth
+International Conference on Learning Representations,
+2026. URL https://openreview.net/forum
+?id=XPIEkFdEDi.
+Park, Y., Hyun, J., Cho, S., Sim, B., and Lee, J. W.
+Any-Precision LLM: Low-cost deployment of multiple,
+different-sized LLMs. In Proceedings of the 41st Interna-
+tional Conference on Machine Learning, 2024.
+Penedo, G., Kydl´ıˇcek, H., Ben Allal, L., Lozhkov, A.,
+Mitchell, M., Raffel, C., Von Werra, L., and Wolf, T.
+The FineWeb datasets: Decanting the web for the finest
+text data at scale. In Globerson, A., Mackey, L., Bel-
+grave, D., Fan, A., Paquet, U., Tomczak, J., and Zhang,
+C. (eds.), Advances in Neural Information Processing
+Systems, volume 37, pp. 30811–30849. Curran Asso-
+ciates, Inc., 2024. doi: 10.52202/079017-0970. URL
+https://proceedings.neurips.cc/paper
+_files/paper/2024/file/370df50ccfdf8
+bde18f8f9c2d9151bda-Paper-Datasets_an
+d_Benchmarks_Track.pdf.
+Pope, R., Douglas, S., Chowdhery, A., Devlin, J., Bradbury,
+J., Levskaya, A., Heek, J., Xiao, K., Agrawal, S., and
+Dean, J. Efficiently scaling transformer inference. In
+Song, D., Carbin, M., and Chen, T. (eds.), Proceedings of
+Machine Learning and Systems, volume 5, pp. 606–624.
+Curran, 2023. URL https://proceedings.mlsy
+s.org/paper_files/paper/2023/file/c4
+be71ab8d24cdfb45e3d06dbfca2780-Paper
+-mlsys2023.pdf.
+Red Hat AI and vLLM Project. LLM Compressor, 2024.
+URL https://github.com/vllm-project/l
+lm-compressor.
+Sakaguchi, K., Le Bras, R., Bhagavatula, C., and Choi, Y.
+WinoGrande: An adversarial Winograd schema challenge
+at scale. Proceedings of the AAAI Conference on Artificial
+Intelligence, 34(05):8732–8740, April 2020. ISSN 2159-
+5399. doi: 10.1609/aaai.v34i05.6399. URL http:
+//dx.doi.org/10.1609/aaai.v34i05.6399.
+
+
+NestMSQ: Nested Multi-State Quantization for Fast and Accurate LLM Prefill and Decoding
+Shao, W., Chen, M., Zhang, Z., Xu, P., Zhao, L., Li, Z.,
+Zhang, K., Gao, P., Qiao, Y., and Luo, P. OmniQuant:
+Omnidirectionally calibrated quantization for large lan-
+guage models.
+In The Twelfth International Confer-
+ence on Learning Representations, 2024. URL https:
+//openreview.net/forum?id=8Wuvhh0LYW.
+Tseng, A., Chee, J., Sun, Q., Kuleshov, V., and De Sa, C.
+QuIP#: Even better LLM quantization with Hadamard
+incoherence and lattice codebooks. In Salakhutdinov, R.,
+Kolter, Z., Heller, K., Weller, A., Oliver, N., Scarlett,
+J., and Berkenkamp, F. (eds.), Proceedings of the 41st
+International Conference on Machine Learning, volume
+235 of Proceedings of Machine Learning Research, pp.
+48630–48656. PMLR, 21–27 Jul 2024. URL https:
+//proceedings.mlr.press/v235/tseng24a.
+html.
+Wang, D., Kim, J., Han, S., Gudovskiy, D., Nakata, Y.,
+Okuno, T., Peong, K., Jeon, K. E., Ko, J. H., Chen, Y., and
+Yang, H. MoBiQuant: Mixture-of-bits quantization for
+token-adaptive Any-Precision LLM, 2026. URL https:
+//arxiv.org/abs/2602.20191.
+Wei, Z., Guo, M., Yuan, Y., Lim, J. B., Pan, B., and Mi,
+M. B. StagQ: Constraint-driven multi-precision weight
+quantization for LLMs, 2026. URL https://arxiv.
+org/abs/2610.05977.
+Xiao, G., Lin, J., Seznec, M., Wu, H., Demouth, J., and Han,
+S. SmoothQuant: Accurate and efficient post-training
+quantization for large language models. In Proceedings of
+the 40th International Conference on Machine Learning,
+2023.
+Xie, J., Ding, C., Li, X., Ren, S., Li, Y., and Lu, Z.
+NestQuant: Post-training integer-nesting quantization for
+on-device DNN. IEEE Transactions on Mobile Comput-
+ing, 24(11):12088–12102, November 2025. ISSN 2161-
+9875. doi: 10.1109/tmc.2025.3582583. URL http:
+//dx.doi.org/10.1109/TMC.2025.3582583.
+Xu, K., Wang, Y., Li, Z., Cui, H., Hu, J., and Zhang, X.
+QuEPT: Quantized elastic precision transformers with
+one-shot calibration for multi-bit switching. Proceedings
+of the AAAI Conference on Artificial Intelligence, 40(32):
+27287–27295, March 2026a.
+ISSN 2159-5399.
+doi:
+10.1609/aaai.v40i32.39945. URL http://dx.doi.o
+rg/10.1609/aaai.v40i32.39945.
+Xu, Z., Sharify, S., and Mostafa, H.
+MF-QAT: Multi-
+format quantization-aware training for elastic inference.
+In Zhang, Y., Xu, R., Purwarianti, A., Rong, T., and
+Suzuki, J. (eds.), Findings of the Association for Com-
+putational Linguistics: IJCNLP-AACL 2026, pp. 2168–
+2188, Hengqin, China, November 2026b. Association
+for Computational Linguistics. ISBN 979-8-89176-444-
+6.
+doi: 10.18653/2026.findings-aacl.110.
+URL
+https://aclanthology.org/2026.findin
+gs-aacl.110/.
+Yang, A., Li, A., Yang, B., Zhang, B., Hui, B., Zheng, B.,
+Yu, B., Gao, C., Huang, C., Lv, C., et al. Qwen3 technical
+report, 2025. URL https://arxiv.org/abs/25
+05.09388.
+Yang, C., Cheng, N., Akbari, A., Tan, Q., Zhu, Q., Zhang, C.,
+Yang, C., Wang, Y., Niu, W., Wang, J., Lu, J., and Yuan,
+G. BitNest: Bit-nested speculative decoding for memory-
+efficient LLM inference acceleration, 2026. URL http
+s://arxiv.org/abs/2610.02800.
+Yu, H., Li, H., Shi, H., Huang, T. S., and Hua, G. Any-
+Precision deep neural networks.
+Proceedings of the
+AAAI Conference on Artificial Intelligence, 35(12):10763–
+10771, May 2021. doi: 10.1609/aaai.v35i12.17286. URL
+https://ojs.aaai.org/index.php/AAAI/
+article/view/17286.
+Zellers, R., Holtzman, A., Bisk, Y., Farhadi, A., and Choi,
+Y. HellaSwag: Can a machine really finish your sen-
+tence?
+In Korhonen, A., Traum, D., and M`arquez,
+L. (eds.), Proceedings of the 57th Annual Meeting of
+the Association for Computational Linguistics, pp. 4791–
+4800, Florence, Italy, July 2019. Association for Compu-
+tational Linguistics. doi: 10.18653/v1/P19-1472. URL
+https://aclanthology.org/P19-1472/.
+Zhao, J., Lu, W., Wang, S., Kong, L., and Wu, C. QSpec:
+Speculative decoding with complementary quantization
+schemes. In Christodoulopoulos, C., Chakraborty, T.,
+Rose, C., and Peng, V. (eds.), Proceedings of the 2025
+Conference on Empirical Methods in Natural Language
+Processing, pp. 4779–4795, Suzhou, China, November
+2025. Association for Computational Linguistics. ISBN
+979-8-89176-332-6. doi: 10.18653/v1/2025.emnlp-main.
+240. URL https://aclanthology.org/2025.
+emnlp-main.240/.
+Zhou, J., Lu, T., Mishra, S., Brahma, S., Basu, S., Luan, Y.,
+Zhou, D., and Hou, L. Instruction-following evaluation
+for large language models, 2023. URL https://ar
+xiv.org/abs/2311.07911.

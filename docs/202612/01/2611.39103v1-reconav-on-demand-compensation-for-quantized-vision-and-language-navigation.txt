@@ -1,0 +1,2144 @@
+ReCoNav: On-Demand Compensation for
+Quantized Vision-and-Language Navigation
+Ruizhe Xie1,*
+Hao Chen2,*
+Yichen Zhang2
+Yonggang Qi1,✉
+1Beijing University of Posts and Telecommunications
+2Tsinghua University
+*Equal contribution.
+✉Corresponding author.
+Abstract
+Deploying vision-and-language navigation (VLN) models
+on resource-constrained robots requires balancing infer-
+ence cost with navigation performance. Low-bit quantiza-
+tion reduces model storage, but numerical approximation
+can alter actions and subsequent trajectories. Low-rank
+residual compensation can restore model fidelity, yet apply-
+ing it at every decision incurs persistent computation. We
+observe that action disagreement between uncompensated
+and compensated predictions increases with action uncer-
+tainty across navigation backbones, motivating selective fi-
+delity recovery at the decision level. Based on this observa-
+tion, we introduce ReCoNav, a decision-aware fidelity re-
+covery framework for quantized VLN. ReCoNav augments
+a fixed low-bit backbone with activation-weighted low-rank
+corrections, allocating ranks across projections under a
+fixed storage budget. An uncertainty-guided controller re-
+computes uncertain action candidates with compensation
+before execution. When compensated predictions remain
+uncertain, a stateful continuation mechanism starts the next
+decision with compensation enabled, avoiding redundant
+uncompensated inference. Across five model configurations
+spanning diverse action interfaces, ReCoNav retains near-
+full-precision navigation success on R2R and RxR in closed-
+loop simulation. On StreamVLN, it approaches always-on
+compensation performance while compensating only 39.8%
+of decisions and reducing mean decision latency from 2.89
+to 2.59 s on an NVIDIA Jetson Orin NX 16GB. The complete
+quantized StreamVLN deployment reduces model storage
+from 14.96 to 5.58 GiB and achieves approximately 20×
+faster inference than its full-precision deployment baseline.
+ReCoNav also enables on-device inference of SimpleVLN-
+9B, which exceeds the device’s memory at full precision.
+Code is available at eatsolx.github.io/ReCoNav/.
+1. Introduction
+Vision-and-language navigation (VLN) requires embodied
+agents to make sequential decisions from visual observa-
+0
+20
+40
+35
+60
+85
+0.0
+0.1
+0.2
+0.3
+0.4
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+0.7
+0
+20
+40
+20
+40
+65
+0
+60
+10
+65
+StreamVLN
+Uni-NaVid
+R2R
+RxR
+Overall 11.0%
+Overall 12.8%
+Overall 40.3%
+Overall 30.9%
+0.0
+0.2
+0.4
+0.6
+0
+20
+40
+60
+LightNav
+Overall 20.2%
+0.15
+0.30
+0.45
+SimpleVLN 4B
+Overall 17.1%
+0.15
+0.30
+SimpleVLN 9B
+Overall 17.6%
+Action uncertainty (nats)
+Action disagreement (%)
+Action disagreement (%)
+Figure 1. Action disagreement increases with base uncertainty
+across five model configurations. Disagreement compares un-
+compensated and compensated predictions from the same deci-
+sion input. Dashed horizontal lines show the overall disagreement
+rates. Shading gives path-bootstrap 95% intervals. Sec. C details
+the interface-specific diagnostic.
+tions and language instructions while continuously interact-
+ing with their environments. Recent video-based navigation
+models, such as Uni-NaVid and StreamVLN, leverage large
+multimodal backbones to achieve strong navigation perfor-
+mance across diverse environments [15, 22]. However, re-
+peatedly executing these models within a closed-loop con-
+trol process imposes substantial memory and computational
+demands, making their deployment on resource-constrained
+robots challenging. Post-training quantization offers a prac-
+tical solution by reducing model storage and inference cost,
+but the resulting numerical approximation can alter action
+predictions and, consequently, the trajectories followed by
+navigation agents.
+Unlike conventional prediction tasks, the impact of nu-
+merical approximation in embodied navigation depends on
+the decisions it affects. A quantization-induced perturba-
+tion may leave the selected action unchanged, while another
+1
+arXiv:2611.39103v1  [cs.RO]  28 Nov 2026
+
+
+may alter the agent’s movement and the observations en-
+countered at subsequent steps. Consequently, minimizing
+numerical reconstruction error does not necessarily trans-
+late into preserving navigation behavior. Existing quanti-
+zation methods primarily focus on reducing weight or ac-
+tivation errors [4, 9, 16, 18], while low-rank residual re-
+construction further restores the outputs of quantized lay-
+ers [19, 20]. Although such compensation improves model
+fidelity, applying it uniformly throughout navigation in-
+curs additional computation at every decision, regardless of
+whether the correction is needed. This raises an important
+question: Can a quantized navigation model selectively re-
+cover its predictive fidelity at decisions sensitive to numer-
+ical approximation, rather than maintaining the same com-
+pensation cost throughout an entire trajectory?
+To identify decisions sensitive to residual compensation,
+we compare uncompensated and compensated predictions
+under identical observations, instructions, and interaction
+histories. Across navigation models with different action
+interfaces, disagreement becomes more frequent as the base
+model’s action uncertainty increases (Fig. 1). Action uncer-
+tainty, available directly from the base generation, thus pro-
+vides a practical signal for allocating compensation to de-
+cisions whose predicted actions are more likely to change.
+Whether these changes improve navigation is assessed sep-
+arately through closed-loop evaluation.
+Building on this insight, we introduce ReCoNav, a
+decision-aware fidelity recovery framework for quantized
+vision-and-language navigation.
+ReCoNav augments a
+fixed low-bit backbone with lightweight low-rank residual
+corrections and activates them on demand according to ac-
+tion uncertainty. To construct these corrections, we em-
+ploy activation-weighted residual reconstruction and allo-
+cate compensation ranks across projections under a fixed
+storage budget. During navigation, when compensation is
+disabled, the agent first generates an action candidate us-
+ing the quantized backbone. If its uncertainty exceeds a
+calibrated threshold, ReCoNav recomputes the candidate
+with residual compensation before execution. Beyond this
+per-decision correction, ReCoNav introduces a stateful con-
+tinuation mechanism: if the compensated prediction re-
+mains uncertain, the subsequent decision begins directly
+with compensation enabled, avoiding an unnecessary un-
+compensated generation. Together, these mechanisms en-
+able selective fidelity recovery while limiting the repeated
+inference cost of compensation.
+We evaluate ReCoNav on R2R and RxR [1, 8] in closed-
+loop simulation [7] across five model configurations, in-
+cluding video-based navigation models, image-grid action
+prediction, and text-based action generation. ReCoNav con-
+sistently achieves navigation success rates close to full-
+precision references while substantially reducing model
+storage.
+On StreamVLN and Uni-NaVid, uncertainty-
+guided scheduling approaches the performance of always-
+on compensation while applying corrections to fewer deci-
+sions. On an NVIDIA Jetson Orin NX 16GB, ReCoNav
+further reduces mean decision latency relative to always-on
+compensation on the same quantized backbone. The com-
+plete quantized StreamVLN deployment achieves approxi-
+mately 20× faster inference than its full-precision baseline,
+while ReCoNav also enables a 9B-parameter navigation
+model to operate within the device’s memory budget. These
+results demonstrate the practical value of allocating numer-
+ical compensation according to the evolving decisions of
+embodied agents.
+To this end, our main contributions can be summarized
+as follows: (i) We identify a consistent relationship between
+action uncertainty and disagreement between base and com-
+pensated predictions across different navigation backbones,
+motivating selective compensation at the decision level.
+(ii) We introduce ReCoNav, which integrates activation-
+weighted low-rank reconstruction with uncertainty-guided
+decision recomputation and temporal compensation con-
+tinuation to recover predictive fidelity while minimizing
+redundant computation.
+(iii) We demonstrate near-full-
+precision navigation performance across five model config-
+urations on R2R and RxR, alongside reduced memory re-
+quirements and inference latency on resource-constrained
+hardware.
+2. Related Work
+Vision-and-language navigation.
+R2R and RxR bench-
+mark an agent’s ability to follow natural-language instruc-
+tions in visually grounded environments [1, 8]. VLN-CE
+extends this task to continuous environments, where agents
+navigate by executing low-level actions [7].
+HAMT en-
+codes the history of panoramic observations, while DUET
+builds an online topological map to connect global plan-
+ning with local decisions [2, 3]. Among video-based mod-
+els, NaVid predicts actions directly from monocular video
+and language instructions, Uni-NaVid extends this formu-
+lation to multiple embodied tasks, and StreamVLN com-
+bines long-term context with recent frames for action gen-
+eration [15, 21, 22]. Navigation models also differ in how
+they represent actions: LightNav-0 predicts spatial points
+in the image, while SimpleVLN generates text commands
+that can be parsed into primitive actions [6, 14]. We evalu-
+ate ReCoNav primarily on Uni-NaVid and StreamVLN and
+use LightNav-0 and SimpleVLN to assess transfer across
+action interfaces.
+Post-training quantization and residual reconstruction.
+Post-training quantization uses calibration data to limit the
+error introduced by low-precision representations. GPTQ
+uses approximate second-order information to quantize
+2
+
+
+weights layer by layer, while AWQ uses activation statis-
+tics to rescale channels and protect salient weights [4, 9].
+OmniQuant learns weight clipping and equivalent transfor-
+mations through blockwise reconstruction [13]. To reduce
+the error that remains after quantization, LQER and QERA
+use activation statistics to construct low-rank corrections
+for layer outputs [19, 20]. Corrections can also adapt to
+the input: DecDEC retrieves residuals for salient channels
+during decoding, while SPEAR modulates low-rank correc-
+tions according to individual token representations [10, 11].
+ReCoNav controls residual compensation at the level of a
+complete navigation decision.
+Task-aware quantization for embodied control.
+Quan-
+tization methods for vision-language-action models account
+for how numerical errors affect control. QuantVLA iden-
+tifies sensitive operations in the diffusion action head and
+calibrates the scales of attention logits and residual up-
+dates [23]. QVLA allocates bit widths according to how
+quantizing individual channels changes the predicted ac-
+tion [17]. DyQ-VLA exploits the different ways transla-
+tion and rotation errors evolve during execution: it adjusts
+activation precision over time and compensates for accu-
+mulated rotation errors [24]. ReCoNav keeps the quantized
+backbone and low-rank correction factors fixed, and uses
+action uncertainty to control recomputation before execu-
+tion and compensation continuation at the next navigation
+decision.
+3. Method
+ReCoNav executes low-rank compensation on demand over
+a fixed quantized backbone. As outlined in Fig. 2, offline
+preparation consists of activation-weighted reconstruction
+with budgeted rank allocation (a) and threshold calibration
+from paired predictions (b). During navigation, the con-
+troller uses the resulting factors and threshold to schedule
+compensation (c).
+3.1. Quantized Backbone and Compensation
+At decision t, the agent receives xt = (It, q, ht), compris-
+ing visual observations It, a language instruction q, and the
+accepted interaction history ht. It generates an action seg-
+ment, executes it, and obtains new observations for the next
+decision.
+We quantize attention and feed-forward projections in
+the language backbone using packed low-bit formats in
+llama.cpp [5], retaining the original precision of the visual
+encoder, multimodal projector, token embeddings, and out-
+put head. The primary backbones use the IQ3 XS preset;
+model-specific formats and computation precision are spec-
+ified in Sec. A. Quantized weights remain fixed through-
+out navigation. Each quantized projection has its own low-
+rank compensation branch, and all branches share a switch
+g ∈{0, 1} within a generation.
+For projection m, let Wm be the original weight matrix
+and c
+Wm the matrix represented by the quantized weights
+after dequantization. We approximate the weight residual
+Rm = Wm −c
+Wm with two low-rank factors AmBT
+m, as
+illustrated in Fig. 2(a). Given input activations X, the pro-
+jection produces
+Y (g)
+m
+= Xc
+W T
+m + g(XBm)AT
+m.
+(1)
+Here, Wm ∈Rdout,m×din,m, Am ∈Rdout,m×rm, and Bm ∈
+Rdin,m×rm. We omit the unchanged bias. With g = 0, the
+layer executes the base quantized projection; with g = 1,
+two low-rank matrix multiplications add the residual cor-
+rection.
+3.2. Offline Reconstruction and Capacity Allocation
+We fit activation-weighted low-rank corrections [19, 20] us-
+ing input activations Xm recorded from the quantized back-
+bone on full-precision-driven training trajectories. Hold-
+ing these inputs fixed, we approximate the output residual
+XmRT
+m. For candidate rank r, the reconstruction error is
+Em(r) =
+XmRT
+m −(XmBm,r)AT
+m,r
+2
+F .
+(2)
+We obtain ordered factors from an activation-subspace de-
+composition and use their first r columns for candidate rank
+r. Errors are evaluated after conversion to deployment pre-
+cision.
+Let
+P
+denote
+eligible
+projections
+and
+Rm
+⊆
+{0, 16, 32, 64, 128} the ranks supported by projection m.
+With 16-bit factors, we allocate ranks under byte budget M:
+min
+{rm∈Rm}m∈P
+X
+m∈P
+Em(rm),
+s.t.
+X
+m∈P
+2rm(din,m + dout,m) ≤M,
+1
+|P|
+X
+m∈P
+rm ≤64.
+(3)
+The budget M equals the 16-bit factor storage of a uni-
+form rank-64 configuration; rank 0 disables a branch. We
+approximately solve this allocation using multiple-choice
+knapsack dynamic programming, tightening the byte bud-
+get when needed to satisfy the mean-rank cap.
+For each model configuration and dataset, we fit factors
+and allocate ranks using five training trajectories, and eval-
+uate reconstruction on three additional held-out training tra-
+jectories. Factors and ranks are frozen before unseen-split
+evaluation.
+The activation-collection protocol, factoriza-
+tion, and rank-allocation solver are detailed in Sec. B.
+3
+
+
+Instruction
+q
+Go to the goal
+Observations
+I𝒕
+Accepted history
+x𝒕
+Quantized backbone
+Ours
+Baseline
+Full-precision
+rollouts
+Quantized
+backbone
+···
+Ŵm
+···
+Xm
+Wm
+Ŵm
+Rm
+−
+Weight residual
+Per-projection fitting
+Bm,r
+Am,r
+T
+Low-rank
+correction
+RmT
+Target
+correction
+−
+Budgeted rank allocation
+Layer
+q
+k
+v
+o gate up down
+1
+0
+2
+0
+3
+0
+…
+… … … … … … …
+Selected
+factors
+(c) On-demand navigation
+Navigation example
+(a) Budgeted compensation
+Attention
+FFN
+Candidate segment
+OFF
+Draft
+Verify
+Continue
+Keep
+Regenerate
+ON
+Accepted actions
+OFF
+ON
+(b) Threshold calibration
+Compensation
+Uncertainty
+OFF
+u𝟎(t)
+ON
+u𝟏(t)
+Replay each threshold
+Compensation used
+ON
+ON
+ON
+OFF
+…
+OFF
+ON
+ON
+OFF
+…
+⋮
+⋮
+D𝑡
+…
+Actions differ
+Yes
+No
+F1 evaluation
+R2R F1
+RxR F1
+Best mean F1
+···
+···
+…
+Next decision t+1
+(t)
+⋯
+a1
+a2
+a3
+…
+Selected ranks
+ŴmT
+Bm
+AmT
+X
++
+Ym
+(g)
+Candidate errors
+Projection m
+Rank
+Error
+r1
+Em(r1)
+r2
+Em(r2)
+⋮
+⋮
+Across projections
+Decision recomputation
+ON
+=
+Bm Am
+Execute
+u𝟏(t)
+Generate
+Actions
+τ
+τ1
+τ2
+u𝟎≤τ
+u𝟎> τ
+≤τ
+> τ
+τ
+Figure 2. ReCoNav overview: (a) activation-weighted correction with budgeted ranks; (b) per-model threshold calibration from paired
+predictions; (c) shared-threshold control of recomputation and compensation continuation. Trajectories are schematic.
+3.3. Uncertainty-Guided Compensation
+Action uncertainty.
+The controller reads probability
+scores already available during action generation. For Uni-
+NaVid and StreamVLN, let A be the agent’s four action to-
+kens and J g
+t the valid scored positions under compensa-
+tion state g. At position j, the probability pg
+t,j of the gener-
+ated action is recomputed by a softmax over A. We define
+action-segment uncertainty as
+ug(t) = −
+1
+|J g
+t |
+X
+j∈J g
+t
+log pg
+t,j.
+(4)
+A larger value indicates lower confidence. Calibration and
+online execution use identical scoring rules, restricting un-
+certainty to the action-bearing content of each interface:
+discrete actions, spatial pointers, or parsed command fields
+(Sec. C).
+Uncertainty and action disagreement.
+We generate
+paired outputs without and with compensation from the
+same observations, instruction, and accepted history along
+training paths.
+These paired predictions provide the un-
+certainty scores and action-disagreement labels used for
+threshold calibration in Fig. 2(b).
+For the two discrete-
+action backbones, let ˜a(0)
+t
+and ˜a(1)
+t
+denote their ordered ac-
+tion prefixes. We define
+Dt = 1
+n
+˜a(0)
+t̸
+= ˜a(1)
+t
+o
+.
+(5)
+For the other interfaces, Dt compares spatial pointers or
+canonical primitive-action sequences. We evaluate naviga-
+tion outcomes separately in closed-loop rollouts.
+Current-decision
+recomputation.
+For
+the
+controller
+in Fig. 2(c), let st ∈{0, 1} denote the compensation state at
+the start of decision t, and gt the state used for its accepted
+action, with s1 = 0. With compensation off, the controller
+triggers a rerun only for a valid base score above threshold:
+gt =
+(
+1,
+st = 0, valid(u0(t)), u0(t) > τ,
+st,
+otherwise.
+(6)
+Each decision is rerun at most once, and only the accepted
+action is executed.
+For a compensated rerun, we restore the pre-decision
+language state and reuse visual features from the un-
+compensated pass, avoiding repeated visual encoding and
+visual-history updates. To accelerate the rerun, the compen-
+sated model verifies the uncompensated output tokens as a
+draft in batches, retains the matching prefix, and resumes
+autoregressive decoding at the first mismatch. Sec. D.2 de-
+scribes cache restoration and prefix verification.
+Continuation and exit.
+A valid compensated score con-
+trols continuation. If the score is unavailable, the controller
+retains the accepted state:
+st+1 =
+(
+1{u1(t) > τ},
+gt = 1, valid(u1(t)),
+gt,
+otherwise.
+(7)
+4
+
+
+Algorithm A1 gives the full control flow.
+Shared-threshold calibration.
+For each model configu-
+ration b, we replay the complete controller on paired train-
+ing records for each candidate threshold (Fig. 2(b)). We
+compute disagreement F1 using Dt = 1 as the positive la-
+bel and gt = 1 as the positive prediction, including reruns
+and decisions that start compensated. The shared threshold
+maximizes the mean score across datasets:
+τ ∗
+b = arg max
+τ∈Tb
+F R2R
+1,b (τ) + F RxR
+1,b (τ)
+2
+.
+(8)
+The selected τ ∗
+b is shared across R2R and RxR and governs
+both triggering and exit. Threshold candidates, paired roll-
+outs, and path-grouped cross-validation follow the protocol
+in Sec. C.4.
+4. Experiments
+4.1. Experimental Setup
+Navigation evaluation.
+We evaluate closed-loop naviga-
+tion on the unseen validation splits of R2R and RxR in
+VLN-CE [1, 7, 8], using English instructions. StreamVLN-
+7B [15] and Uni-NaVid-7B [22] are our primary back-
+bones; LightNav-0-4B [14] and SimpleVLN-4B/9B [6] ex-
+tend evaluation to spatial-pointer and text-command inter-
+faces. For each configuration, we compare full precision,
+GPTQ-W4A16 [4], AWQ-W4A16 [9], and ReCoNav on the
+unseen splits. Both 4-bit baselines use a group size of 128.
+ReCoNav uses Q3 K L for LightNav-0 and IQ3 XS other-
+wise. We report success rate (SR), success weighted by path
+length (SPL), and navigation error (NE) on both datasets,
+and oracle success (OS) on R2R.
+On-device inference.
+We evaluate navigation quality
+through closed-loop Habitat [12] rollouts on an NVIDIA
+A800 server and replay each deployment’s recorded deci-
+sion inputs on an NVIDIA Jetson Orin NX 16GB mounted
+on a Unitree Go2.
+Full-precision models use PyTorch,
+whereas ReCoNav integrates packed low-bit inference and
+residual compensation into llama.cpp [5]. GPTQ and AWQ
+use model-specific adaptations of their respective imple-
+mentations. Decision latency spans RGB availability to ac-
+tion output, including triggered reruns. Peak GPU memory
+is measured separately on an NVIDIA A800. Sec. A gives
+the timing protocols.
+4.2. Navigation Quality and Deployment
+Main navigation results.
+Across the two primary back-
+bones and both datasets, ReCoNav retains success rates
+within 0.44 percentage points of full precision while reduc-
+ing model storage by over 60% (Tab. 1). The complete low-
+bit deployments achieve 11.8–21.1× speedups in on-device
+decision inference over full precision. Across all five con-
+figurations, ReCoNav improves every reported navigation
+metric over GPTQ-W4A16 while retaining SR comparable
+to AWQ-W4A16. ReCoNav also achieves lower mean deci-
+sion latency than both four-bit baselines, with reductions of
+9.9–19.3% relative to AWQ on the two primary backbones.
+In Fig. 3 (top), ReCoNav reaches the goal where uncom-
+pensated IQ3 XS fails, with lower peak GPU memory and
+decision latency than full precision. Further examples in the
+bottom-left panel show ReCoNav successfully navigating
+episodes in which uncompensated quantization and GPTQ-
+W4A16 fail. For Uni-NaVid, Crashed indicates that GPTQ-
+W4A16 fails to produce a valid action in time. Sec. F ex-
+tends the trajectory analysis to all five configurations.
+Transfer across action interfaces.
+ReCoNav extends
+to spatial-pointer and text-command models, keeping SR
+within 0.60 percentage points of full precision on LightNav-
+0 and SimpleVLN-4B/9B across both datasets (Tab. 1).
+Both 4B configurations more than halve model storage
+while retaining latency close to full precision. Although
+LightNav-0 uses 0.23 GiB more storage than either four-
+bit baseline, it achieves a mean decision latency of 1.45 s,
+compared with 3.20 s for AWQ and 5.90 s for GPTQ.
+Larger-model deployment.
+ReCoNav fits SimpleVLN-
+9B within the memory budget of Jetson Orin NX 16GB,
+using 7.71 GiB of model storage and 17.16 s per decision
+(Tab. 1), compared with 22.20 s for AWQ and 34.15 s for
+GPTQ. Full precision exceeds device memory; its naviga-
+tion metrics come from server rollouts.
+4.3. Compensation Scheduling
+With IQ3 XS weights and correction factors fixed, Re-
+CoNav improves SR by 2.33–5.33 percentage points over
+uncompensated inference and remains within 0.09 points
+of always-on compensation across both backbones and
+datasets (Tab. 2 and Fig. 5, left panels). On mixed R2R/RxR
+StreamVLN episodes, ReCoNav compensates only 39.8%
+of decisions, reducing mean decision latency from 2.89 to
+2.59 s (10.4%) relative to always-on compensation (Tab. 3).
+Table 3.
+Compensation scheduling on Jetson Orin NX.
+StreamVLN is evaluated on mixed R2R/RxR episodes. Comp. and
+Rerun denote the fractions of decisions accepted with compensa-
+tion and requiring recomputation, respectively. Latency includes
+reruns.
+Policy
+Comp. (%) Rerun (%) ↓Latency (s/dec.) ↓
+No compensation
+0.0
+0.0
+2.48
+Every decision
+100.0
+0.0
+2.89
+Random selection
+39.8
+23.0
+2.67
+Dynamic (ours)
+39.8
+15.9
+2.59
+5
+
+
+Table 1. Navigation performance and deployment cost across five model configurations. Navigation metrics are measured on the R2R
+and RxR unseen validation splits; SR, SPL, and OS are percentages, and NE is in meters. Size denotes complete-model storage (GiB), and
+latency is measured in seconds per decision on Jetson Orin NX 16GB. Subscripts give absolute differences relative to ReCoNav within
+each model group: arrows indicate numerical direction and teal/red indicates better/worse performance. OOM denotes insufficient device
+memory. The GPTQ–ReCoNav latency comparison uses successful RxR tasks (Sec. A).
+Configuration
+R2R
+RxR
+Deployment
+SR ↑
+SPL ↑
+NE ↓
+OS ↑
+SR ↑
+SPL ↑
+NE ↓
+Size ↓
+Latency ↓
+StreamVLN-7B
+Full precision
+56.44↑0.11
+50.39↑0.25
+4.90↓0.05 63.64↑0.13
+54.57↑0.25
+45.52↑0.19
+5.65↓0.05 14.96↑9.38
+54.52↑51.93
+GPTQ-W4A16
+53.29↓3.04
+47.92↓2.22
+5.25↑0.30 60.96↓2.55
+51.19↓3.13
+44.19↓1.14
+6.16↑0.46
+6.03↑0.45
+9.31↑6.72
+AWQ-W4A16
+56.28↓0.05
+50.04↓0.10
+5.01↑0.06 63.50↓0.01
+54.24↓0.08
+44.97↓0.36
+5.48↓0.22
+6.05↑0.47
+3.21↑0.62
+ReCoNav (IQ3 XS)
+56.33
+50.14
+4.95
+63.51
+54.32
+45.33
+5.70
+5.58
+2.59
+Uni-NaVid-7B
+Full precision
+52.15↑0.44
+48.02↑0.41
+4.96↓0.05 57.43↑0.12
+52.32↑0.32
+42.63↑0.21
+5.67↓0.05 14.43↑9.33
+29.97↑27.42
+GPTQ-W4A16
+48.02↓3.69
+44.27↓3.34
+5.57↑0.56 53.67↓3.64
+45.95↓6.05
+38.74↓3.68
+7.13↑1.41
+5.57↑0.47
+5.81↑3.26
+AWQ-W4A16
+51.88↑0.17
+47.51↓0.10
+4.98↓0.03 57.10↓0.21
+52.04↑0.04
+42.40↓0.02
+5.73↑0.01
+5.57↑0.47
+2.83↑0.28
+ReCoNav (IQ3 XS)
+51.71
+47.61
+5.01
+57.31
+52.00
+42.42
+5.72
+5.10
+2.55
+LightNav-0-4B
+Full precision
+68.03↑0.60
+63.80↑0.04
+4.01↑0.02 70.42↑0.11
+71.14↑0.27
+63.11↑0.36
+3.87↓0.05
+8.29↑4.74
+1.53↑0.08
+GPTQ-W4A16
+64.49↓2.94
+60.35↓3.41
+4.20↑0.21 69.06↓1.25
+69.04↓1.83
+61.55↓1.20
+4.14↑0.22
+3.32↓0.23
+5.90↑4.45
+AWQ-W4A16
+67.10↓0.33
+63.45↓0.31
+4.02↑0.03 70.15↓0.16
+70.73↓0.14
+62.66↓0.09
+3.96↑0.04
+3.32↓0.23
+3.20↑1.75
+ReCoNav (Q3 K L)
+67.43
+63.76
+3.99
+70.31
+70.87
+62.75
+3.92
+3.55
+1.45
+SimpleVLN-4B
+Full precision
+76.27↑0.37
+72.00↓0.04
+2.79↓0.01 80.04↑0.11
+78.93↑0.41
+69.73↑0.37
+2.58↓0.02
+8.46↑4.98
+12.39↑0.16
+GPTQ-W4A16
+75.86↓0.04
+70.16↓1.88
+2.89↑0.09 78.96↓0.97
+75.22↓3.30
+67.00↓2.36
+2.92↑0.32
+3.57↑0.09
+20.38↑8.15
+AWQ-W4A16
+75.96↑0.06
+71.89↓0.15
+2.83↑0.03 79.99↑0.06
+78.50↓0.02
+69.49↑0.13
+2.62↑0.02
+3.57↑0.09
+14.34↑2.11
+ReCoNav (IQ3 XS)
+75.90
+72.04
+2.80
+79.93
+78.52
+69.36
+2.60
+3.48
+12.23
+SimpleVLN-9B
+Full precision
+76.67↑0.32
+72.62↑0.12
+2.60↓0.09 84.07↑0.33
+80.10↑0.27
+69.89↑0.42
+2.52↓0.06 17.53↑9.82
+OOM
+GPTQ-W4A16
+76.13↓0.22
+68.32↓4.18
+2.97↑0.28 80.59↓3.15
+76.18↓3.65
+67.53↓1.94
+2.83↑0.25
+8.06↑0.35
+34.15↑16.99
+AWQ-W4A16
+76.56↑0.21
+72.54↑0.04
+2.65↓0.04 83.90↑0.16
+79.86↑0.03
+69.53↑0.06
+2.60↑0.02
+8.06↑0.35
+22.20↑5.04
+ReCoNav (IQ3 XS)
+76.35
+72.50
+2.69
+83.74
+79.83
+69.47
+2.58
+7.71
+17.16
+Table 2. Effect of compensation scheduling on navigation performance. Comparisons on R2R and RxR unseen splits use fixed IQ3 XS
+weights and correction factors within each backbone–dataset pair.
+Backbone
+Compensation
+R2R unseen
+RxR unseen
+SR ↑
+SPL ↑
+NE ↓
+OS ↑
+SR ↑
+SPL ↑
+NE ↓
+Uni-NaVid
+No compensation
+46.38
+43.20
+5.60
+51.01
+46.91
+38.30
+7.35
+Every decision
+51.71
+47.68
+4.98
+57.37
+52.09
+42.49
+5.69
+Random selection
+50.03
+46.71
+5.32
+56.17
+51.13
+41.33
+6.02
+Dynamic (ours)
+51.71
+47.61
+5.01
+57.31
+52.00
+42.42
+5.72
+StreamVLN
+No compensation
+54.00
+47.80
+5.09
+62.21
+50.20
+43.00
+6.39
+Every decision
+56.39
+50.20
+4.92
+63.62
+54.40
+45.40
+5.67
+Random selection
+55.25
+49.92
+5.02
+62.81
+53.42
+44.76
+5.89
+Dynamic (ours)
+56.33
+50.14
+4.95
+63.51
+54.32
+45.33
+5.70
+Compensation timing.
+To assess compensation timing,
+we replace only the uncertainty tests in ReCoNav with ran-
+dom draws. For each comparison, we set p to the dynamic
+policy’s measured compensation rate and use independent
+Bernoulli(p) draws for both rerun and continuation deci-
+sions, without further tuning. A positive draw triggers a
+6
+
+
+Instruction
+… move straight through the door and enter into the bedroom. … walk in between
+Full precision
+IQ3_XS
+ReCoNav (OURS)
+Peak 
+GPU
+memory
+Latency
+per 
+decision
+16.25 GiB
+52.56 s
+2.4× less
+20× faster
+6.56 GiB
+2.50 s
+6.87 GiB
+2.63 s
+Failure
+Time
+Time
+Time
+Top-Down 
+Trajectory
+the mirror and the stair railing. … enter into the shower room and stand in front of the shower …
+Figure 3. Closed-loop navigation in simulation and on a Unitree Go2. Top and bottom left: selected simulation episodes, with peak
+GPU memory measured on NVIDIA A800 and mean per-decision latency on Jetson Orin NX 16GB. Bottom right: robot trajectories and
+elapsed task time for ReCoNav and the full-precision deployment. Checkmarks and crosses indicate task success and failure.
+0
+32
+64
+128
+192
+256
+Rank per projection (R2R)
+0
+5
+30
+40
+60
+80
+100
+q_proj
+k_proj
+v_proj
+o_proj
+gate_proj
+up_proj
+down_proj
+0
+32
+64
+128
+192
+256
+Rank per projection (R2R)
+0
+5
+55
+60
+80
+100
+q_proj
+k_proj
+v_proj
+o_proj
+gate_proj
+up_proj
+down_proj
+Cumulative error energy (%)
+Uni-NaVid
+Cumulative error energy (%)
+StreamVLN
+Figure 4. Cumulative residual energy on R2R for Uni-NaVid (left) and StreamVLN (right), pooled by projection type across layers.
+Different energy capture at equal ranks motivates mixed-rank allocation.
+rerun after uncompensated generation or retains compen-
+sation after compensated generation. ReCoNav improves
+every reported navigation metric over this control, with SR
+gains of 0.87–1.68 percentage points (Tab. 2).
+7
+
+
+0
+35
+40
+45
+50
+55
+60
+Performance (%)
+R2R
+RxR
+51.71 51.71
+47.68 47.61
+57.37 57.31
+52.09 52.00
+42.49 42.42
+SR ↑
+SPL ↑
+NE ⇣
+OS ↑
+SR ↑
+SPL ↑
+NE ⇣
+0
+40
+45
+50
+55
+60
+65
+70
+Performance (%)
+R2R
+RxR
+56.39 56.33
+50.20 50.14
+63.62 63.51
+54.40 54.32
+45.40 45.33
+0.0
+2.5
+3.5
+4.5
+5.5
+6.5
+7.5
+Navigation Error (m)
+4.98
+5.01
+5.69
+5.72
+0
+2
+3
+4
+5
+6
+7
+Navigation Error (m)
+4.92
+4.95
+5.67
+5.70
+Random Compensation
+Dynamic Compensation (Ours)
+No Compensation
+Always-on Compensation (Full)
+Uni-NaVid
+StreamVLN
+4.8
+5.2
+5.6
+6.0
+0.18
+0.20
+0.28
+0.34
+0.40
+0.52
+0.80
+0.86
+2.40
+2.60
+Projection Output NMSE (%) ↓
+Uni-NaVid
+4.8
+5.2
+5.6
+6.0
+0.10
+0.12
+0.16
+0.18
+0.30
+0.32
+0.40
+0.45
+1.50
+1.80
+Model Weight Size (GiB) ↓
+Projection Output NMSE (%) ↓
+StreamVLN
+Figure 5. Scheduling and rank ablations for Uni-NaVid (top) and StreamVLN (bottom). Left: R2R/RxR navigation performance with
+fixed quantized weights and corrections. Right: projection-output NMSE versus model weight size across quantization and rank settings.
+Lower-left positions indicate lower reconstruction error and smaller model weight size.
+Both policies record a compensation rate of 39.8% on
+StreamVLN at the reported precision. ReCoNav reduces the
+rerun rate from 23.0% to 15.9% and mean latency from 2.67
+to 2.59 s (Tab. 3). About 60% of ReCoNav’s compensated
+decisions start directly with compensation enabled, avoid-
+ing an initial uncompensated generation. For the remaining
+reruns, draft verification accelerates compensated language-
+model recomputation by 1.49–3.29× across the five model
+configurations on A800 (Sec. E).
+4.4. Fixed-Budget Rank Allocation
+Equal ranks capture different fractions of residual energy
+across projection types in both backbones (Fig. 4). For ex-
+ample, Uni-NaVid’s feed-forward down projections capture
+most residual energy at low rank, whereas several other pro-
+jections continue to benefit from higher ranks. This varia-
+tion motivates allocating capacity by reconstruction benefit
+under a shared storage budget.
+Mixed-k uses the factor storage of Uniform-k as its bud-
+get ceiling.
+We compare Mixed-64 and Uniform-64 us-
+ing identical fitting data and held-out training trajectories.
+Mixed-64 follows the budgeted allocation in Sec. 3.2, ac-
+counting for projection dimensions in addition to the mean-
+rank cap.
+We measure projection-output NMSE as the
+summed squared reconstruction residual normalized by the
+summed squared full-precision outputs. Mixed-64 lowers
+NMSE on both backbones without increasing model size
+(Fig. 5, right panels).
+4.5. Robot Deployment
+On a Unitree Go2, StreamVLN with ReCoNav completes
+two closed-loop navigation tasks in 35 s and 22 s, respec-
+tively (Fig. 3, bottom right). The full-precision deployment
+makes limited progress over the corresponding time inter-
+vals. These examples illustrate how shorter decision delays
+support sustained navigation through task completion.
+5. Conclusion
+ReCoNav uses action uncertainty to schedule low-rank
+compensation on a fixed quantized navigation backbone,
+recomputing uncertain action candidates before execution
+and carrying compensation into subsequent decisions when
+needed to avoid redundant uncompensated passes.
+Dur-
+ing offline preparation, ReCoNav fits activation-weighted
+corrections and allocates their ranks across projections
+to reduce reconstruction error under a fixed storage bud-
+get. Across five model configurations on R2R and RxR,
+ReCoNav maintains near-full-precision navigation success
+while reducing model storage by over 60% on StreamVLN
+and Uni-NaVid. The scheduling results show that the nav-
+igation benefits of always-on compensation can be largely
+retained by selectively compensating a subset of decisions.
+On Jetson Orin NX, the complete quantized StreamVLN
+deployment achieves approximately 20× faster decision in-
+ference than full precision, while quantized SimpleVLN-9B
+fits within the device memory budget.
+8
+
+
+LLM Usage Statement
+We used ChatGPT to assist with language polishing, refin-
+ing related work and citations, code editing, and figure re-
+finement. All research ideas, methods, and experimental
+results are the authors’ original work. The authors have re-
+viewed the manuscript and take full responsibility for its
+content and conclusions.
+References
+[1] Peter Anderson, Qi Wu, Damien Teney, Jake Bruce, Mark
+Johnson, Niko S¨underhauf, Ian Reid, Stephen Gould, and
+Anton van den Hengel. Vision-and-language navigation: In-
+terpreting visually-grounded navigation instructions in real
+environments. In IEEE/CVF Conference on Computer Vision
+and Pattern Recognition (CVPR), pages 3674–3683. IEEE,
+2018. 2, 5, 11
+[2] Shizhe Chen, Pierre-Louis Guhur, Cordelia Schmid, and
+Ivan Laptev.
+History aware multimodal transformer for
+vision-and-language navigation. In NeurIPS, pages 5834–
+5847, 2021. 2
+[3] Shizhe Chen,
+Pierre-Louis Guhur,
+Makarand Tapaswi,
+Cordelia Schmid, and Ivan Laptev. Think global, act local:
+Dual-scale graph transformer for vision-and-language navi-
+gation. In CVPR, pages 16516–16526, 2022. 2
+[4] Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan
+Alistarh. OPTQ: Accurate quantization for generative pre-
+trained transformers. In The Eleventh International Confer-
+ence on Learning Representations, 2023. 2, 3, 5
+[5] Georgi Gerganov and the llama.cpp contributors. llama.cpp:
+LLM inference in C/C++.
+https://github.com/
+ggml- org/llama.cpp, 2026.
+Revision 434ddbbc,
+September 9, 2026. 3, 5
+[6] Lingyi Hong, Weiren Cai, Jiayu Chen, Xinyu Zhou, Bailin
+He, Yunfei Guo, Qiao Sun, Boyu Ma, Jianfei Yang, and
+Wenqiang Zhang. Simplevln: Towards simple and frontier
+vision-language navigation, 2026. 2, 5, 13
+[7] Jacob Krantz, Erik Wijmans, Arjun Majumdar, Dhruv Ba-
+tra, and Stefan Lee.
+Beyond the nav-graph: Vision-and-
+language navigation in continuous environments. In ECCV,
+pages 104–120. Springer, 2020. 2, 5, 11
+[8] Alexander Ku, Peter Anderson, Roma Patel, Eugene Ie, and
+Jason Baldridge. Room-across-room: Multilingual vision-
+and-language navigation with dense spatiotemporal ground-
+ing. In Proceedings of the 2020 Conference on Empirical
+Methods in Natural Language Processing (EMNLP), pages
+4392–4412, 2020. 2, 5, 11
+[9] Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming
+Chen, Wei-Chen Wang, Guangxuan Xiao, Xingyu Dang,
+Chuang Gan, and Song Han. AWQ: Activation-aware weight
+quantization for on-device LLM compression and acceler-
+ation.
+In Proceedings of Machine Learning and Systems,
+pages 87–100, 2024. 2, 3, 5
+[10] Hongyuan Liu, Yawei Li, Zhiqiang Que, Qinli Yang, Jun-
+ming Shao, and Guosheng Hu. SPEAR: A system for post-
+quantization error-adaptive recovery enabling efficient low-
+bit LLM serving. arXiv:2606.11244, 2026. 3
+[11] Yeonhong Park, Jake Hyun, Hojoon Kim, and Jae W. Lee.
+DecDEC: A systems approach to advancing low-bit LLM
+quantization. In OSDI, pages 803–819, 2025. 3
+[12] Manolis Savva, Abhishek Kadian, Oleksandr Maksymets,
+Yili Zhao, Erik Wijmans, Bhavana Jain, Julian Straub, Jia
+Liu, Vladlen Koltun, Jitendra Malik, Devi Parikh, and Dhruv
+Batra. Habitat: A platform for embodied AI research. In
+Proceedings of the IEEE/CVF International Conference on
+Computer Vision (ICCV), pages 9339–9347, 2019. 5, 11
+[13] Wenqi Shao, Mengzhao Chen, Zhaoyang Zhang, Peng Xu,
+Lirui Zhao, Zhiqian Li, Kaipeng Zhang, Gao Peng, Yu
+Qiao, and Ping Luo. OmniQuant: Omnidirectionally cal-
+ibrated quantization for large language models.
+In Inter-
+national Conference on Learning Representations, pages
+45472–45496, 2024. 3
+[14] Shaoan Wang, Aocheng Luo, Fei Huang, Jingyi Xu, Xi-
+aoyang Wang, Yueyu Wang, Qianli Ma, Fan Yang, Ran Mei,
+Jia Wei, Jiangpeng Hu, Xuhao Liu, Hongming Chen, Yuan-
+bin Shao, Yiyang Lin, Ziliang Li, Liang Pan, Xinhang Liu,
+Yuntao Ma, and Tingxiang Fan. Lightnav-0: Eliciting vlm
+spatial intelligence for generalist embodied navigation, 2026.
+2, 5, 12
+[15] Meng Wei, Chenyang Wan, Xiqian Yu, Tai Wang, Xiao-
+han Mao, Chenming Zhu, Wenzhe Cai, Hanqing Wang,
+Yilun Chen, Xihui Liu, and Jiangmiao Pang. StreamVLN:
+Streaming vision-and-language navigation via SlowFast con-
+text modeling.
+In 2026 IEEE International Conference
+on Robotics and Automation (ICRA), pages 22174–22181.
+IEEE, 2026. 1, 2, 5
+[16] Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu, Julien
+Demouth, and Song Han. SmoothQuant: Accurate and ef-
+ficient post-training quantization for large language models.
+In ICML, pages 38087–38099, 2023. 2
+[17] Yuhao Xu, Yantai Yang, Zhenyang Fan, Yufan Liu, Yuming
+Li, Bing Li, and Zhipeng Zhang. QVLA: Not all channels are
+equal in vision-language-action model's quantization. In In-
+ternational Conference on Learning Representations, pages
+154256–154268, 2026. 3
+[18] Zhewei Yao, Reza Yazdani Aminabadi, Minjia Zhang, Xi-
+aoxia Wu, Conglong Li, and Yuxiong He. ZeroQuant: Ef-
+ficient and affordable post-training quantization for large-
+scale transformers. In NeurIPS, pages 27168–27183, 2022.
+2
+[19] Cheng Zhang, Jianyi Cheng, George A. Constantinides, and
+Yiren Zhao. LQER: Low-rank quantization error reconstruc-
+tion for LLMs. In ICML, pages 58763–58779, 2024. 2, 3
+[20] Cheng Zhang, Jeffrey T. H. Wong, Can Xiao, George Con-
+stantinides, and Yiren Zhao. QERA: an analytical framework
+for quantization error reconstruction. In International Con-
+ference on Learning Representations, pages 12531–12560,
+2025. 2, 3
+[21] Jiazhao Zhang, Kunyu Wang, Rongtao Xu, Gengze Zhou,
+Yicong Hong, Xiaomeng Fang, Qi Wu, Zhizheng Zhang, and
+He Wang. NaVid: Video-based VLM plans the next step for
+vision-and-language navigation. In RSS, 2024. 2
+[22] Jiazhao Zhang, Kunyu Wang, Shaoan Wang, Minghan Li,
+Haoran Liu, Songlin Wei, Zhongyuan Wang, Zhizheng
+9
+
+
+Zhang, and He Wang. Uni-NaVid: A video-based vision-
+language-action model for unifying embodied navigation
+tasks. In RSS, 2025. 1, 2, 5
+[23] Jingxuan Zhang, Yunta Hsieh, Zhongwei Wan, Haokun
+Lin, Xin Wang, Ziqi Wang, Yingtie Lei, and Mi Zhang.
+QuantVLA: Scale-calibrated post-training quantization for
+vision-language-action models.
+In CVPR, pages 39539–
+39549, 2026. 3
+[24] Zihao Zheng, Hangyu Cao, Chibang Tao, Zhihao Mao,
+Lingyue Zhang, Maoliang Li, Jiayu Chen, Hailong Zou,
+Xuanzhe Liu, Donggang Cao, Hong Mei, and Xiang
+Chen.
+DyQ-VLA:
+Temporal-dynamic-aware
+quanti-
+zation
+for
+embodied
+vision-language-action
+models.
+arXiv:2603.07904v3, 2026. 3
+10
+
+
+Appendix
+Sec. A provides experimental and deployment settings.
+Secs. B–D develop the offline reconstruction, interface-
+specific calibration,
+and controller implementation of
+Sec. 3; Secs. E and F report recomputation measurements
+and additional navigation trajectories.
+A. Experimental and Deployment Details
+Datasets and evaluation.
+The VLN-CE evaluation in
+Sec. 4.1 uses low-level navigation in scanned Matterport3D
+indoor environments through Habitat [7, 12]. R2R provides
+English room-to-room navigation instructions [1], while
+RxR contains longer paths and more detailed instructions
+in English, Hindi, and Telugu [8]. Our evaluation uses En-
+glish instructions in scenes disjoint from training.
+Backbone implementation.
+We use the released check-
+points of the five configurations in Tab. 1, preserving their
+native image preprocessing, visual-history processing, and
+action execution. The quantization presets introduced in
+Sec. 4.1 specify the format of each language-backbone pro-
+jection.
+Uni-NaVid uses FP16 language-backbone com-
+putation, while the other four configurations use BF16.
+The unquantized components follow Sec. 3.1. Quantized
+weights, correction factors, ranks, and thresholds are frozen
+before unseen-split evaluation.
+Baseline implementation.
+The GPTQ-W4A16 baseline
+quantizes language-backbone linear projections, retaining
+the original precision of the visual encoder, multimodal pro-
+jector, token embeddings, and output head. Its implementa-
+tion uses packed weights with low-bit matrix–vector opera-
+tions during decoding and per-projection BF16 reconstruc-
+tion during prefill. Both GPTQ and AWQ follow the group-
+size-128 setting of Sec. 4.1.
+Deployment measurement.
+The GPTQ–ReCoNav com-
+parison in Tab. 1 uses RxR tasks completed successfully by
+the compared configurations. Full-precision and AWQ la-
+tency measurements use matched task episodes. Jetson tim-
+ing spans RGB availability to action output, including vi-
+sual processing, action generation, and triggered reruns. It
+excludes model loading, network transfer, simulation ren-
+dering, and time spent waiting for action execution. On
+the A800, we measure peak GPU memory for the inference
+process separately from Habitat rendering. Size counts de-
+ployed weights, quantization parameters, and compensation
+factors. Tab. 3 uses mixed R2R/RxR StreamVLN episodes,
+while Sec. E isolates compensated language-model recom-
+putation on A800.
+B. Offline Compensation
+Offline preparation determines the correction factors
+and their allocation across projections by reconstruct-
+ing quantization-induced projection-output residuals on
+recorded activations.
+B.1. Activation Collection
+The reconstruction trajectories introduced in Sec. 3.2 are
+driven by the full-precision model. At each recorded deci-
+sion, the quantized branch receives the same observations
+and accepted interaction history, from which we collect its
+input activations Xm at projection m. We retain at most
+2048 activation rows per projection. Fitting and held-out
+reconstruction use disjoint training trajectories.
+Factors are fitted separately for R2R and RxR; each
+model configuration uses a single control threshold across
+the two datasets (Sec. C.4).
+B.2. Activation-Weighted Low-Rank Reconstruc-
+tion
+We solve the activation-weighted reconstruction objective
+in Eq. (2) within the retained activation subspace of Xm.
+The weight residual Rm and the correction factors follow
+the notation of Sec. 3.1.
+Activation-weighted decomposition.
+We eigendecom-
+pose the sample Gram matrix XmXT
+m = UmΛmU T
+m, re-
+taining at most 1024 directions whose eigenvalues exceed
+10−10 times the largest eigenvalue. Let Um,k and Λm,k de-
+note the retained eigenvectors and eigenvalues. We con-
+struct the activation basis as
+Sm = Λ1/2
+m,k,
+Vm = XT
+mUm,kS−1
+m .
+(B.1)
+The quantization residual is projected onto this basis and
+weighted by the corresponding activation strengths:
+Hm = RmVmSm.
+(B.2)
+Let Qm,r contain the leading r right singular vectors of
+Hm, obtained by eigendecomposing HT
+mHm. The correc-
+tion factors are
+Am,r = HmQm,r,
+Bm,r = VmS−1
+m Qm,r.
+(B.3)
+Under exact arithmetic, this construction yields a minimum-
+error rank-r approximation within the retained activation
+subspace. All candidate ranks share the same ordered de-
+composition and use the corresponding leading columns of
+the factors.
+Reconstruction error.
+All factors use 16-bit floating-
+point storage.
+StreamVLN, Uni-NaVid, and LightNav-0
+11
+
+
+store FP16 factors, with StreamVLN and LightNav-0 con-
+verting them to BF16 for execution. Both SimpleVLN con-
+figurations store and execute BF16 factors. We evaluate
+Eq. (2) at deployment precision over the full set of fitting
+activations and use the resulting errors for rank allocation.
+This evaluation accounts for activation-subspace truncation
+and numerical precision; reconstruction quality is measured
+independently on held-out training trajectories.
+B.3. Budget-Constrained Rank Allocation
+For the allocation problem in Eq. (3), each eligible projec-
+tion m ∈P admits a subset Rm ⊆{0, 16, 32, 64, 128} of
+supported ranks. We write the byte cost of a rank-r branch
+as cm(r) = 2r(din,m + dout,m). The reference budget is
+M = P
+m∈P cm(64).
+Rank allocation solver.
+We divide candidate storage
+costs by their greatest common divisor and solve the re-
+sulting multiple-choice knapsack problem by dynamic pro-
+gramming.
+Starting from M, we recover the minimum-
+fitting-error rank configuration under the current storage
+budget. If the mean rank exceeds 64, we tighten the budget
+by 0.02M and resolve the knapsack until both constraints in
+Eq. (3) are satisfied. This procedure approximately solves
+the joint storage- and mean-rank-constrained allocation.
+C. Action Scoring and Threshold Calibration
+The controller in Sec. 3.3 uses action-bearing output content
+to compute ug(t); offline calibration compares paired pre-
+dictions to label Dt. We adapt these quantities to each back-
+bone’s native action representation, with the same decision
+input xt held fixed for the two compensation states. Fig. A1
+illustrates scored positions and representative agreement
+and disagreement cases. The following rules specify the
+interface-dependent scores used in both calibration and on-
+line control.
+Diagnostic in Fig. 1.
+The base branch drives the train-
+ing trajectory and the compensated branch predicts on the
+same history. StreamVLN and Uni-NaVid are shown on
+both datasets; the other three configurations are shown on
+R2R. Each panel bins decisions by base uncertainty and
+plots their disagreement rate. StreamVLN, Uni-NaVid, and
+LightNav-0 use ten bins from 50 training paths per model
+and dataset shown. Each SimpleVLN panel uses five bins
+from 16 paths. Shaded intervals are obtained by resampling
+paths. For SimpleVLN, this diagnostic scores action type
+and turn direction, and compares actions after merging con-
+secutive actions of the same type, ignoring magnitude-only
+differences. The deployment score and disagreement label
+in Sec. C.3 additionally account for movement magnitude.
+C.1. Discrete Actions
+StreamVLN represents movement using direction symbols,
+while Uni-NaVid generates action words. Both use the legal
+action set A = {stop, forward, left, right}. Let
+ag
+t,j denote the generated action at a valid scored position
+j ∈J g
+t , and zg
+t,j(v) the score of candidate action v. The
+action probability in Eq. (4) is
+pg
+t,j =
+exp zg
+t,j(ag
+t,j)
+P
+v∈A exp zg
+t,j(v).
+(C.1)
+We exclude formatting tokens and average over valid posi-
+tions as in Eq. (4). For disagreement, the prefixes in Eq. (5)
+are obtained as ˜a(g)
+t
+= Πb(y(g)
+t
+), where Πb reads the first
+four entries according to backbone b’s native action-output
+convention. Fig. A1 (top) illustrates how action identity and
+order affect the label.
+C.2. Spatial Pointers
+LightNav-0 generates spatial pointers and RVQ motion
+codes. The apos and opos pointers locate an affordance
+and an object on an image grid, respectively, while RVQ
+codes are decoded into a motion trajectory through the
+model’s native interface [14]. Spatial candidates have a ge-
+ometric structure: probability spread over neighboring cells
+need not indicate spatial ambiguity. We therefore measure
+confidence through local probability mass rather than the
+generated position’s probability alone. For each pointer, we
+sum the mass among the five highest-scoring candidate po-
+sitions that lies within radius one of the generated position.
+For pointer type ρ ∈{a, o}, let zg
+t,ρ(c) denote the gener-
+ation score of position c, Kg
+t,ρ the five highest-scoring posi-
+tions, and ˆcg
+t,ρ the generated position. We compute
+pg
+t,ρ =
+P
+c∈Kg
+t,ρ
+d(c,ˆcg
+t,ρ)≤1
+exp zg
+t,ρ(c)
+P
+c∈Kg
+t,ρ exp zg
+t,ρ(c)
+,
+ug(t) = −1
+2
+X
+ρ∈{a,o}
+log pg
+t,ρ.
+(C.2)
+Ordinary position IDs 1 ≤c ≤1296 map to a 48-column
+grid with coordinates (⌊(c−1)/48⌋, (c−1) mod 48), where
+d is Euclidean grid distance. A special position token has
+distance zero to itself and infinity to other tokens. A valid
+score requires exactly one pointer of each type, with each
+generated position among its type’s five highest-scoring po-
+sitions.
+For paired predictions, agreement tolerates a one-cell
+shift along either axis, including diagonal neighbors. Thus,
+using the same grid distance d, we define
+Dt = 1
+n
+∃ρ, d(ˆc0
+t,ρ, ˆc1
+t,ρ) >
+√
+2
+o
+.
+(C.3)
+12
+
+
+Pairs missing either pointer type receive no disagreement la-
+bel. The
+√
+2 tolerance in the comparison includes diagonal
+neighbors, whereas the uncertainty score uses radius one.
+This label measures changes in the spatial pointers; sub-
+sequent RVQ motion codes are outside its scope (Fig. A1,
+bottom left).
+C.3. Text Commands
+SimpleVLN produces text commands with semantic fields
+for action type, turn direction where applicable, and move-
+ment magnitude [6]. Both model sizes score the fields of
+the first two commands following the reasoning segment.
+Legal values are stop/forward/turn for action type,
+left/right for direction, 25/50/75 cm for distance, and
+15◦/30◦/45◦for turn angle.
+Let Vf contain all legal tokens for field f, and Vf(vg
+t,f)
+the tokens corresponding to the generated field value. Using
+token scores zg
+t,f(i) at the field’s first position, we compute
+pg
+t,f =
+P
+i∈Vf (vg
+t,f ) exp zg
+t,f(i)
+P
+i∈Vf exp zg
+t,f(i)
+,
+ug(t) = −1
+|Fg
+t |
+X
+f∈Fg
+t
+log pg
+t,f.
+(C.4)
+Here, Fg
+t contains successfully aligned and scored fields.
+Candidate sets include capitalization variants of each value.
+Numerical fields are scored using the first numerical token.
+Reasoning text, punctuation, units, and end tokens are ex-
+cluded from the average.
+Disagreement is evaluated in the space of canonical
+primitive actions. Let C(y) expand the first two commands
+into ordered forward steps of 25 cm and turns of 15◦, with
+at most three repetitions per command. A stop command
+terminates the sequence. We define
+Dt = 1
+n
+C(y(0)
+t
+)̸ = C(y(1)
+t
+)
+o
+.
+(C.5)
+For example,
+forward 50 cm and two successive
+forward 25 cm commands both yield two forward steps
+and therefore agree (Fig. A1, bottom right). Pairs with an
+empty sequence or an unparsed-command marker receive
+no disagreement label.
+C.4. Paired Calibration and a Shared Threshold
+Paired data collection.
+For each dataset, we select 50 dis-
+tinct training paths. Each model configuration runs every
+path in two independent rollouts, driven by the base and
+compensated branches, respectively. At each decision, both
+branches predict from the same input xt, yielding u0(t),
+u1(t), and Dt. Only the driving branch advances the en-
+vironment and updates the accepted history; the other sup-
+plies the paired prediction. This protocol samples decision
+contexts under both operating states.
+Shared-threshold selection.
+For each calibration fit, we
+pool the valid base and compensated uncertainty scores
+from its training records and sort the distinct values. The
+candidate set Tb comprises the midpoints between consec-
+utive scores, a boundary slightly below the minimum, and
+the maximum score, covering all distinct partitions under
+the strict comparison u > τ.
+For each candidate, we replay the state transitions in
+Eqs. (6) and (7) sequentially over the paired records, reset-
+ting the compensation state to off at the start of each rollout.
+Records without a valid disagreement label remain in the
+replay sequence but do not contribute to disagreement F1.
+The recorded inputs and predictions remain fixed during re-
+play. Disagreement and accepted-compensation labels fol-
+low Sec. 3.3.
+We select the threshold using the equally
+weighted R2R/RxR disagreement-F1 objective in Eq. (8).
+Path-grouped five-fold evaluation.
+For each dataset, we
+partition the 50 paths into five groups of ten, keeping all
+decisions from both rollouts of a path in the same fold. In
+each fold, we recalibrate the shared threshold on 40 paths
+per dataset and evaluate it on the remaining ten paths per
+dataset. The held-out paired records are replayed in tem-
+poral order using the same initialization and state-transition
+rules. We compute the equally weighted mean of the two
+dataset-level disagreement F1 scores for each fold.
+For deployment, each model configuration’s threshold is
+fitted on all paired training records using Eq. (8) and frozen
+before unseen-split evaluation.
+D. Online Control and Draft Verification
+D.1. Controller Implementation
+Algorithm A1 implements the state transitions in Eqs. (6)
+and (7). The compensation state is reset to off at the start of
+each rollout. The controller applies an uncertainty test only
+when its score is available: an unavailable base score trig-
+gers no rerun, and an unavailable compensated score retains
+compensation for the next decision. Calibration replay uses
+the same fallback. Only the accepted output is executed and
+added to the interaction history.
+D.2. State Restoration and Draft Verification
+For the rerun in Sec. 3.3, we restore the pre-decision lan-
+guage state and cache while reusing the visual features com-
+puted by the base pass.
+This prevents duplicate visual-
+history updates and supplies the compensated branch with
+the same decision input.
+The base output y(0)
+t
+serves as the verification draft. A
+compensated forward pass over draft tokens scores multiple
+positions together; the backbone’s decoding rule determines
+the longest matching prefix. At the first mismatch, the com-
+pensated token replaces the draft token and autoregressive
+13
+
+
+STREAMVLN
+Direction symbols
+SCORED FOR ug(t)
+↑
+↑
+←
+↑
+<|im_end|>
+Score the ordered action symbols.
+DISAGREE
+Dt = 1
+BASE ↑
+↑
+←
+↑
+COMP. ↑
+→
+↑
+←
+Different action order.
+AGREE
+Dt = 0
+BASE →
+↑
+→
+↑
+COMP. →
+↑
+→
+↑
+Same four-action prefix.
+UNI-NAVID
+Action words
+SCORED FOR ug(t)
+right forward right forward
+</s>
+Score action words within the first four generated positions.
+DISAGREE
+Dt = 1
+BASE right forward
+right forward
+COMP. left forward
+right forward
+The first word changes.
+AGREE
+Dt = 0
+BASE right forward
+right forward
+COMP. right forward
+right forward
+All four words match.
+LIGHTNAV-0
+Spatial pointers
+SCORED FOR ug(t)
+<apos_980> <opos_884>
+Base cells (20, 19) and (18, 19)
+Score the top-5 probability mass within radius one for each pointer
+(affordance and object).
+DISAGREE
+Dt = 1
+COMP. <apos_982>
+<opos_886>
+Two cells, d = 2 >
+√
+2.
+AGREE
+Dt = 0
+COMP. <apos_1029>
+<opos_933>
+Diagonal neighbor, d =
+√
+2.
+SIMPLEVLN
+Text commands
+SCORED FOR ug(t)
+</think>
+forward 50 cm, turn left 15 degree,
+forward 25 cm<|im_end|>
+Score action, direction, and numeric fields in the first two
+commands. Use the first token of each number.
+DISAGREE
+Dt = 1
+BASE forward 50 cm
+COMP. forward 25 cm
+Two forward steps vs. one.
+AGREE
+Dt = 0
+BASE forward 50 cm
+COMP. forward 25 cm,
+forward 25 cm
+Both give two 25 cm steps.
+Figure A1. Uncertainty scoring and action disagreement across navigation interfaces. Amber highlights the output positions used to
+compute ug(t). The lower panels compare outputs for the same input with compensation off (Base) and on (Comp.). Disagreement Dt is
+used to calibrate the compensation threshold.
+Algorithm A1 Action-uncertainty-driven compensation
+Input: Frozen weights, factors, threshold τ
+Output: Executed actions and updated interaction history
+1: s1 ←0
+2: for each decision t do
+GENERATE A CANDIDATE
+current state
+3:
+Prepare xt; save language state
+4:
+gt ←st
+5:
+(y(gt)
+t
+, ugt(t)) ←GENERATE(xt, gt)
+VERIFY THE DRAFT
+on trigger
+6:
+if st = 0∧VALID(u0(t)) ∧u0(t) > τ then
+7:
+Restore state; reuse visual features
+8:
+gt ←1
+9:
+(y(1)
+t
+, u1(t)) ←VERIFYDRAFT(xt, y(0)
+t
+)
+EXECUTE AND UPDATE
+next decision
+10:
+EXECUTE(y(gt)
+t
+); update ht+1
+11:
+st+1 ←gt
+12:
+if gt = 1∧VALID(u1(t)) then
+13:
+st+1 ←1{u1(t) > τ}
+decoding resumes. Under matched initial states, determinis-
+tic decoding, and consistent logits, this procedure preserves
+the output of standard compensated autoregressive decod-
+ing from the same state.
+For attention-based states, we crop key–value caches to
+the accepted position; for recurrent states, we recompute
+the accepted prefix to restore the cache. We compute u1(t)
+from compensated generation scores, including the scores
+of accepted draft tokens. The completed compensated out-
+put determines the executed action and the continuation
+state through Eq. (7). Sec. E quantifies the savings from
+this procedure.
+E. Draft-Verification Microbenchmark
+Metrics and timing protocol.
+To isolate the cost of the
+rerun procedure in Sec. D.2, we collect compensated-rerun
+inputs from 25 randomly selected R2R trajectories and 25
+randomly selected RxR trajectories and replay them on an
+NVIDIA A800 GPU. We compare draft verification with
+standard compensated autoregressive decoding under iden-
+tical compensation factors and decoding settings. Accep-
+tance is the fraction of verified draft tokens retained by the
+compensated branch. Forward calls are averaged per re-
+run and include prefill, verification, autoregressive continu-
+ation, and cache reconstruction where applicable.
+For each rerun input i, we alternate repeated measure-
+14
+
+
+Table A1. Draft verification for compensated language-model
+reruns on A800. AR denotes standard autoregressive decoding.
+Calls are averages per rerun; speedup is computed from the
+aggregate median times in Eq. (E.1).
+Backbone
+Acceptance AR calls Draft calls Speedup
+StreamVLN
+84.38%
+8.00
+1.90
+3.29×
+Uni-NaVid
+62.68%
+5.00
+2.39
+1.69×
+LightNav-0
+42.33%
+6.00
+3.76
+1.49×
+SimpleVLN-4B
+71.78%
+18.00
+5.31
+1.64×
+SimpleVLN-9B
+77.30%
+20.34
+4.95
+1.74×
+ments of both methods and obtain their median times, TAR,i
+and Tdraft,i. Aggregate speedup is
+Speedup =
+P
+i TAR,i
+P
+i Tdraft,i
+.
+(E.1)
+Timing covers compensated language-model recomputation
+only, excluding visual encoding, the initial base generation,
+model loading, and environment interaction.
+Recomputation efficiency.
+Draft verification accelerates
+compensated language-model reruns by 1.49–3.29× across
+the five configurations (Tab. A1).
+StreamVLN retains
+84.38% of verified draft tokens and reduces the mean
+forward-call count from 8.00 to 1.90, yielding a 3.29×
+speedup. These results quantify the savings per rerun, com-
+plementing the reduction in rerun frequency reported in
+Sec. 4.3.
+F. Qualitative Navigation Analysis
+Figs. A2 and A3 extend the qualitative comparisons in
+Sec. 4.2 to all five model configurations, including two
+examples for LightNav-0.
+Each selected episode com-
+pares full precision, uncompensated quantization, GPTQ-
+W4A16, and ReCoNav.
+The top-down paths show the
+executed trajectories, accompanied by eight observations
+sampled in temporal order. Uncompensated baselines use
+IQ3 XS, except LightNav-0, which uses Q3 K L.
+In all six selected episodes, full precision and ReCoNav
+reach the goal, whereas uncompensated quantization and
+GPTQ-W4A16 fail.
+15
+
+
+(a) StreamVLN
+Instruction
+Top-Down
+Trajectory
+You're facing towards the ash color wall, now walk in between the sofas which is in front of you, now turn to your right from the wall … 
+bedroom, turn to your right, and walk towards the wooden table which is beside the lamp, now stand facing towards the table with a plant on 
+it that is your final destination.
+Full precision
+Time
+IQ3_XS
+Time
+GPTQ-W4A16
+Time
+ReCoNav (OURS)
+Time
+(b) Uni-NaVid
+Instruction
+Top-Down
+Trajectory
+You are facing towards open entrance, turn right and move towards the open door. Now turn left and move forward. Turn right and enter …
+Turn slight left and move forward. Now you are standing near the table and to your right there is a closed door. The position you are standing 
+is your final destination.
+Full precision
+Time
+IQ3_XS
+Time
+GPTQ-W4A16
+Time
+ReCoNav (OURS)
+Time
+(c) LightNav-0-4B
+Instruction
+Top-Down
+Trajectory
+Turn around. Walk past the table on the right. Walk to the right out of the room. Turn left and walk towards the kitchen. Stop before the 
+breakfast bar in the kitchen.
+Full precision
+Time
+Q3_K_L
+Time
+GPTQ-W4A16
+Time
+ReCoNav (OURS)
+Time
+Figure A2. Selected navigation trajectories for StreamVLN, Uni-NaVid, and LightNav-0. Each episode compares four deployments
+using top-down paths and temporally ordered observations.
+16
+
+
+(a) LightNav-0-4B
+Instruction
+Top-Down
+Trajectory
+Go through living room, through the door on the to the right, through the den, through the dining to, to the outdoor foyer. Stop before going 
+outside.
+Full precision
+Time
+Q3_K_L
+Time
+GPTQ-W4A16
+Time
+ReCoNav (OURS)
+Time
+(b) SimpleVLN-4B
+Instruction
+Top-Down
+Trajectory
+Walk up the stairs and through the door inside on the left. Walk through the building towards the kitchen and start to go up the stairs
+on the left of the refrigerator. Stop on the first step.
+Full precision
+Time
+IQ3_XS
+Time
+GPTQ-W4A16
+Time
+ReCoNav (OURS)
+Time
+(c) SimpleVLN-9B
+Instruction
+Top-Down
+Trajectory
+Walk into the kitchen area. Walk by the sink and oven. Walk straight into the hallway. turn right into the little room. Turn left and walk into 
+the bedroom. Stop by the corner of the bed.
+Full precision
+Time
+IQ3_XS
+Time
+GPTQ-W4A16
+Time
+ReCoNav (OURS)
+Time
+Figure A3. Selected navigation trajectories for LightNav-0 and SimpleVLN-4B/9B. Each episode uses the same four-deployment
+visualization protocol as Fig. A2.
+17

@@ -1,0 +1,1696 @@
+Robo3D-VLM: Grounding Embodied Reasoning in 3D for Robotic Manipulation
+Mingchao Qi1,*,
+Zihao Liu1,*,
+Yuanjin Li1,
+Jie Li2,
+Yuebo Meng2,
+Xing Liu1,
+Zhengxiong Liu1,
+Panfeng Huang1
+1Northwestern Polytechnical University
+2Xi’an University of Architecture and Technology
+*Equal contribution.
+Abstract
+Generalizable robotic manipulation requires embodied rea-
+soning: understanding the scene, identifying what to ma-
+nipulate, where to make contact, where to place it, and
+how it should move.
+However, existing vision-language
+models (VLMs) either reason in the image plane or ad-
+dress only isolated 3D capabilities, leaving a pixel-to-space
+gap between reasoning and physical execution. We pro-
+pose Robo3D-VLM, a 7B VLM that grounds the full chain
+of embodied reasoning in 3D. It perceives metric geome-
+try by fusing pixel-aligned point maps into its visual to-
+kens and expresses every step as 3D points. Robo3D-VLM
+first acquires 3D spatial understanding via supervised fine-
+tuning (SFT), then extends it to the full chain via rein-
+forcement fine-tuning (RFT) with rewards computed in 3D.
+To support training and evaluation, we construct Robo3D-
+3M, a large-scale dataset for 3D embodied reasoning, and
+Robo3D-Bench, a benchmark verifying it directly in 3D.
+Robo3D-VLM achieves the best overall performance across
+six spatial reasoning benchmarks and on Robo3D-Bench,
+and reaches 88.4% and 78.2% success rates on SimplerEnv
+WidowX and Google Robot and 88.0% across five real-
+world Franka tasks without any robot-specific action train-
+ing, a 38.0-point improvement over the strongest baseline.
+It further handles long-horizon and contact-rich tasks with
+high-level planners and low-level controllers.
+1. Introduction
+Embodied reasoning is emerging as a critical pathway to-
+ward generalizable robotic manipulation [12, 60]: a robot
+must understand the 3D scene well enough to identify the
+object to manipulate, where to make contact, where to place
+it, and how it should move. Vision-language-action (VLA)
+models [2, 3, 20] imitate expert demonstrations, but the
+scarcity and heterogeneity of robot data limit their gen-
+eralization to unseen scenes.
+A growing body of work
+therefore lets a vision-language model (VLM) reason ex-
+plicitly and output an embodiment-agnostic intermediate
+representation, such as points, regions, or visual traces,
+which a downstream planner turns into motion [26, 58–
+60]. This paradigm enables zero-shot manipulation with-
+out robot-specific action training, while avoiding the er-
+ror accumulation of multi-model pipelines in modular ap-
+proaches [28, 37].
+However, robotic manipulation ultimately takes place in
+metric 3D space, and existing methods leave a pixel-to-
+space gap between this requirement and what VLMs ac-
+tually produce. Most embodied reasoning models reason
+in the image plane: they predict 2D pixel points [17, 58,
+60, 61] and recover 3D coordinates by looking up the depth
+at those pixels. Since a pixel determines only a viewing
+ray, this lookup fails for free-space waypoints, occluded tar-
+gets, and end-effector motion. Although 3D-aware VLMs
+are increasingly common, the embodied reasoning signals
+they provide are frequently incomplete and overly simple
+for complex decisions, which restricts generalization; most
+offer only a single, narrow type of guidance, such as af-
+fordance points [17], object visual traces [59], or target re-
+gions [58]. Moreover, current VLMs largely acquire such
+reasoning implicitly through supervised fine-tuning (SFT),
+which tends to memorize answers instead of reasoning ex-
+plicitly, undermining both generalization and accuracy in
+open-world 3D embodied reasoning.
+To bridge this gap, we propose Robo3D-VLM, a 7B 3D-
+aware VLM that not only acquires 3D spatial understand-
+ing via SFT, but also exhibits generalized reasoning capa-
+bilities for the full 3D embodied reasoning chain via RFT.
+The chain spans object referring, functional affordance,
+placement, and object-centric and end-effector trajectories.
+Specifically, for 3D spatial understanding, Robo3D-VLM
+employs a pixel-aligned 3D visual encoding, which adds
+an embedding of the 3D location observed by each image
+patch to the corresponding visual token, enhancing met-
+ric perception without interfering with the pretrained visual
+1
+arXiv:2611.38702v1  [cs.RO]  28 Nov 2026
+
+
+LLM
+Projector
+Point Cloud
+Encoder
+Vision 
+Encoder
+3D Embodied Reasoning
+Stage 1— SFT
+Robo3D-VLM
+Stage 2— RFT
+Task Instruction
+Place the leftmost spoon on the towel on the right.
+RGB Input
+Point Cloud Input
+Answer
+<answer><point3d>[[440.0, 
+327.0, 0.593], … ,[131.1, 219.7, 
+0.716]]</point3d></answer>
+Trainable
+RGB Input
+Point Cloud Input
+Place the 
+leftmost spoon 
+on the towel 
+on the right.
+Task Instruction
+Answer
+<think>The manipulated object is the red-handled spoon on 
+the right, and the destination is the yellow cloth on the left. 
+...</think><answer><point3d>[[440.0, 327.0, 0.593], … 
+,[131.1, 219.7, 0.716]]</point3d></answer>
+Behind
+3D-SU
+3D-REG
+<point3d>[[440.0, 327.0, 0.59]]</point3d>
+3D-OFG
+<point3d>[[425.0, 365.0, 0.56]]</point3d>
+3D-RRG
+3D-TG
+<point3d>[[132.0, 222.0, 0.72]]</point3d>
+Figure 1. Overview of Robo3D-VLM. Given an RGB image, its aligned point cloud, and a task instruction, Robo3D-VLM predicts 3D
+points (u, v, d) in a unified format. In the SFT stage, geometry from the point cloud is added to the pixel-aligned visual tokens, equipping
+the model with 3D spatial understanding. In the RFT stage, the model reasons before answering and is optimized with modular rewards
+computed in 3D. The bottom row illustrates the resulting 3D embodied reasoning chain on the same scene, from 3D-SU, 3D-REG, 3D-
+OFG, and 3D-RRG to 3D-TG.
+pathway. To extend this understanding to embodied reason-
+ing, we design an RFT stage after SFT, in which every step
+of the chain is expressed as 3D points that can be directly
+executed by a motion planner. Since embodied targets in
+3D are rarely unique, SFT tends to imitate a single demon-
+strated answer, whereas RFT can reinforce any valid one.
+We thus introduce a modular reward system (e.g., hit, dis-
+tance, and trace) in which every reward is computed in 3D,
+verifying whether each prediction satisfies the 3D constraint
+of its task. To the best of our knowledge, Robo3D-VLM is
+the first VLM that grounds the full chain of embodied rea-
+soning in 3D.
+To
+support
+Robo3D-VLM’s
+training,
+we
+present
+Robo3D-3M, a large-scale dataset with over 3M samples
+to first learn 3D spatial understanding in SFT, and fur-
+ther achieve the full 3D embodied reasoning chain with
+260K problems in RFT. It spans general, indoor, and table-
+top scenes with metric 3D annotations (e.g., 3D bounding
+boxes, visible functional surfaces, and reference trajecto-
+ries), lifted from existing 2D, 3D, and robot datasets by fully
+automated pipelines, including tabletop-level 3D object an-
+notations reconstructed from robot-view images. Moreover,
+it contains both object-centric and end-effector trajectories,
+enabling complex manipulation such as operating articu-
+lated objects.
+We evaluate Robo3D-VLM on six spatial reasoning
+benchmarks, achieving the best average rank and outper-
+forming GPT-5.6 Sol and Embodied-R1.5, as well as on
+four 2D embodied pointing benchmarks. To address the
+lack of benchmarks for embodied reasoning in 3D, we intro-
+duce Robo3D-Bench with 1,400 test questions verified di-
+rectly in 3D, where Robo3D-VLM reaches 72.0% while no
+baseline exceeds 9.1%. Moreover, Robo3D-VLM achieves
+88.4% and 78.2% success rates on SimplerEnv WidowX
+and Google Robot and 88.0% across five real-world Franka
+tasks without any robot-specific action training, and further
+executes long-horizon and contact-rich tasks.
+Our contributions are summarized as follows:
+• We propose Robo3D-VLM, a 3D-aware VLM that en-
+codes pixel-aligned geometry, predicts 3D points, and is
+guided by rewards computed in 3D to achieve 3D embod-
+ied reasoning.
+• We construct Robo3D-3M, a large-scale dataset tailored
+for 3D embodied reasoning, and Robo3D-Bench, a bench-
+mark that fills the gap in evaluating it.
+• Extensive experiments show that Robo3D-VLM surpasses
+baselines in 3D spatial understanding and embodied rea-
+soning, and achieves zero-shot manipulation in simula-
+tion and the real world.
+2
+
+
+2. Related Work
+3D Spatial Understanding with VLMs.
+Spatial under-
+standing requires VLMs to perceive object-centric prop-
+erties (e.g., position, size) and inter-object relations (e.g.,
+left/right, near/far) in the 3D world.
+Since VLMs pre-
+trained on 2D image-text data lack 3D perception, recent
+works inject geometry either explicitly or implicitly. Ex-
+plicit methods feed depth maps through a shared image en-
+coder [5, 6], a dedicated depth encoder [63, 64], or encode
+3D coordinates into visual tokens [53, 62, 65], while im-
+plicit methods distill 3D priors from geometry foundation
+models [10, 51, 55]. Despite steady progress, these models
+mainly target spatial question answering and 3D grounding,
+rather than the embodied reasoning needed to turn 3D un-
+derstanding into manipulation.
+Intermediate Representations for Robotic Manipu-
+lation.
+Intermediate
+representations
+abstract
+away
+embodiment-specific details and have become a promising
+paradigm for generalizable manipulation. Prior works have
+explored various forms, including keypoints [15, 28], affor-
+dance points [17, 58], object orientations [37], and visual
+traces [26, 56, 59], and recent embodied VLMs [12, 60, 61]
+unify several of these forms within a single model. These
+representations are mostly predicted in 2D and are used in
+two ways: (1) lifted to 3D with depth maps and camera in-
+trinsics for motion planning [58, 60], or (2) rendered onto
+images to condition low-level policies [26]. Different from
+these works, which mostly operate in 2D or target a sin-
+gle form, Robo3D-VLM covers the full embodied reason-
+ing chain with a unified 3D representation, including both
+object-centric and end-effector trajectories.
+Reinforcement Fine-tuning for VLMs.
+Reinforcement
+fine-tuning (RFT) with algorithms such as GRPO [43] has
+emerged as a pivotal approach to enhancing the reasoning
+of large models [14]. In the multimodal domain, it has been
+extended to visual reasoning [16], grounding [30, 44], and
+segmentation [29], and further to embodied pointing and
+tracing [60, 63, 64]. However, rewards in embodied RFT
+are mostly computed in the image plane or designed for a
+single type of output. We extend RFT to the full 3D embod-
+ied reasoning chain with geometry-verifiable rewards com-
+puted directly in 3D.
+3. Method
+3.1. Problem Formulation
+We formulate 3D embodied reasoning as predicting 3D
+points from an RGB image I, its aligned point cloud P,
+and an instruction L, where each point p = (u, v, d) com-
+prises image-plane coordinates (u, v) and absolute depth
+d. The chain comprises five capabilities sharing this rep-
+resentation. ❶3D Spatial Understanding (3D-SU) local-
+izes objects as 3D bounding boxes, each parameterized by
+a center point p and its metric size, and reasons about their
+direction, distance, and size. ❷3D Referring Expression
+Grounding (3D-REG) localizes an object from a linguistic
+description by generating 3D points within its oriented 3D
+bounding box. ❸3D Object Functional Grounding (3D-
+OFG) marks 3D points on the visible surface of functional
+parts, such as a handle for grasping. ❹3D Region Refer-
+ring Grounding (3D-RRG) generates 3D points at a place-
+ment region described by relational language (e.g., “the free
+space behind the bowl”). ❺3D Trace Generation (3D-
+TG) produces T ordered 3D waypoints τ = {pt}T
+t=1 for
+both object-centric and end-effector trajectories. These ca-
+pabilities are tightly coupled: for “grasp the mug by its han-
+dle and place it behind the bowl”, the affordance points de-
+termine where the motion begins and the placement points
+where it ends (Fig. 1).
+Instead of predicting (x, y, z) directly, we adopt a decou-
+pled (u, v, d) formulation, convertible to camera-frame co-
+ordinates via the intrinsics K as x = d K−1[u, v, 1]⊤. This
+spares the VLM from implicitly learning camera geometry
+and aligns its outputs with the pixel-aligned visual tokens,
+thereby simplifying training and improving accuracy. Since
+d is predicted rather than read from the input depth, way-
+points can lie in free space.
+3.2. Robo3D-VLM
+VLM Architecture. Grounding the full chain of embodied
+reasoning in 3D requires geometry to be available exactly
+where semantics are. However, 2D VLMs pretrained solely
+on RGB images cannot accurately perceive metric geom-
+etry, and existing geometry injection is misaligned: feed-
+ing depth through the shared RGB encoder [5, 6] interferes
+with the pretrained image features, while a separate depth
+encoder [63, 64] keeps geometry apart from the visual to-
+kens it describes.
+Inspired by prior works [53, 62, 65],
+we introduce a pixel-aligned 3D visual encoding (Fig. 1)
+that injects 3D coordinates directly into the visual tokens
+they belong to, without architectural changes. Specifically,
+given an RGB image I ∈RH×W ×3 and its aligned point
+cloud P ∈RH×W ×3, the vision encoder extracts image
+features Fimg ∈Rh×w×c. To align geometry with these
+features, we downsample P to ˆP ∈Rh×w×3 by averag-
+ing the valid points within each patch, so that every visual
+token is associated with the 3D location of the surface it
+observes; patches without valid points receive a zero em-
+bedding. Each coordinate α ∈{x, y, z} of ˆP is mapped
+to a c-dimensional embedding with the standard sinusoidal
+encoding PE(·) [49], and the embeddings of the three axes
+are summed and added to the image features:
+˜Fimg = Fimg +
+X
+α∈{x,y,z}
+PE(α).
+(1)
+3
+
+
+Dataset Statistics
+(a) SFT  Data
+(b) RFT  Data
+(c)  Data Sources
+3D Trace Data Pipeline
+3D Embodied Reasoning Data Pipeline
+Lift
+HANDAL
+Q: How should I pick up the frying pan?
+3D-OFG
+Verification target:  Visible functional surface
+3D-REG
+Lift
+RoboRefIt / RefCOCO / RoboPoint
+RGB
+Point Cloud
+Q: Point to the Medicine bottle.
+Verification target: Oriented 3D box
+Lift
+DROID / BridgeData V2 / Galaxea
+Q: Put the pot on the towel.
+3D-RRG
+Verification target:  Support surface region
+RGB
+Point Cloud
+3D Spatial Understanding Data Pipeline
+Scene Point Cloud
+3D Box Fitting
+Metric Depth
+Grounded-SAM
+Category 
+Proposal (VLM)
+Robot
+Scan
+Web
+Multi-source RGB(-D) Images
+Foundation Model as Tools
+3D Scene Graph
+Data Type & Example Data Entry
+3D Grounding
+3D Spatial Reasoning
+Q: Locate the white jar 
+in front of the blue bowl 
+in 3D.
+A: [113.90, 540.23, 
+0.523, 0.125, 0.105, 
+0.096]
+Q: Where is the jar 
+relative to the bottle?
+A: To its left and closer 
+to the camera.
+Template QA from 3D Boxes+ LLM Rephrasing
+Point Cloud
+RGB
+Frame 2
+Frame 3
+Frame 1
+VGGT
+FoundationStereo
+Robot Alignment
+Q: Put the snack bar in 
+the sink.
+Data Type & Example Data Entry
+Robot Episodes
+Geometry Re-annotation
+3D Trace
+T Ordered Waypoints (u, v, d)
+Object-centric Trace
+A: </point3d>[387.20, 
+329.40, 0.57], … , 
+[437.12, 303.48, 
+0.80]</point3d>
+End-effector Trace
+Q: Put the snack bar in 
+the sink.
+A: </point3d>[410.24, 
+207.36, 0.56], … , 
+[437.12, 303.48, 
+0.80]</point3d>
+Figure 2. Overview of Robo3D-3M. Left: statistics of (a) SFT data, (b) RFT data, and (c) data sources. Right: pipelines for 3D spatial
+understanding data, 3D embodied reasoning data, and 3D trajectory data. Each RFT problem is paired with a 3D verification target used
+only by the reward.
+The fused features are projected by the vision-language
+merger and fed into the language model with the instruc-
+tion tokens. Since geometry enters through addition rather
+than as extra tokens, this design preserves the pretrained vi-
+sual pathway and leaves the sequence length and inference
+cost unchanged.
+Supervised Fine-tuning. Since the 2D-only pretraining of
+general VLMs limits 3D spatial understanding, Robo3D-
+VLM first acquires it through a two-step SFT. (1) 3D
+Grounding. We train the model to localize objects from
+category names and referring expressions as 3D bounding
+boxes, teaching it where objects are and how large they
+are. (2) 3D Spatial Reasoning. We then train it on spatial
+questions about direction, distance, size, and multi-object
+comparison, whose answers are computed from the same
+object geometry, mixed with a subset of grounding data
+to retain localization. All parameters are updated in both
+steps. Throughout SFT, we minimize the next-token pre-
+diction loss on the response tokens:
+LSFT = −
+X
+t
+log πθ
+ yt | y<t, I, P, L
+
+,
+(2)
+where y denotes the target response.
+Moreover, a brief
+SFT on curated samples of 3D-REG, 3D-OFG, 3D-RRG,
+and 3D-TG provides a “cold start” for the subsequent RFT
+stage. See supplementary material for details.
+Reinforcement Fine-tuning. Though SFT builds 3D spa-
+tial understanding, it tends to imitate a single demonstrated
+answer, and its token-level loss is agnostic to metric er-
+ror. However, embodied targets in 3D are rarely unique:
+in the example of Sec. 3.1, any point on the visible han-
+dle surface or in the free space behind the bowl satisfies
+the instruction. We thus extend Robo3D-VLM to the full
+3D embodied reasoning chain with GRPO [43], initialized
+from the cold-start model. To stabilize multi-task training,
+we design a modular reward system in which every reward
+is computed in 3D, with each predicted point decoded to
+camera-frame coordinates as in Sec. 3.1. (1) Format Re-
+ward (rfmt) enforces the <think> tag and the unified
+output <point3d>[[u, v, d], ...]</point3d>. (2)
+Hit Reward (rhit) checks whether a predicted point satis-
+fies the 3D constraint of its task, i.e., lying inside the ori-
+ented 3D box for 3D-REG, on the visible functional sur-
+face for 3D-OFG, and in the target region near the sup-
+port surface for 3D-RRG. (3) Distance Reward (rdis) pro-
+vides dense guidance through a truncated linear kernel
+ϕ(e; elo, ehi) = clip
+ (ehi −e)/(ehi −elo), 0, 1
+
+, which
+grants full credit below elo and none beyond ehi, giving
+rdis = ϕ(δ; δmin, δmax), where δ is the 3D distance between
+a predicted point and the target geometry. (4) Trace Re-
+ward for 3D-TG combines rcnt = I(|ˆτ| = T) with rrmse =
+ϕ(dRMSE; DR
+min, DR
+max) and rfr
+= ϕ(dF; DF
+min, DF
+max),
+where dRMSE and the discrete Fr´echet distance dF measure
+the point-wise and order-aware deviation between the pre-
+dicted trajectory ˆτ and the reference τ. Each task receives
+4
+
+
+R = P
+r∈F wrr with P
+r wr = 1, which bounds R within
+[0, 1] and balances learning across tasks; responses with an
+invalid structure receive zero reward. See the supplemen-
+tary material for weights and thresholds.
+3.3. Robo3D-3M Dataset
+To equip Robo3D-VLM with the full 3D embodied reason-
+ing chain, we construct Robo3D-3M, a large-scale dataset
+with over 3M samples organized into two parts: 3D spa-
+tial understanding data for SFT and 3D embodied rea-
+soning data for RFT (Fig. 2). Fully automated pipelines
+lift the annotations of existing 2D, 3D, and robot datasets
+into a shared camera-frame 3D space. Since the released
+depth and extrinsics of real-robot datasets are often inaccu-
+rate, we re-annotate them by estimating metric depth from
+stereo recordings with FoundationStereo [54] and refining
+VGGT [51] extrinsics through aligning the rendered robot
+with the observed depth.
+3D Spatial Understanding Data.
+This part requires
+both broad semantic coverage and fine-grained geome-
+try at the tabletop scale.
+For general scenes, we lift
+OpenImages [23] and Objects365 [42] to 3D with met-
+ric point clouds estimated by MoGe-3 [22] and completed
+by LingBot-Depth [47], and fit a 3D box to each back-
+projected instance mask. Indoor scans from CA-1M [24]
+and ScanNet [7] provide 3D boxes with precise metric ge-
+ometry. Since these datasets rarely cover tabletop manipu-
+lation, we further reconstruct 3D object annotations from
+robot-view images of Galaxea Open-World [18], Bridge-
+Data V2 [50], and DROID [19] by chaining VLM-based
+category proposal, Grounded-SAM [41], the re-annotated
+depth, and outlier-robust box fitting. From these 3D boxes,
+we programmatically generate 3D Grounding QA from cat-
+egory names or referring expressions, and 3D Spatial Rea-
+soning QA on direction, distance, size, clock direction, and
+multi-object comparison, with questions rephrased by an
+LLM for diversity.
+3D Embodied Reasoning Data. Since embodied targets in
+3D are rarely unique, each of the 260K problems is paired
+with 3D verification targets rather than a single reference
+answer, which are used only by the reward (Sec. 3.2). (1)
+3D-REG provides 74.8K problems from RoboRefIt [31],
+RefCOCO [57], and RoboPoint [58], where each target
+mask is back-projected with the MoGe-3 geometry and fit-
+ted with an oriented 3D box. (2) 3D-OFG provides 40K
+problems from HANDAL [13], where the meshes of func-
+tional parts are rendered into the current view and filtered by
+the observed depth to keep only the visible surface. Ques-
+tions describe the intended use (e.g., “Which part should
+be held to cut vegetables?”). (3) 3D-RRG provides 52.7K
+problems. For placement, the final position of the manipu-
+lated object in DROID, BridgeData V2, and Galaxea Open-
+World is transformed into the initial camera frame and
+paired with the support surface from the re-annotated depth.
+For relational regions, the positive points of RoboPoint are
+lifted to 3D. (4) 3D-TG provides 92.8K trajectories, in-
+cluding 60.2K object-centric and 32.6K end-effector traces,
+from real episodes in DROID and AgiBot [4] and simulated
+episodes in RoboTwin [32]. After segmenting each episode
+by gripper-closure events, we read end-effector traces at the
+grasp point from the recorded poses. Defined on the robot
+rather than the object, they cover both the approach and the
+grasped motion, and also specify manipulation whose ob-
+ject motion is hard to describe, such as opening articulated
+objects. Object-centric traces are obtained by tracking the
+manipulated object with Grounded-SAM, SAM 2 [39], and
+Point2Pose [27], and refined in GTSAM [8] with rigid at-
+tachment to the gripper during grasping. Both traces are
+transformed into the first camera frame and downsampled
+to T ordered waypoints. More details are provided in the
+supplementary material.
+3.4. Action Execution of Robo3D-VLM
+Since every output of Robo3D-VLM is a set of 3D points
+in the camera frame, it is transformed to the robot base
+frame via the camera extrinsics and executed directly, with-
+out looking up depth or lifting 2D predictions to 3D. The
+robot thus executes exactly the geometry the model rea-
+sons about, free from background depth errors and able
+to reach free-space targets. Robo3D-VLM can be coupled
+with a motion planner for zero-shot control or, similar to
+HAMSTER [26], serve as a high-level planner for learning-
+based policies. Here, predicted trajectories are interpolated
+and executed with cuRobo [46].
+An object-centric trace
+is mapped to end-effector waypoints with the grasp offset,
+whereas an end-effector trace is followed directly and fur-
+ther specifies how the robot interacts with the object, which
+is essential for complex manipulation such as opening artic-
+ulated objects.
+4. Experiments
+We evaluate Robo3D-VLM in two dimensions: reason-
+ing, on six spatial reasoning benchmarks and the proposed
+Robo3D-Bench, and execution, on seven simulated tasks
+in SimplerEnv [25] and five real-world tasks on a Franka
+robot.
+All robotic evaluations are conducted zero-shot,
+without any robot-specific action training.
+Implementation Details.
+We adopt Qwen2.5-VL-7B-
+Instruct [1] as the base model. First, we perform the two-
+step SFT on the 3D spatial understanding data of Robo3D-
+3M, followed by a brief cold-start SFT. Then, we con-
+tinue training with RFT on the 3D embodied reasoning data
+of Robo3D-3M. Unless otherwise specified, Robo3D-VLM
+takes an RGB image and its aligned point cloud as input,
+where the point cloud is estimated by MoGe-3 [22] for im-
+ages without sensor depth. More details are provided in the
+5
+
+
+Table 1. Performance comparison on spatial understanding benchmarks. Best results are in bold and second best are underlined.
+Model
+CVBench
+BLINK
+CRPE
+SAT
+RoboSp. EmbSp. Rank↓
+2DRel
+3DDep
+3DDis ObjLoc RelDep
+SpRel
+Subj.
+Pred.
+Obj.
+Val
+Real
+All
+Test
+GPT-4o
+85.5
+87.8
+78.2
+59.8
+74.2
+69.2
+81.9
+71.8
+73.6
+49.4
+57.5
+44.4
+49.1
+9.8
+GPT-5.6 Sol
+95.9
+94.3
+87.2
+77.9
+90.3
+82.5
+88.5
+76.0
+80.6
+84.0
+88.7
+65.1
+80.7
+3.2
+Qwen3-VL-8B
+94.0
+95.7
+90.2
+71.3
+83.9
+86.0
+77.9
+68.4
+74.9
+55.5
+74.0
+67.3
+79.8
+5.9
+InternVL3.5-8B
+92.9
+85.7
+83.0
+64.8
+79.8
+83.9
+74.2
+57.8
+65.6
+56.4
+58.7
+54.2
+68.4
+9.5
+RoboBrain2.5-8B
+94.5
+96.2
+91.2
+61.5
+86.3
+82.5
+75.8
+65.2
+70.3
+59.6
+67.3
+63.8
+75.0
+7.1
+VeBrain
+84.5
+77.7
+76.5
+51.6
+71.8
+85.3
+78.1
+62.3
+70.3
+60.9
+66.0
+44.0
+67.8
+9.9
+MiMo-Embodied
+96.2
+92.8
+87.0
+56.6
+79.0
+81.8
+78.1
+66.4
+70.9
+66.9
+70.0
+57.7
+75.9
+7.2
+Pelican-VL-1.0
+86.9
+82.8
+81.2
+51.6
+79.0
+83.2
+79.6
+62.5
+69.6
+59.9
+66.7
+56.2
+70.4
+9.1
+Embodied-R1.5
+94.9
+96.3
+87.3
+67.2
+85.5
+78.3
+82.4
+68.4
+71.2
+83.6
+74.0
+71.1
+75.9
+5.5
+Robo3D-SFT
+94.6
+96.8
+91.4
+76.2
+89.6
+80.1
+87.5
+72.6
+78.9
+84.9
+76.7
+78.4
+86.5
+3.5
+Robo3D-VLM w/o 3D
+94.8
+93.1
+86.2
+74.9
+85.3
+79.8
+87.9
+72.9
+79.1
+83.2
+75.8
+72.6
+82.1
+4.9
+Robo3D-VLM
+95.2
+98.0
+93.5
+78.7
+91.9
+80.4
+89.2
+74.3
+80.4
+87.1
+79.3
+81.3
+89.3
+1.9
+Table 2. Performance on embodied pointing benchmarks. W2P,
+VA-P, and PA denote Where2Place, VABench-Point, and Part-
+Afford, respectively.
+Model
+RoboRefIt
+W2P
+VA-P
+PA
+Robo3D-P
+GPT-5.6 Sol
+86.9
+61.5
+59.5
+70.8
+9.1
+Qwen3-VL-8B
+83.6
+64.0
+42.3
+48.7
+3.8
+MiMo-Embodied
+82.3
+63.6
+46.9
+65.5
+0.4
+RoboBrain2.5
+84.6
+70.0
+39.0
+25.2
+7.3
+Pelican-VL-1.0
+74.9
+57.8
+14.5
+28.8
+0.1
+Embodied-R1.5
+88.4
+74.0
+73.7
+82.9
+8.5
+Robo3D-VLM
+89.2
+75.0
+77.7
+87.1
+72.0
+supplementary material.
+4.1. Evaluation of 3D Spatial Understanding
+Setup.
+We evaluate on six public benchmarks:
+CV-
+Bench [48], BLINK [11], CRPE [52], SAT [40], RoboSpa-
+tial [45], and EmbSpatial-Bench [9], with point clouds esti-
+mated by MoGe-3 [22]. Baselines include general-purpose
+VLMs (e.g., GPT-5.6 Sol and Qwen3-VL-8B) and em-
+bodied VLMs (e.g., RoboBrain2.5, MiMo-Embodied, and
+Embodied-R1.5), and we report the average rank over all
+13 metrics. We also report two ablations: Robo3D-SFT,
+trained on the same data with SFT in place of RFT, and
+Robo3D-VLM w/o 3D, which takes only RGB input.
+Results. As shown in Tab. 1, Robo3D-VLM achieves the
+best average rank of 1.9 with only 7B parameters, outper-
+forming GPT-5.6 Sol (3.2) and Embodied-R1.5 (5.5). The
+gains are most pronounced on 3D metrics: it ranks first on
+3D depth and distance in CV-Bench and relative depth in
+BLINK, and surpasses the second-best baseline by 10.2 and
+8.6 points on RoboSpatial and EmbSpatial-Bench. Remov-
+ing the 3D visual encoding drops these five 3D metrics by
+6.9 points on average but the 2D relation metrics by only
+0.5, indicating that the gains stem from metric 3D aware-
+ness. Moreover, Robo3D-VLM outperforms Robo3D-SFT
+on all 13 metrics, showing that RFT on the embodied rea-
+soning chain also strengthens 3D spatial understanding.
+Table 3. Performance comparison on visual trace benchmarks. “–”
+indicates no support for 3D trace output. Lowest errors are in bold
+and second lowest are underlined.
+Model
+ShareRobot-V
+VABench-V
+Robo3D-T
+RMSE↓
+DFD↓
+RMSE↓
+DFD↓
+RMSE↓
+DFD↓
+GPT-5.6 Sol
+19.63
+27.89
+11.45
+16.04
+20.07
+28.55
+Qwen3-VL-8B
+22.58
+32.47
+15.30
+21.80
+39.43
+47.69
+RoboBrain2.5
+14.24
+19.97
+14.04
+19.42
+18.10
+25.70
+Embodied-R1
+23.20
+32.90
+9.04
+12.21
+–
+–
+Embodied-R1.5
+15.79
+22.64
+7.00
+9.83
+21.50
+30.50
+Robo3D-VLM
+13.42
+18.28
+9.11
+12.82
+9.65
+14.52
+4.2. Evaluation of 3D Embodied Reasoning
+Robo3D-Bench. Since existing embodied pointing bench-
+marks evaluate predictions only in the image plane, we
+present Robo3D-Bench, a challenging benchmark that ver-
+ifies embodied reasoning directly in 3D across diverse real-
+world and simulated manipulation scenes. It contains 1,400
+test questions in two sub-benchmarks. Robo3D-P has 800
+questions evenly covering object referring, spatial relations,
+functional contact surfaces, and placement regions, each an-
+swered with a single 3D point that succeeds only if it lies
+within 5 cm of the target geometry and its projection falls
+inside the target region.
+Robo3D-T has 600 trajectories
+evenly split between object-centric and end-effector traces,
+each answered with 8 ordered 3D waypoints and evaluated
+by RMSE and DFD. All test questions are disjoint from the
+training data at both the image and episode levels.
+Setup.
+We evaluate 3D-REG on RoboRefIt [31], 3D-
+RRG on Where2Place [58] and VABench-Point [59], and
+3D-OFG on Part-Afford [60] by projecting the predicted
+3D points onto the image, while Robo3D-P evaluates all
+three capabilities directly in 3D. For 3D-TG, we follow
+ShareRobot-V [17] and VABench-V [59] for 2D traces
+and use Robo3D-T for both object-centric and end-effector
+traces in 3D. On Robo3D-Bench, each baseline predicts 3D
+points through its native output interface from the RGB im-
+age and camera intrinsics. Results are presented in Tabs. 2
+and 3.
+(O1) Existing VLMs suffer from a severe pixel-to-space
+gap. Baselines perform reasonably on 2D pointing bench-
+6
+
+
+Table 4. SimplerEnv evaluation on WidowX and Google Robot. Best results are in bold and second best are underlined.
+Method
+WidowX Robot (Visual Matching)
+Google Robot (Variant Aggregation)
+Spoon
+Carrot
+Stack
+Eggplant
+Avg.
+Coke Can
+Move Near
+Drawer
+Avg.
+OpenVLA
+4.2
+0.0
+0.0
+12.5
+4.2
+60.8
+67.7
+28.8
+52.4
+SpatialVLA
+16.7
+25.0
+29.2
+100.0
+42.7
+88.0
+72.7
+41.8
+67.5
+π0-FAST
+29.1
+21.9
+10.8
+66.6
+32.1
+77.6
+68.2
+31.3
+59.0
+π0.5
+49.3
+64.7
+44.7
+69.7
+57.1
+87.4
+73.5
+50.5
+70.5
+GR00T-N1.5
+75.3
+54.3
+57.0
+61.3
+62.0
+69.3
+68.7
+35.8
+57.9
+GR00T-N1.6
+64.5
+65.5
+5.5
+93.0
+57.1
+89.6
+68.3
+59.5
+72.5
+MOKA
+45.8
+41.6
+33.3
+12.5
+33.3
+56.1
+45.8
+18.3
+40.1
+SoFar
+55.5
+56.9
+62.5
+40.2
+53.8
+93.1
+62.5
+40.3
+65.3
+RoboPoint
+16.7
+20.8
+8.3
+25.0
+17.7
+18.1
+20.8
+0.0
+13.0
+FSD
+41.6
+50.0
+33.3
+37.5
+40.6
+87.4
+53.8
+0.0
+47.1
+Embodied-R1
+62.5
+68.0
+36.1
+58.3
+56.2
+93.1
+79.2
+25.0
+65.8
+Robo3D-VLM (Ours)
+95.8
+91.7
+65.9
+100.0
+88.4
+97.2
+79.2
+58.3
+78.2
+put lid on pot
+Put the mushroom in the pot
+grasp the turner
+G.S.
+Q.V.
+R.B.
+Ours
+3D-OFG
+G.S.
+Q.V.
+R.B.
+Ours
+3D-TG
+G.S.
+Q.V.
+R.B.
+Ours
+3D-REG
+G.S.
+Q.V.
+R.B.
+Ours
+3D-RRG
+pass me the medicine bottle
+Figure 3. Qualitative comparison of 3D embodied reasoning.
+We compare GPT-5.6 Sol (G.S.), Qwen3-VL-8B (Q.V.), Robo-
+Brain 2.5 (R.B.), and Robo3D-VLM (Ours) on Robo3D-Bench.
+All predictions are visualized in the point cloud. ✓and ✗denote
+success and failure under the 3D criterion.
+marks, e.g., Embodied-R1.5 reaches 88.4% on RoboRe-
+fIt and 82.9% on Part-Afford, yet none exceeds 9.1% on
+Robo3D-P: even when their projections fall inside the tar-
+get region, the predicted depth often deviates by more than
+5 cm. Accurate pointing in the image plane thus does not
+translate into correct grounding in 3D, which cannot be ob-
+tained by simply attaching depth to 2D predictions.
+(O2) Robo3D-VLM grounds every capability of the
+chain accurately in 3D. As shown in Tab. 2, Robo3D-VLM
+achieves the best results on all four 2D pointing benchmarks
+across 3D-REG, 3D-RRG, and 3D-OFG, showing that rea-
+soning in 3D does not compromise accuracy in the image
+plane, and reaches 72.0% on Robo3D-P, outperforming the
+strongest baseline by over 60 points. As visualized in Fig. 3,
+the baselines often place points on the wrong object or off
+the target in 3D, whereas Robo3D-VLM succeeds on every
+step of the chain.
+(O3) Robo3D-VLM generates accurate 3D trajectories
+for both objects and end-effectors. As shown in Tab. 3,
+Robo3D-VLM reduces the RMSE and DFD of the strongest
+baseline on Robo3D-T by 47% and 44%, while 2D-only
+models such as Embodied-R1 cannot produce 3D trajecto-
+ries at all. It also achieves the lowest errors on ShareRobot-
+V and remains competitive on VABench-V.
+4.3. Evaluation of Robo3D-VLM for Robot Manip-
+ulation
+SimplerEnv Simulation. We evaluate zero-shot manipu-
+lation in SimplerEnv [25] under the Visual Matching set-
+ting on WidowX and the Variant Aggregation setting on
+Google Robot, which varies backgrounds, lighting, dis-
+tractors, table textures, and camera poses, executing the
+predicted 3D trajectories as in Sec. 3.4.
+Baselines in-
+clude VLA models (OpenVLA [20], SpatialVLA [38], π0-
+FAST [35], π0.5 [36], and GR00T-N1.5/N1.6 [33]), modular
+methods that cascade foundation models (MOKA [28] and
+SoFar [37]), and embodied VLMs that predict affordance
+points or visual traces (RoboPoint [58], FSD [59], and
+Embodied-R1 [60]). As shown in Tab. 4, Robo3D-VLM
+achieves 88.4% and 78.2%, surpassing the strongest base-
+lines by 26.4 and 5.7 points without any robot-specific ac-
+tion training, and its lead under Variant Aggregation demon-
+strates robustness to visual variations. Compared with em-
+bodied VLMs that reason in the image plane, the gains re-
+flect the value of grounding embodied reasoning in 3D. On
+Stack Blocks, whose target lies in free space above the bot-
+tom block and cannot be recovered from 2D predictions,
+Robo3D-VLM improves the best embodied VLM result
+from 36.1% to 65.9%. Open/Close Drawer involves com-
+plex articulated manipulation that cannot be specified by
+object-centric traces alone; by predicting 3D end-effector
+trajectories, Robo3D-VLM achieves 58.3%, whereas mod-
+ular methods and embodied VLMs achieve at most 40.3%.
+Real-World Robot Evaluation. We deploy Robo3D-VLM
+on a Franka robot with a third-person Intel RealSense D455
+RGB-D camera, and design five tasks (Fig. 4) that probe
+different steps of the 3D embodied reasoning chain. Each
+task is tested over 10 trials in unseen scenes.
+We com-
+pare against OpenVLA-OFT [21] and π0.5 [36], fine-tuned
+with 50 demonstrations per task, as well as MOKA [28] and
+Embodied-R1 [60], evaluated zero-shot like ours.
+7
+
+
+Figure 4. Real-world tasks. From left to right, Apple to Bowl (3D-REG), Pot on Plate (3D-OFG), Middle Block (3D-SU), Stack Blocks
+(3D-RRG), and Open Drawer (3D-TG), each probing a different step of the 3D embodied reasoning chain.
+Table 5. Real-world evaluation on a Franka robot (10 trials per
+task). VLA models are fine-tuned with 50 demonstrations per task,
+and the other methods are zero-shot.
+Method
+Apple
+to Bowl
+Pot on
+Plate
+Middle
+Block
+Stack
+Blocks
+Open
+Drawer
+Avg.
+OpenVLA-OFT
+80.0
+40.0
+10.0
+40.0
+10.0
+36.0
+π0.5
+90.0
+60.0
+10.0
+50.0
+10.0
+44.0
+MOKA
+60.0
+40.0
+50.0
+10.0
+50.0
+42.0
+Embodied-R1
+100.0
+70.0
+60.0
+20.0
+0.0
+50.0
+Robo3D-VLM (Ours) 100.0
+100.0
+90.0
+70.0
+80.0
+88.0
+Long Horizon Task: Open the drawer and put the apple inside.
+Subtask 1
+Subtask 2
+Result
+Contact-rich Task: Wipe the flat surface.
+Robo3D-VLM
+Figure 5. Long-horizon and contact-rich manipulation. In the
+top row, GPT-4o decomposes the instruction into sub-tasks, each
+solved by Robo3D-VLM in 3D. In the bottom row, Robo3D-VLM
+wipes off the writing in the red box with a predicted 3D end-
+effector trajectory under impedance control.
+As shown in Tab. 5, Robo3D-VLM achieves an 88.0%
+zero-shot success rate, outperforming the strongest base-
+line by 38.0 points. The fine-tuned VLAs succeed in sim-
+ple pick-and-place but drop to 10.0% on Middle Block
+and Open Drawer, as imitation from limited demonstra-
+tions fails to capture the spatial relations in the instruction.
+Among zero-shot baselines, MOKA suffers from error ac-
+cumulation across its cascaded modules, while Embodied-
+R1 can only lift its 2D points to the observed surface, which
+collapses the stacking target onto the red block (20.0%), and
+its object-centric traces cannot specify how the gripper pulls
+the drawer (0.0%). In contrast, Robo3D-VLM achieves at
+least 70.0% on every task, as every step of its reasoning is
+grounded in 3D and executed directly.
+Qualitative Analysis in Complex Scenarios. We further
+examine how the 3D embodied reasoning chain extends be-
+Table 6. Ablation study. Reward denotes whether rewards are
+computed in 3D or in the image plane (2D).
+ID
+3D
+RFT
+Think Reward
+W2P
+Robo3D-P
+Robo3D-T
+Enc.
+SR↑
+SR↑
+RMSE↓
+DFD↓
+A
+✗
+✓
+✓
+3D
+73.8
+41.5
+15.82
+22.47
+B
+✓
+✗
+✗
+–
+63.5
+45.2
+13.94
+20.15
+C
+✓
+✓
+✗
+3D
+73.2
+67.4
+10.38
+15.61
+D
+✓
+✓
+✓
+2D
+74.6
+52.6
+12.85
+18.93
+E
+✓
+✓
+✓
+3D
+75.0
+72.0
+9.65
+14.52
+yond single-step manipulation (Fig. 5). (1) Long-horizon
+tasks. For instructions such as “open the drawer and put the
+green apple into it”, GPT-4o [34] decomposes the instruc-
+tion into sub-tasks, and Robo3D-VLM solves each on the
+current observation, e.g., an end-effector trajectory to pull
+the drawer open, followed by referring and placement for
+the apple inside the revealed drawer. (2) Contact-rich ma-
+nipulation. Wiping the writing off a board involves no ob-
+ject to be moved, so its motion can only be specified on the
+robot side. Robo3D-VLM predicts a 3D end-effector trajec-
+tory along the board surface, executed with an impedance
+controller to maintain stable contact.
+4.4. Ablation Study
+We ablate the key designs in Tab. 6, with all variants trained
+on the same data and number of steps.
+Pixel-aligned 3D visual encoding is essential for 3D
+grounding. Removing it (ID A vs. E) reduces Robo3D-
+P by 30.5 points and increases the Robo3D-T RMSE by
+6.17, while W2P drops by only 1.2 points: without geom-
+etry aligned with the visual tokens, the model still locates
+targets in the image plane but fails to infer their 3D posi-
+tions.
+RFT generalizes embodied reasoning to 3D targets. With
+the same data, RFT (ID C) improves Robo3D-P over SFT
+(ID B) by 22.2 points, more than twice its 9.7-point gain
+on W2P, as it reinforces any prediction satisfying the 3D
+constraint rather than imitating a single answer. Thinking
+further improves Robo3D-P by 4.6 points and reduces the
+Robo3D-T DFD by 1.09 (ID C vs. E).
+Rewards must be computed in 3D. With image-plane
+rewards (ID D), W2P remains almost unchanged (74.6%
+vs. 75.0%), but Robo3D-P drops by 19.4 points and
+the Robo3D-T RMSE increases by 3.20, since such re-
+wards credit predictions with correct projections but wrong
+8
+
+
+depths, reintroducing the pixel-to-space gap during train-
+ing.
+5. Conclusion
+We present Robo3D-VLM, a 3D-aware VLM that grounds
+the full chain of embodied reasoning in 3D, from spatial
+understanding, object referring, and functional affordance
+to placement and object-centric and end-effector trajecto-
+ries. It perceives metric geometry through a pixel-aligned
+3D visual encoding, acquires 3D spatial understanding via
+SFT, and extends it to embodied reasoning via RFT with
+rewards computed in 3D. Together with Robo3D-3M and
+Robo3D-Bench, extensive experiments show that Robo3D-
+VLM outperforms existing methods on spatial understand-
+ing and embodied reasoning, and achieves zero-shot manip-
+ulation in both simulation and the real world.
+LLM Usage Statement
+Large language models were used to assist with language
+editing, LaTeX formatting, and the preparation of figure
+layouts. All research ideas, methods, experiments, and re-
+sults were conceived, conducted, and verified by the au-
+thors, who take full responsibility for the content of this
+paper.
+References
+[1] Shuai Bai, Keqin Chen, Xuejing Liu, Jialin Wang, Wenbin
+Ge, Sibo Song, Kai Dang, Peng Wang, Shijie Wang, Jun
+Tang, et al. Qwen2.5-VL technical report. arXiv preprint
+arXiv:2502.13923, 2025. 5
+[2] Kevin Black, Noah Brown, Danny Driess, Adnan Esmail,
+Michael Equi, Chelsea Finn, Niccolo Fusai, Lachy Groom,
+Karol Hausman, Brian Ichter, et al. π0: A vision-language-
+action flow model for general robot control. arXiv preprint
+arXiv:2410.24164, 2024. 1
+[3] Anthony Brohan, Noah Brown, Justice Carbajal, Yevgen
+Chebotar, Xi Chen, Krzysztof Choromanski, Tianli Ding,
+Danny Driess, Avinava Dubey, Chelsea Finn, et al.
+RT-
+2: vision-language-action models transfer web knowledge to
+robotic control. In CoRL, pages 2165–2183. PMLR, 2023. 1
+[4] Qingwen Bu, Jisong Cai, Li Chen, Xiuqi Cui, Yan Ding,
+Siyuan Feng, Shenyuan Gao, Xindong He, Xu Huang, Shu
+Jiang, et al. AgiBot World Colosseo: A large-scale manip-
+ulation platform for scalable and intelligent embodied sys-
+tems. In IROS, 2025. 5
+[5] Wenxiao Cai, Iaroslav Ponomarenko, Jianhao Yuan, Xiaoqi
+Li, Wankou Yang, Hao Dong, and Bo Zhao. SpatialBot: Pre-
+cise spatial understanding with vision language models. In
+ICRA, 2025. 3
+[6] An-Chieh Cheng, Hongxu Yin, Yang Fu, Qiushan Guo, Rui-
+han Yang, Jan Kautz, Xiaolong Wang, and Sifei Liu. Spatial-
+RGPT: Grounded spatial reasoning in vision language mod-
+els. In NeurIPS, 2024. 3
+[7] Angela Dai, Angel X. Chang, Manolis Savva, Maciej Hal-
+ber, Thomas Funkhouser, and Matthias Nießner. ScanNet:
+Richly-annotated 3D reconstructions of indoor scenes.
+In
+CVPR, 2017. 5
+[8] Frank Dellaert.
+Factor graphs and GTSAM: A hands-on
+introduction. Technical Report GT-RIM-CP&R-2012-002,
+Georgia Institute of Technology, 2012. 5
+[9] Mengfei Du, Binhao Wu, Zejun Li, Xuanjing Huang, and
+Zhongyu Wei.
+EmbSpatial-Bench: Benchmarking spatial
+understanding for embodied tasks with large vision-language
+models. In ACL, 2024. 6
+[10] Zhiwen Fan, Jian Zhang, Renjie Li, Junge Zhang, Run-
+jin Chen, Hezhen Hu, Kevin Wang, Peihao Wang, Huaizhi
+Qu, Shijie Zhou, Dilin Wang, Zhicheng Yan, Hongyu Xu,
+Justin Theiss, Tianlong Chen, Jiachen Li, Zhengzhong Tu,
+Zhangyang Wang, and Rakesh Ranjan.
+VLM-3R: vision-
+language models augmented with instruction-aligned 3d re-
+construction. In CVPR, pages 31054–31065. Computer Vi-
+sion Foundation, 2026. 3
+[11] Xingyu Fu, Yushi Hu, Bangzheng Li, Yu Feng, Haoyu Wang,
+Xudong Lin, Dan Roth, Noah A. Smith, Wei-Chiu Ma, and
+Ranjay Krishna. BLINK: Multimodal large language models
+can see but not perceive. In ECCV, 2024. 6
+[12] Gemini Robotics Team,
+Saminda Abeyruwan,
+Joshua
+Ainslie, Jean-Baptiste Alayrac, et al.
+Gemini robotics:
+Bringing AI into the physical world.
+arXiv preprint
+arXiv:2503.20020, 2025. 1, 3
+[13] Andrew Guo, Bowen Wen, Jianhe Yuan, Jonathan Tremblay,
+Stephen Tyree, Jeffrey Smith, and Stan Birchfield. HAN-
+DAL: A dataset of real-world manipulable object categories
+with pose annotations, affordances, and reconstructions. In
+IROS, 2023. 5
+[14] Daya Guo, Dejian Yang, Haowei Zhang, Junxiao Song,
+Peiyi Wang, Qihao Zhu, Runxin Xu, Ruoyu Zhang, Shi-
+rong Ma, Xiao Bi, et al. Deepseek-r1 incentivizes reasoning
+in llms through reinforcement learning. Nature, 645(8081):
+633–638, 2025. 3
+[15] Wenlong Huang, Chen Wang, Yunzhu Li, Ruohan Zhang,
+and Li Fei-Fei.
+ReKep: Spatio-temporal reasoning of re-
+lational keypoint constraints for robotic manipulation.
+In
+CoRL, 2024. 3
+[16] Wenxuan Huang, Bohan Jia, Shaosheng Cao, Zheyu Ye, Zhe
+Xu, Yao Hu, Shaohui Lin, et al. Vision-r1: Incentivizing
+reasoning capability in multimodal large language models.
+In International Conference on Learning Representations,
+pages 63794–63812, 2026. 3
+[17] Yuheng Ji, Huajie Tan, Jiayu Shi, Xiaoshuai Hao, Yuan
+Zhang, Hengyuan Zhang, Pengwei Wang, Mengdi Zhao, Yao
+Mu, Pengju An, et al. RoboBrain: A unified brain model for
+robotic manipulation from abstract to concrete. In CVPR,
+2025. 1, 3, 6
+[18] Tao Jiang, Tianyuan Yuan, Yicheng Liu, Chenhao Lu, Jian-
+ning Cui, Xiao Liu, Shuiqi Cheng, Jiyang Gao, Huazhe Xu,
+and Hang Zhao. Galaxea open-world dataset and G0 dual-
+system VLA model. arXiv preprint arXiv:2509.00576, 2025.
+5
+[19] Alexander Khazatsky, Karl Pertsch, Suraj Nair, Ashwin Bal-
+akrishna, Sudeep Dasari, Siddharth Karamcheti, Soroush
+9
+
+
+Nasiriany, Mohan Kumar Srirama, Lawrence Yunliang
+Chen, Kirsty Ellis, et al. DROID: A large-scale in-the-wild
+robot manipulation dataset. In RSS, 2024. 5
+[20] Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, Ted Xiao,
+Ashwin Balakrishna, Suraj Nair, Rafael Rafailov, Ethan Paul
+Foster, Pannag R. Sanketi, Quan Vuong, Thomas Kollar,
+Benjamin Burchfiel, Russ Tedrake, Dorsa Sadigh, Sergey
+Levine, Percy Liang, and Chelsea Finn. Openvla: An open-
+source vision-language-action model. In CoRL, pages 2679–
+2713. PMLR, 2024. 1, 7
+[21] Moo Jin Kim, Chelsea Finn, and Percy Liang. Fine-tuning
+vision-language-action models: Optimizing speed and suc-
+cess. arXiv preprint arXiv:2502.19645, 2025. 7
+[22] Lingyu Kong, Ruicheng Li, Ruicheng Wang, Sicheng
+Xu, Chengtang Yao, Jianfeng Xiang, and Jiaolong Yang.
+MoGe-3: Fine-detail monocular geometry estimation with
+self-guided sparse volumetric refinement.
+arXiv preprint
+arXiv:2607.17967, 2026. 5, 6
+[23] Alina Kuznetsova, Hassan Rom, Neil Alldrin, Jasper Ui-
+jlings, Ivan Krasin, Jordi Pont-Tuset, Shahab Kamali, Stefan
+Popov, Matteo Malloci, Alexander Kolesnikov, Tom Duerig,
+and Vittorio Ferrari. The open images dataset V4: Unified
+image classification, object detection, and visual relationship
+detection at scale. IJCV, 128(7):1956–1981, 2020. 5
+[24] Justin Lazarow, David Griffiths, Gefen Kohavi, Francisco
+Crespo, and Afshin Dehghan. Cubify anything: Scaling in-
+door 3D object detection. In CVPR, 2025. 5
+[25] Xuanlin Li, Kyle Hsu, Jiayuan Gu, Oier Mees, Karl Pertsch,
+Homer Rich Walke, Chuyuan Fu, Ishikaa Lunawat, Isabel
+Sieh, Sean Kirmani, Sergey Levine, Jiajun Wu, Chelsea
+Finn, Hao Su, Quan Vuong, and Ted Xiao. Evaluating real-
+world robot manipulation policies in simulation. In CoRL,
+pages 3705–3728. PMLR, 2024. 5, 7
+[26] Yi Li, Yuquan Deng, Jesse Zhang, Joel Jang, Marius Mem-
+mel, Raymond Yu, Caelan Reed Garrett, Fabio Ramos, Di-
+eter Fox, Anqi Li, Abhishek Gupta, and Ankit Goyal. HAM-
+STER: Hierarchical action models for open-world robot ma-
+nipulation. In ICLR, 2025. 1, 3, 5
+[27] Tzu-Yuan Lin, Ho Jae Lee, Kevin Doherty, Yonghyeon
+Lee, and Sangbae Kim. Point2Pose: Occlusion-recovering
+6D pose tracking and 3D reconstruction for multiple un-
+known objects via 2D point trackers.
+arXiv preprint
+arXiv:2604.10415, 2026. 5
+[28] Fangchen Liu, Kuan Fang, Pieter Abbeel, and Sergey Levine.
+MOKA: Open-world robotic manipulation through mark-
+based visual prompting. In RSS, 2024. 1, 3, 7
+[29] Yuqi Liu, Bohao Peng, Zhisheng Zhong, Zihao Yue, Fanbin
+Lu, Bei Yu, and Jiaya Jia. Seg-Zero: Reasoning-chain guided
+segmentation via cognitive reinforcement.
+arXiv preprint
+arXiv:2503.06520, 2025. 3
+[30] Ziyu Liu, Zeyi Sun, Yuhang Zang, Xiaoyi Dong, Yuhang
+Cao, Haodong Duan, Dahua Lin, and Jiaqi Wang. Visual-
+RFT: Visual reinforcement fine-tuning. In ICCV, 2025. 3
+[31] Yuhao Lu, Yixuan Fan, Beixing Deng, Fangfu Liu, Yali
+Li, and Shengjin Wang.
+VL-Grasp: A 6-dof interactive
+grasp policy for language-oriented objects in cluttered indoor
+scenes. In IROS, 2023. 5, 6
+[32] Yao Mu, Tianxing Chen, Zanxin Chen, Shijia Peng, Zhiqian
+Lan, Zeyu Gao, Zhixuan Liang, Qiaojun Yu, Yude Zou,
+Mingkun Xu, Lunkai Lin, Zhiqiang Xie, Mingyu Ding, and
+Ping Luo. RoboTwin: Dual-arm robot benchmark with gen-
+erative digital twins. In CVPR, 2025. 5
+[33] NVIDIA, Johan Bjorck, Fernando Casta˜neda, Nikita Cherni-
+adev, Xingye Da, Runyu Ding, Linxi Fan, et al. GR00T N1:
+An open foundation model for generalist humanoid robots.
+arXiv preprint arXiv:2503.14734, 2025. 7
+[34] OpenAI, Aaron Hurst, Adam Lerer, Adam P. Goucher, Adam
+Perelman, et al.
+GPT-4o system card.
+arXiv preprint
+arXiv:2410.21276, 2024. 8
+[35] Karl Pertsch, Kyle Stachowicz, Brian Ichter, Danny Driess,
+Suraj Nair,
+Quan Vuong,
+Oier Mees,
+Chelsea Finn,
+and Sergey Levine.
+FAST: Efficient action tokeniza-
+tion for vision-language-action models.
+arXiv preprint
+arXiv:2501.09747, 2025. 7
+[36] Physical Intelligence, Kevin Black, Noah Brown, James
+Darpinian, Karan Dhabalia, Danny Driess, et al. π0.5: A
+vision-language-action model with open-world generaliza-
+tion. arXiv preprint arXiv:2504.16054, 2025. 7
+[37] Zekun Qi, Wenyao Zhang, Yufei Ding, Runpei Dong, Xin-
+qiang Yu, Jingwen Li, Lingyun Xu, Baoyu Li, Xialin He,
+Guofan Fan, Jiazhao Zhang, Jiawei He, Jiayuan Gu, Xin Jin,
+Kaisheng Ma, Zhizheng Zhang, He Wang, and Li Yi. So-
+Far: Language-grounded orientation bridges spatial reason-
+ing and object manipulation. In NeurIPS, 2025. 1, 3, 7
+[38] Delin Qu, Haoming Song, Qizhi Chen, Yuanqi Yao, Xinyi
+Ye, Yan Ding, Zhigang Wang, JiaYuan Gu, Bin Zhao,
+Dong Wang, et al. Spatialvla: Exploring spatial represen-
+tations for visual-language-action model.
+arXiv preprint
+arXiv:2501.15830, 2025. 7
+[39] Nikhila Ravi, Valentin Gabeur, Yuan-Ting Hu, Ronghang
+Hu, Chaitanya Ryali, Tengyu Ma, Haitham Khedr, Roman
+R¨adle, Chloe Rolland, Laura Gustafson, et al. SAM 2: Seg-
+ment anything in images and videos. In ICLR, 2025. 5
+[40] Arijit Ray, Jiafei Duan, Ellis Brown, Reuben Tan, Dina
+Bashkirova, Rose Hendrix, Kiana Ehsani, Aniruddha Kem-
+bhavi, Bryan A. Plummer, Ranjay Krishna, Kuo-Hao Zeng,
+and Kate Saenko. SAT: Dynamic spatial aptitude training for
+multimodal language models. In COLM, 2025. 6
+[41] Tianhe Ren, Shilong Liu, Ailing Zeng, Jing Lin, Kunchang
+Li, He Cao, Jiayu Chen, Xinyu Huang, Yukang Chen, Feng
+Yan, et al. Grounded SAM: Assembling open-world models
+for diverse visual tasks. arXiv preprint arXiv:2401.14159,
+2024. 5
+[42] Shuai Shao, Zeming Li, Tianyuan Zhang, Chao Peng, Gang
+Yu, Xiangyu Zhang, Jing Li, and Jian Sun.
+Objects365:
+A large-scale, high-quality dataset for object detection. In
+ICCV, 2019. 5
+[43] Zhihong Shao, Peiyi Wang, Qihao Zhu, Runxin Xu, Junxiao
+Song, Xiao Bi, Haowei Zhang, Mingchuan Zhang, Y. K. Li,
+Y. Wu, and Daya Guo. DeepSeekMath: Pushing the limits
+of mathematical reasoning in open language models. arXiv
+preprint arXiv:2402.03300, 2024. 3, 4
+[44] Haozhan Shen, Peng Liu, Jingcheng Li, Chunxin Fang, Yibo
+Ma, Jiajia Liao, Qiaoli Shen, Zilun Zhang, Kangjia Zhao,
+10
+
+
+Qianqian Zhang, et al. VLM-R1: A stable and generaliz-
+able R1-style large vision-language model. arXiv preprint
+arXiv:2504.07615, 2025. 3
+[45] Chan Hee Song, Valts Blukis, Jonathan Tremblay, Stephen
+Tyree, Yu Su, and Stan Birchfield. RoboSpatial: Teaching
+spatial understanding to 2D and 3D vision-language models
+for robotics. In CVPR, 2025. 6
+[46] Balakumar Sundaralingam, Siva Kumar Sastry Hari, Adam
+Fishman, Caelan Garrett, Karl Van Wyk, Valts Blukis,
+Alexander Millane, Helen Oleynikova, Ankur Handa, Fabio
+Ramos, Nathan Ratliff, and Dieter Fox.
+CuRobo: Paral-
+lelized collision-free robot motion generation.
+In ICRA,
+pages 8112–8119, 2023. 5
+[47] Bin Tan, Changjiang Sun, Xiage Qin, Hanat Adai, Zelin Fu,
+Tianxiang Zhou, Han Zhang, Yinghao Xu, Xing Zhu, Yu-
+jun Shen, and Nan Xue. Masked depth modeling for spatial
+perception. arXiv preprint arXiv:2601.17895, 2026. 5
+[48] Shengbang Tong, Ellis Brown, Penghao Wu, Sanghyun
+Woo, Manoj Middepogu, Sai Charitha Akula, Jihan Yang,
+Shusheng Yang, Adithya Iyer, Xichen Pan, et al. Cambrian-
+1: A fully open, vision-centric exploration of multimodal
+LLMs. In NeurIPS, 2024. 6
+[49] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszko-
+reit, Llion Jones, Aidan N Gomez, Łukasz Kaiser, and Illia
+Polosukhin. Attention is all you need. Advances in neural
+information processing systems, 30, 2017. 3
+[50] Homer Rich Walke, Kevin Black, Tony Z. Zhao, Quan
+Vuong, Chongyi Zheng, Philippe Hansen-Estruch, An-
+dre Wang He, Vivek Myers, Moo Jin Kim, Max Du, Abra-
+ham Lee, Kuan Fang, Chelsea Finn, and Sergey Levine.
+BridgeData V2: A dataset for robot learning at scale.
+In
+CoRL, 2023. 5
+[51] Jianyuan Wang, Minghao Chen, Nikita Karaev, Andrea
+Vedaldi, Christian Rupprecht, and David Novotny. VGGT:
+Visual geometry grounded transformer. In CVPR, 2025. 3, 5
+[52] Weiyun Wang, Yiming Ren, Haowen Luo, Tiantong Li,
+Chenxiang Yan, Zhe Chen, Wenhai Wang, Qingyun Li,
+Lewei Lu, Xizhou Zhu, et al.
+The all-seeing project V2:
+Towards general relation comprehension of the open world.
+In ECCV, 2024. 6
+[53] Yuxin Wang, Lei Ke, Boqiang Zhang, Tianyuan Qu, Hanxun
+Yu, Zhenpeng Huang, Meng Yu, Dan Xu, and Dong Yu.
+N3D-VLM: Native 3D grounding enables accurate spa-
+tial reasoning in vision-language models.
+arXiv preprint
+arXiv:2512.16561, 2025. 3
+[54] Bowen Wen, Matthew Trepte, Joseph Aribido, Jan Kautz,
+Orazio Gallo, and Stan Birchfield. FoundationStereo: Zero-
+shot stereo matching. In CVPR, 2025. 5
+[55] Diankun Wu, Fangfu Liu, Yi-Hsin Hung, and Yueqi Duan.
+Spatial-MLLM: Boosting MLLM capabilities in visual-
+based spatial intelligence. In NeurIPS, 2025. 3
+[56] Jianwei Yang, Reuben Tan, Qianhui Wu, Ruijie Zheng,
+Baolin Peng, Yongyuan Liang, Yu Gu, Mu Cai, Seonghyeon
+Ye, Joel Jang, et al. Magma: A foundation model for multi-
+modal AI agents. In CVPR, 2025. 3
+[57] Licheng Yu, Patrick Poirson, Shan Yang, Alexander C. Berg,
+and Tamara L. Berg. Modeling context in referring expres-
+sions. In ECCV, 2016. 5
+[58] Wentao Yuan, Jiafei Duan, Valts Blukis, Wilbert Pumacay,
+Ranjay Krishna, Adithyavairavan Murali, Arsalan Mousa-
+vian, and Dieter Fox. RoboPoint: A vision-language model
+for spatial affordance prediction in robotics. In CoRL, 2024.
+1, 3, 5, 6, 7
+[59] Yifu Yuan, Haiqin Cui, Yibin Chen, Zibin Dong, Fei Ni,
+Longxin Kou, Jinyi Liu, Pengyi Li, Yan Zheng, and Jianye
+Hao. From seeing to doing: Bridging reasoning and decision
+for robotic manipulation. In ICLR, 2026. 1, 3, 6, 7
+[60] Yifu Yuan, Haiqin Cui, Yaoting Huang, Yibin Chen, Fei
+Ni, Zibin Dong, Pengyi Li, Yan Zheng, Hongyao Tang, and
+Jianye Hao.
+Embodied-r1: Reinforced embodied reason-
+ing for general robotic manipulation.
+In ICLR. proceed-
+ings.iclr.cc, 2026. 1, 3, 6, 7
+[61] Yifu Yuan, Yaoting Huang, Xianze Yao, Yutong Li, Shuo-
+heng Zhang, et al. Embodied-R1.5: Evolving physical in-
+telligence via embodied foundation models. arXiv preprint
+arXiv:2606.11324, 2026. 1, 3
+[62] Duo Zheng, Shijia Huang, and Liwei Wang. Video-3D LLM:
+Learning position-aware video representation for 3D scene
+understanding. In CVPR, 2025. 3
+[63] Enshen Zhou, Jingkun An, Cheng Chi, Yi Han, Shanyu
+Rong, Chi Zhang, Pengwei Wang, Zhongyuan Wang, Tiejun
+Huang, Lu Sheng, and Shanghang Zhang. RoboRefer: To-
+wards spatial referring with reasoning in vision-language
+models for robotics. In NeurIPS, 2025. 3
+[64] Enshen Zhou, Yibo Li, Jingkun An, Jiayuan Zhang, Shanyu
+Rong, Mengzhen Liu, Yi Han, Yuheng Ji, Huajie Tan, Jiawei
+He, et al. Towards spatial trace with reasoning in vision-
+language models for robotics. In European Conference on
+Computer Vision, pages 380–400. Springer, 2026. 3
+[65] Chenming Zhu, Tai Wang, Wenwei Zhang, Jiangmiao Pang,
+and Xihui Liu. Llava-3d: A simple yet effective pathway to
+empowering lmms with 3d capabilities. In 2025 IEEE/CVF
+International Conference on Computer Vision (ICCV), pages
+4295–4305. IEEE, 2025. 3
+11

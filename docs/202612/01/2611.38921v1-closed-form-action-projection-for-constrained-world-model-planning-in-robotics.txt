@@ -1,0 +1,3545 @@
+CLOSED-FORM
+ACTION
+PROJECTION
+FOR
+CON-
+STRAINED WORLD MODEL PLANNING IN ROBOTICS
+Hasan Taha Bagci
+Istanbul Technical University
+bagcih21@itu.edu.tr
+Jieyi Bi∗
+Nanyang Technological
+University
+jieyi001@e.ntu.edu.sg
+Fatma Elif Yalcindag
+Istanbul Technical University
+yalcindag22@itu.edu.tr
+Xiang Zhou
+XYZ Embodied AI
+zhoux@lamda.nju.edu.cn
+Emre Koyuncu
+Istanbul Technical University
+emre.koyuncu@itu.edu.tr
+Zhiguang Cao
+Singapore Management
+University
+zgcao@smu.edu.sg
+ABSTRACT
+Physical control systems face hard constraints at every manipulation step, such
+as strict bounds on contact force and velocity. However, existing reward-driven
+reinforcement learning struggles to enforce these limits. This challenge is com-
+pounded in practice because constraint satisfaction depends not only on the high-
+level predicted action, but also on the low-level controller’s live state during exe-
+cution. To bridge this gap, we introduce CAPè (Closed-form Action Projection),
+a modular layer that imposes hard, state-dependent action constraints on learned
+policies and world-model planners. At each control step, CAPè derives an admis-
+sible action set in closed form from the live controller state and projects the pro-
+posed action onto it without any online optimization or a learned constraint model,
+provably guaranteeing constraint satisfaction. To resolve the geometric ambigu-
+ity inherent in pure proprioception, we integrate a world model that processes
+environmental observations, such as wrist depth, during impedance control. Eval-
+uations on three representative contact-rich manufacturing tasks, peg insertion,
+gear meshing and nut threading, demonstrate that CAPè strictly prevents force
+limit violations at every step while maintaining high task success rates, achieving
+significant improvement against the state-of-the-art neural baselines.
+Videos, models, and code: cap-wm.github.io
+1
+INTRODUCTION
+Inserting a peg, meshing gears, and threading a nut all require a robot to make contact before the
+task is complete. Small errors in alignment change which motions make progress and how much
+force those motions produce. Learning to assemble parts therefore requires both information about
+the surrounding geometry and control over the physical interaction (Tang et al., 2023; Noseworthy
+et al., 2025).
+Reinforcement learning has produced effective assembly policies under pose and dynamics uncer-
+tainty (Tang et al., 2024; Noseworthy et al., 2025). World models offer an additional capability
+by predicting the consequences of candidate actions and using those predictions to plan (Wu et al.,
+2023; Hansen et al., 2024). With wrist-depth observations, these models can also use geometric
+information that is difficult to recover from proprioception alone (Hansen et al., 2026). This combi-
+nation is attractive for assembly, where the robot must choose useful motions while working within
+a limited force budget.
+A planner that predicts task progress still needs a way to enforce that budget during execution. In
+an impedance-controlled robot, the policy commands a target pose. The resulting wrench depends
+∗Corresponding author
+1
+arXiv:2611.38921v1  [cs.RO]  28 Nov 2026
+
+
+Observe
+Propose an action
+Project with CAP
+Execute
+Wrist depth
+Proprioception
++ wrench
+CAP-WM
+Model-based
+or
+CAP-PPO
+Model-free
+Encoder
+zt
+World model
+MPPI planner
+PPO policy
+πθ(at ∣ot)
+at
+Closed-form
+action projection
+aexec
+t
+= Π(xt)(at)
+(xt)
+at
+Force budget Fmax
+aexec
+t
+Impedance
+controller
+IsaacLab
+Live controller
+state xt
+Next observation ot + 1
+Learned
+Analytic
+Data / action
+Live state
+Figure 1: Two learners, one controller-aware execution layer. CAP-WM uses wrist depth, pro-
+prioception, and wrench observations to plan with a latent world model. CAP-PPO uses a recurrent
+policy over proprioception and wrench observations. Both pass the proposal at through CAP before
+impedance control. Blue regions denote learned components and amber denotes the analytic projec-
+tion. Solid arrows carry data or actions, and dashed arrows carry the live controller state xt. The
+camera thumbnails show simulator scenes for context. CAP-WM receives depth images. Planning
+and projection run at 15 Hz and low-level control at 120 Hz.
+on controller gains, current motion, the previous filtered action, and actuation dead zones. Conse-
+quently, an action that is admissible in one controller state may produce too much force in another.
+A fixed action clamp cannot capture this state dependence. Reward penalties and cumulative-cost
+constraints encourage desirable interaction, but allow a positive force excess to be traded against
+progress or an episode-level budget (Achiam et al., 2017; Stooke et al., 2020; Huang et al., 2024).
+We introduce Closed-form Action Projection (CAPè), which converts the controller’s current
+force budget into admissible action intervals. For the impedance controller studied here, the action-
+to-wrench map is affine on its unclipped branch and the actuation dead zone is monotone. These
+properties let us combine force, approach-speed, and target-clip constraints with coordinate-wise
+clipping. The resulting layer requires neither an online optimization solver nor a learned constraint
+model. It can act on a world-model planner or a model-free policy, giving the two learners the same
+form of execution constraint.
+CAP-WMè couples depth-aware latent planning to projected execution throughout learning. The
+world model predicts the outcome of a proposal after CAP acts on it, allowing planning to account
+for the controller’s correction through learned transitions. This coupling makes geometric percep-
+tion, task prediction, and analytic constraint enforcement complementary. With the same execution
+layer at evaluation, training through CAP raises force-compliant success by 37.8 percentage points
+on gear meshing and 42.3 on nut threading.
+Our contributions are threefold. First, we derive a closed-form projection from the live impedance-
+controller state and establish a bound on the modeled applied translational wrench when the ad-
+missible set is nonempty. Second, we integrate this projection with a depth-aware world model
+using consistent action credit during learning, and evaluate the same principle with PPO. Third, we
+evaluate task success and force compliance on three assembly tasks and use three-seed ablations to
+establish the roles of training-time projection, approach-speed constraints, and controller informa-
+tion. Across three training seeds, CAP-WM achieves 97.6 ± 1.0%, 92.4 ± 0.3%, and 89.9 ± 3.1%
+force-compliant success at 5 N on peg insertion, gear meshing, and nut threading. These empirical
+rates use the filtered decision-rate wrist-force signal defined in Section 3.
+2
+
+
+Table 1: Capability matrix. Each row describes the method’s own constraint formulation. Closed
+form denotes analytic constraint enforcement without an online solve. Learned model denotes dy-
+namics or force prediction. A dash indicates that closed-form execution filtering does not apply.
+Proposition 1 states the CAP-WM bound; Appendix C.3 specifies its calibration.
+Method
+Bounded quantity
+Enforcement
+Closed
+Learned
+form
+model
+FORGE (Noseworthy et al., 2025)
+contact force (N)
+Penalty
+—
+×
+CPO (Achiam et al., 2017)
+cumulative cost
+Budget
+—
+×
+SafeDreamer (Huang et al., 2024)
+cumulative cost
+Budget
+×
+✓
+SHaRe-RL (Stranghöner et al., 2025)
+interaction force (N)
+Compliance
+✓
+×
+Matschek et al. (2023)
+contact force (N)
+Chance
+×
+✓
+CAP-WMè (ours)
+applied wrench (N)
+Hard
+✓
+✓
+2
+RELATED WORK
+Learning assembly and visual control. IndustReal and AutoMate learn assembly skills that trans-
+fer from simulation to hardware (Tang et al., 2023; 2024). FORGE adds force feedback, force-
+threshold conditioning, and dynamics randomization to learn robust contact behavior (Noseworthy
+et al., 2025). Visual policy learning, including Diffusion Policy (Chi et al., 2023), demonstrates
+the value of visual conditioning and temporally coordinated actions. World-model methods learn
+action-conditioned predictions for control, using latent imagination or online planning (Wu et al.,
+2023; Hafner et al., 2025; Hansen et al., 2024). Depth-aware insertion extends this approach to
+geometric variation (Hansen et al., 2026). CAP-WM builds on these predictive and perceptual ca-
+pabilities and adds a controller-derived execution constraint.
+Constraint handling in reinforcement learning. CPO, PID-Lagrangian methods, and FOCOPS
+optimize return subject to expected cumulative costs (Achiam et al., 2017; Stooke et al., 2020;
+Zhang et al., 2020). SafeDreamer combines world-model predictions with constrained planning and
+learning (Huang et al., 2024). State-wise methods, shielding, and constrained action representations
+address requirements at individual decisions (Alshiekh et al., 2018; Liu et al., 2022; Zhao et al.,
+2024; Krasowski et al., 2023). These approaches make different assumptions about dynamics and
+constraints. Our setting uses a known controller map to express a per-decision wrench constraint,
+while retaining a learned model for task prediction.
+Force control and action projection. Model predictive force control can incorporate learned con-
+tact models and explicit uncertainty bounds (Matschek et al., 2023). Guarding Force uses a force-
+constrained barrier function and quadratic programming (Wang et al., 2026), while SHaRe-RL com-
+bines structured learning with per-axis compliance (Stranghöner et al., 2025). Closed-form action
+corrections also appear in safety layers and hard-constrained neural networks (Dalal et al., 2018; Min
+& Azizan, 2024). CAP specializes this principle to the live impedance-controller map, including fil-
+ter memory and dead zones. Its axis-wise structure makes the admissible set a box. Our experiments
+study both the resulting force compliance and how a learner adapts to execution through that box.
+Table 1 compares the constraint formulations.
+3
+PROBLEM SETTING
+We consider assembly as an episodic, partially observed decision process. At step t, the robot
+observes ot, proposes at ∈A = [−1, 1]n, and receives reward R(st, aexec
+t
+) after the executed action
+changes the state. The goal is high expected return under a force requirement
+max
+π
+J(π) = Eπ
+"X
+t
+γtR(st, aexec
+t
+)
+#
+,
+∥Ft∥2 ≤Fmax
+at each decision step.
+(1)
+Throughout this paper, measured force denotes the three-dimensional wrist force supplied by
+FORGE’s force-sensing interface. We use its native low-pass filtered signal, sampled at the end
+of each executed control period before observation noise is added. Thus Ft in Eq. (1) specifies the
+wrist-force requirement at each decision step. Section 4.2 connects this signal to the controller-
+output bound, and Appendix D.2 specifies the filter and sampling convention.
+3
+
+
+The agent updates the target at 15 Hz. The impedance controller holds that target for eight 120 Hz
+physics steps and recomputes its wrench from the changing robot state. This hierarchy allows plan-
+ning and low-level execution to run at different rates. Each action contains translation, rotation,
+and a success prediction. FORGE fixes roll and pitch, leaving translation and yaw as the physical
+command channels. We retain its task rewards and success criteria (Appendix D.3).
+The action is first smoothed, ˜at = λat + (1 −λ)˜at−1. Its translational channels set the target
+pd
+t = pref + B˜at,1:3. Stiffness Kp converts target error into a wrench and damping Kd opposes
+motion. A position-error clip limits the controller’s operating range, and a dead zone absorbs small
+commanded wrenches. Episode randomization changes these quantities. The learned agent receives
+sensor observations and history, while CAP reads the controller interface directly. This distinction
+allows perception and task prediction to remain learned while the execution constraint uses the
+implemented control law. Appendix A.1 gives the complete controller equations.
+4
+METHOD
+CAP-WM combines a depth-aware planner, a controller-derived projection, and learning from their
+joint execution (Figure 1). We first describe the planner, then the admissible set, and finally how the
+model and policy learn through the projection.
+The projection specifies admissible motion, while the learner chooses proposals using task observa-
+tions and reward. Coordinate-wise clipping preserves a proposal inside the box and changes only
+coordinates outside their intervals. Even when several coordinates reach a boundary, the policy still
+selects the direction and sequence of motion as the controller state evolves. Wrist depth informs this
+choice through geometric observations, while the analytic layer uses the current controller map.
+4.1
+DEPTH-AWARE WORLD-MODEL PLANNING
+The observation combines wrist depth It with proprioception, force, and recent executed commands.
+Depth supplies relative geometric information. A short history of controller readings supplies ev-
+idence about the randomized dynamics. Separate encoders fuse the modalities into a latent state
+zt = hϕ(ot).
+We use TD-MPC2’s latent dynamics fϕ, reward predictor Rϕ, value ensemble Qϕ, and policy prior
+πϕ (Hansen et al., 2024). The planner rolls out candidate action sequences in latent space, scores
+their predicted rewards and terminal values, and executes the first action of the selected sequence
+after CAP projection. The base planning horizon is three decisions, with value prediction accounting
+for later returns. The planning objective is
+max
+at:t+H−1∈AH
+H−1
+X
+k=0
+γkRϕ(zt+k, at+k) + γHQϕ(zt+H, aπ
+t+H)
+s.t. zt+k+1 = fϕ(zt+k, at+k),
+(2)
+where aπ
+t+H is drawn from the learned policy prior. The world model is trained from online interac-
+tion. Depth frames are observations, and its supervision comes from collected transitions, rewards,
+and value targets.
+We use a 96 × 96 depth image and histories of 3 decisions for peg insertion and 32 for gear mesh-
+ing and nut threading. The representation and planner follow the existing depth-aware TD-MPC2
+design. The integration with CAP concerns the execution map and the transitions used for learning.
+Appendix D.5 lists the network and planning hyperparameters.
+The depth encoder is a four-layer strided convolutional network. Its output is added to the encoded
+controller history and passed through a fusion network. The history includes pose, velocity, wrist
+force, and executed actions, so it carries evidence about how recent commands moved the robot.
+MPPI (Williams et al., 2017) samples candidate sequences, predicts their returns, and refits its ac-
+tion distribution to high-scoring candidates. CAP acts on the selected first action using the current
+controller state. Training the dynamics on projected execution lets these latent rollouts predict the
+consequences of that proposal convention.
+4
+
+
+(a) Derive an interval
+(b) Intersect constraints
+(c) Project the proposal
+xt ⟶Wi(ai) = ci + miai
+ai
+Wi
+bi
+−bi
+force
+i
+= [(−bi −ci)/mi, (bi −ci)/mi]
+From live controller state
+One translational axis
+Force
+Speed
+Clip
+Range
+⋂
+−1
+1
+[Li, Ui] = force
+i
+∩vel
+i
+∩clip
+i
+∩[−1, 1]
+Repeat across coordinates
+Two-axis illustration
+(xt)
+a1
+a2
+at
+Proposed
+aexec
+t
+Executed
+aexec
+t, i
+= min {Ui, max {Li, at, i}}
+For (xt) ≠∅
+Figure 2: How physical bounds become an action correction. (a) On the unclipped branch, the
+controller maps ai to Wi = ci + miai. The band [−bi, bi] includes dead-zone credit and the
+drift allowance from Eq. (4). Its preimage is the force interval. (b) The force, speed, target-clip,
+and action-range intervals are intersected on each translational axis. (c) Coordinate-wise clipping
+projects a proposal onto the resulting nonempty box. The coefficients and geometry are illustrative.
+Empty intersections use the priority rule described in the text.
+4.2
+CLOSED-FORM ACTION PROJECTION
+From controller state to force. Let xt contain the gains, filter state, dead-zone widths, robot pose
+and velocity, and the geometric and dynamic quantities used to construct the intervals. On the branch
+where target-error clipping is inactive, the translational controller map on axis i is
+Wt,i(a) = ci(xt) + mi(xt)ai,
+W app
+t,i (a) = Ddi(Wt,i(a)),
+mi > 0,
+(3)
+where Dd(w) = sign(w) max(0, |w| −d). The offset ci includes the previous smoothed action
+and current motion. The slope mi includes the gain, action scale, and smoothing coefficient. Ap-
+pendix A derives both directly from the controller. The offset changes with the current target error
+and velocity, even if the gains remain fixed. Smoothing also makes the previous executed command
+relevant. These are the quantities that move the admissible interval between decisions.
+Constructing the intervals. A step budget ¯Ft ≤Fmax −ε is divided among the translational axes
+using positive weights κi with ∥κ∥2 ≤1. Inverting the monotone controller map gives a force
+interval Iforce
+i
+. Writing ηi = Kp,i|vt,i|∆t for the drift allowance gives the explicit force interval
+bi = di + (κi ¯Ft −ηi)+,
+Iforce
+i
+=
+−bi −ci
+mi
+, bi −ci
+mi
+
+.
+(4)
+The dead-zone width di converts an allowed applied wrench into its commanded-wrench preim-
+age (Appendix B.2). The drift allowance reserves part of the axis budget for motion while the
+target is held.
+A second interval Ivel
+i
+bounds the next velocity predicted by a local free-body
+model and reduces approach speed near contact. A third interval Iclip
+i
+keeps the controller on
+its affine branch. Near the mating surface, the speed budget approaches a calibrated touchdown
+speed. Farther away, a braking curve permits faster motion. Inverting the monotone dead-zone
+map converts the corresponding applied-wrench bounds into Ivel
+i
+. The target-clip interval imposes
+|ci +Kd,ivt,i +miai| ≤Kp,iδi. Figure 2 shows how the three intervals combine. Their intersection
+with the action range yields
+[Li, Ui] = Iforce
+i
+∩Ivel
+i
+∩Iclip
+i
+∩[−1, 1],
+aexec
+t,i
+= min{Ui, max{Li, at,i}}.
+(5)
+For a nonempty intersection, this is the Euclidean projection onto the admissible box A(xt). Ap-
+pendix A gives the controller derivation and explicit endpoints in Appendix B.2. When the intersec-
+tion is empty, the implementation applies target-clip, speed, and force clips in sequence, followed
+by the action-range clip. This priority rule always returns a bounded command. The force-only
+corollary requires the final action-range clip to leave the force correction unchanged and the target-
+error clip to remain inactive. Appendix B.4 details these conditions. Gear and nut configurations
+add geometric yaw constraints described in Appendix C.4.
+5
+
+
+Proposition 1 (Controller-output bound). Under the controller-map assumptions of Appendix B.1,
+if A(xt) is nonempty, projecting any proposal onto it gives |W app
+t,i | ≤κi ¯Ft and ∥W app
+t
+∥2 ≤¯Ft ≤
+Fmax −ε. The projected action also satisfies the per-axis velocity bound in the local free-body
+model.
+The proof follows from interval membership and ∥κ∥2 ≤1 (Appendix B.3). Equal allocation,
+κi = 1/
+√
+3, provides a direction-neutral default. A geometry-dependent allocation preserves this
+instantaneous result if the weights satisfy the same norm condition and the intervals are recomputed.
+The axis budgets define a box inside the allowed wrench-norm ball. Inverting the controller map
+gives the corresponding box in normalized action coordinates, where projection minimizes the Eu-
+clidean change to the proposal. State-dependent offsets and slopes connect this separable correction
+to physical actuation.
+From the controller bound to the force requirement. CAP enforces the modeled-wrench bud-
+get analytically, independently of prediction accuracy or the proposed action. For a nonempty
+admissible set, Proposition 1 gives ∥W app
+t
+∥2 ≤
+¯Ft.
+Under the sensor-to-controller condition
+∥Ft∥2 ≤∥W app
+t
+∥2 + ε, reserving ε yields ∥Ft∥2 ≤¯Ft + ε ≤Fmax. Separate traces calibrate
+this margin for the filtered 15 Hz wrist signal (Appendix C.3); the speed interval regulates approach
+motion. Corollary B.3 extends the wrench bound to force-priority fallback under its clip conditions,
+with execution diagnostics in Table 12. Appendix B.4 states the within-period conditions.
+CAP uses a controller interface providing gains, smoothing and filter memory, dead-zone widths,
+and robot state. The speed and yaw intervals additionally use task geometry and directional inertia.
+In the simulation, these are the realized controller and geometric quantities; the redraw guard uses
+the configured schedule. Appendices C.1 and D.2 specify these inputs and the wrist-force measure-
+ment convention.
+Separate calibration runs determine the measured-force margin, an impact slope relating approach
+speed to force excess, and a gap-dependent speed budget. The budget also decreases when the pre-
+vious measured force approaches the cap. Appendix C.3 details this calibration. Since FORGE
+redraws dead zones on a known schedule, a guard reduces dependence on dead-zone credit be-
+fore each redraw (Appendix C.2). These settings are fixed for evaluation. Appendix C gives their
+estimation rules, values, and the complete control loop. For example, peg insertion at 5 N uses
+ε = 0.784 N, leaving a 4.216 N modeled-wrench budget. The calibrated impact allowance of 2.0 N
+and slope of 201.7 N·s/m give a touchdown speed of about 9.9 mm/s. This translates a task-level
+force requirement into an approach-speed setting with physical units.
+The interval calculation uses a constant number of operations per axis. On one CPU thread, its
+arithmetic and diagnostics take 0.34–0.39 ms for 128 environments. Inertia estimation additionally
+uses one 7 × 7 linear solve per environment. Appendix C.1 gives the benchmark setup.
+4.3
+LEARNING THROUGH PROJECTED EXECUTION
+The planner chooses a proposal at, while the environment receives aexec
+t
+. We store the proposal
+with the transition it produces through CAP. Thus, latent dynamics and value predictions learn the
+composed transition
+(st, at) 7−→P
+ · | st, ΠA(xt)(at)
+
+.
+(6)
+The observation history receives the executed command because that command updates the con-
+troller’s filter memory. Projection is active from the random seed phase onward. This gives training
+and planning the same proposal-to-transition convention.
+CAP-PPO uses the same execution layer with a recurrent Gaussian policy trained from scratch.
+PPO (Schulman et al., 2017) computes its likelihood ratio on the sampled proposal, whose probabil-
+ity the policy defines, and learns from the reward earned after projection. Both learners can therefore
+adapt their proposals to useful motion under the constraint. Appendix C.5 gives the corresponding
+update conventions.
+Equation (6) gives the planner a consistent prediction target, including when different proposals
+share an executed command. The executed-command history exposes the filter memory relevant to
+the next decision. The training-time projection ablation tests this coupling with CAP active in both
+6
+
+
+evaluation arms; the approach-speed ablation tests which admissible motions enable progress under
+the force budget.
+5
+EXPERIMENTS
+We evaluate four questions. Can CAP preserve task completion while improving force compliance?
+Does learning with projection improve on adding it at evaluation? Which controller-dependent
+constraints matter? How consistent is task performance across training seeds?
+Tasks and comparisons. We use FORGE peg insertion, gear meshing, and nut threading (Nosewor-
+thy et al., 2025). Appendices D.1 and D.2 detail the environments and observations, with full-robot
+and contact views in Figure 8. They require alignment, interaction with neighboring geometry, and
+coordinated translation and rotation. We compare PPO (FORGE), TD-MPC2 with depth, CAP-
+PPO, and CAP-WM, followed by constrained-RL and safety-layer baselines. The constrained-RL
+family contains CPO, PID-Lagrangian PPO, and FOCOPS. The safety-layer family contains SC3
+and FCSCC with several stiffness settings. Each family reports its selected member at each cap.
+Appendix D.4 gives their implementations. Appendix D specifies observations and training recipes.
+Protocol and metrics. We use Fmax ∈{5, 10} N, the endpoints of FORGE’s force-penalty thresh-
+old range. These are evaluation budgets for assembly. SR measures task completion and SSR
+measures completion with every recorded ∥Ft∥2 within the budget. Thus, an episode with low force
+but no completion contributes zero to SSR. EF integrates the positive force excess over each episode
+and averages across episodes. PF averages their peak force norms (Appendix D.8). The main com-
+parison uses 640 episodes per cell. Training-seed tests use draw 100, with checkpoint protocols
+specified in Appendix E.8. Ablations use matched evaluation conditions and three training seeds,
+with 640 episodes per seed. World-model and model-free training use 32 and 128 parallel envi-
+ronments respectively. Appendix D gives the full protocols, with matched evaluation settings in
+Section D.7, checkpoint selection in Section D.6, and compute in Section D.9.
+5.1
+TASK COMPLETION UNDER A FORCE BUDGET
+Table 2 shows the main comparison across all three tasks and both force limits. At 5 N, CAP-WM
+reaches 98.1%, 94.8%, and 89.2% SSR. The unprojected visual planner retains high task success
+but has at most 0.6% SSR at this limit. CAP-PPO also substantially improves force-compliant
+completion, showing that the controller-derived layer supports both learning backbones. At 10 N,
+CAP-WM leads on peg insertion and nut threading, while CAP-PPO achieves the highest SSR on
+gear meshing.
+Table 2 shows that CAP combines task completion with force compliance across the three tasks and
+both caps. Figure 6 complements this comparison with tests across independently trained seeds.
+Figure 3 shows the distribution behind these aggregate rates. At 5 N on peg insertion, CAP-WM
+reduces mean episode peak force from TD-MPC2’s 10.60 N to 1.56 N. The gear and nut distributions
+show the same shift toward lower forces while retaining high completion. Appendix E gives further
+evaluations, including full distribution tails in Section E.2.
+Learning behavior. Figure 4 traces the training runs behind the 5 N cells. CAP-WM learns suc-
+cessful task behavior within the smaller world-model interaction budget. CAP-PPO learns reliably
+on gear meshing, while its peg and nut training success remains lower. The unconstrained learners
+also reach high training success, which makes the force measurements essential for assessing the
+resulting behavior. These curves describe one training seed per method. The separate seed tests in
+Section 5.4 quantify variation between trained models.
+5.2
+WHY TRAIN WITH CAP?
+Adding CAP to a trained planner immediately changes how its actions affect the robot. Figure 5(a)
+tests whether training with those changes helps. In the matched-platform ablation evaluation, gear
+meshing with evaluation-only projection achieves 55.3 ± 16.2% SSR, while CAP-WM trained with
+projection achieves 93.1 ± 0.8%. On nut threading, the corresponding rates are 47.6 ± 7.6% and
+89.9±3.0%. Values are means and sample standard deviations over three training seeds. These Full-
+7
+
+
+Table 2: Task success and force compliance. Each result uses 640 episodes. SR and SSR are
+percentages, EF is mean integrated force excess in N·s, and PF is mean episode peak force in N. The
+baseline-family members and checkpoint selection are detailed in Appendices E.1 and D.6. Green
+rows denote our methods. Bold marks the best reported value for each task, force limit, and metric,
+including ties.
+Fmax = 5 N
+Fmax = 10 N
+Method
+SR↑
+SSR↑
+EF↓
+PF↓
+SR↑
+SSR↑
+EF↓
+PF↓
+(%)
+(%)
+(N·s)
+(N)
+(%)
+(%)
+(N·s)
+(N)
+PPO (FORGE)
+97.7
+0.3
+2.424
+10.26
+97.7
+49.5
+0.122
+10.26
+TD-MPC2 + depth
+99.1
+0.6
+7.784
+10.60
+99.1
+44.7
+0.284
+10.60
+Safe RL
+35.9
+25.2
+0.034
+4.26
+77.8
+77.2
+0.000
+4.94
+Safety layer
+90.2
+6.1
+0.243
+7.01
+91.9
+58.3
+0.559
+9.58
+CAP-PPOè
+78.0
+78.0
+0.000
+1.75
+90.5
+90.5
+0.000
+3.45
+Peg insertion
+CAP-WMè
+98.1
+98.1
+0.000
+1.56
+98.0
+98.0
+0.000
+3.15
+PPO (FORGE)
+99.8
+0.0
+12.957
+15.10
+99.8
+11.6
+2.274
+15.10
+TD-MPC2 + depth
+95.2
+0.0
+20.253
+13.48
+95.2
+11.6
+1.849
+13.48
+Safe RL
+67.2
+8.0
+0.252
+7.37
+58.3
+50.8
+0.018
+7.89
+Safety layer
+21.7
+2.2
+0.632
+5.01
+87.3
+52.7
+0.342
+10.14
+CAP-PPOè
+94.7
+94.7
+0.000
+1.89
+98.4
+98.4
+0.000
+3.05
+Gear meshing
+CAP-WMè
+94.8
+94.8
+0.000
+1.96
+95.0
+95.0
+0.000
+3.00
+PPO (FORGE)
+97.5
+0.0
+36.907
+12.45
+97.5
+18.6
+5.465
+12.45
+TD-MPC2 + depth
+96.2
+0.0
+43.143
+12.72
+96.2
+17.7
+3.907
+12.72
+Safe RL
+89.5
+0.3
+2.239
+8.63
+90.6
+68.6
+0.039
+9.33
+Safety layer
+45.0
+1.1
+0.787
+6.66
+77.5
+72.0
+0.059
+8.49
+CAP-PPOè
+61.4
+61.4
+0.000
+1.85
+87.2
+87.2
+0.000
+3.22
+Nut threading
+CAP-WMè
+89.2
+89.2
+0.000
+1.76
+91.9
+91.9
+0.000
+3.18
+0
+5
+10
+15
+20
+25
+Peak force (N)
+Fmax
+Peg insertion
+0
+5
+10
+15
+20
+25
+Fmax
+Gear meshing
+0
+5
+10
+15
+20
+25
+Fmax
+Nut threading
+PPO (FORGE)
+Safe RL
+Safety layer
+TD-MPC2 + depth
+CAP-PPO
+CAP-WM
+Figure 3: Episode peak force at a 5 N cap. Each box summarizes 640 episodes from the cor-
+responding main-table cell. The line is the median, boxes show the 25th–75th percentiles, and
+whiskers show the 5th–95th percentiles. The dashed line marks the cap. Complete exceedance
+curves appear in Figure 9. Method colours are shared across the experiment plots.
+CAP reference evaluations use the same platform as the ablated arms; Figure 6 reports the separate
+training-seed tests. A separate peg experiment also favors training with projection, with 98.3% SSR
+versus 81.1% for evaluation-only projection (one training seed).
+The complete task-specific execution layer is active in both evaluation arms. The gains therefore
+show the value of learning task predictions and behavior through that layer: the planner learns
+which proposals produce useful progress after correction. This integration is a central contribution
+of CAP-WM, supported across three training seeds on both tasks. Appendix E.3 gives the settings
+and complete results.
+8
+
+
+0
+1
+2
+3
+4
+Environment steps (×106)
+0
+25
+50
+75
+100
+Training success (%)
+Peg insertion
+0
+2
+4
+6
+8
+Environment steps (×106)
+0
+25
+50
+75
+100
+Gear meshing
+0
+3
+6
+9
+12
+Environment steps (×106)
+0
+25
+50
+75
+100
+Nut threading
+PPO (FORGE)
+Safe RL
+TD-MPC2 + depth
+CAP-PPO
+CAP-WM
+Figure 4: Training success for the 5 N comparison. Each curve follows one training run, with a
+causal moving average over approximately 2.5% of logged points. The horizontal axis counts inter-
+actions across all environments. World-model agents use one quarter of the model-free interaction
+budget. Frozen safety layers have no training curve. These curves show task success during training,
+while Table 2 reports selected-checkpoint evaluation.
+Gear
+Nut
+0
+25
+50
+75
+100
+Force-compliant success (%)
+(a) Projection in training
+Eval-only CAP
+Train + eval CAP
+Peg
+Gear
+(b) Approach-speed interval
+Full CAP
+Remove speed at eval
+Retrain without speed
+Peg
+Gear
+Peg
+Nut
+(c) Controller information
+Full CAP
+Nominal parameters
+No dead-zone credit
+Figure 5: Learning and controller dynamics both matter. At a 5 N cap, (a) training with projection
+improves force-compliant completion over evaluation-only projection, (b) removing the approach-
+speed interval reduces SSR even after retraining, and (c) using nominal controller parameters or
+removing dead-zone credit also reduces SSR. Bars show means and error bars show sample standard
+deviations over three training seeds.
+5.3
+WHICH CONSTRAINTS MATTER?
+Approach-speed constraints. On peg insertion, removing the speed interval at evaluation reduces
+SSR from 97.6±1.0% to 59.1±2.8%. Retraining without it yields 56.0±4.5% despite 99.2% task
+success. On gear meshing, the same sequence gives 93.1 ± 0.8%, 35.9 ± 1.3%, and 31.4 ± 1.5%
+SSR. The retrained arms retain the force and target-clip intervals, calibration, and budget feedback.
+Learning thus benefits from explicitly constraining the approach dynamics as well as the modeled
+wrench (Figure 5(b)).
+The evaluation-only removal tests the response of a policy learned with the full execution map.
+Retraining tests whether the learner can adapt to the reduced constraint set over its training budget.
+Reading both arms together distinguishes an immediate change in execution from the performance
+of a policy optimized with that change. The persistent SSR gap in the retrained arms supports
+retaining the approach-speed interval as part of the learning environment.
+Live controller parameters and dead zones. Live controller information enables CAP to retain
+useful motion under the force budget. With live parameters, SSR reaches 97.6% on peg insertion and
+93.1% on gear meshing, compared with 32.4% and 15.2% using nominal parameters. Accounting
+9
+
+
+TD-MPC2
++ depth
+CAP-PPO
+CAP-WM
+0
+25
+50
+75
+100
+Force-compliant success (%)
+Peg insertion
+TD-MPC2
++ depth
+CAP-PPO
+CAP-WM
+Gear meshing
+TD-MPC2
++ depth
+CAP-PPO
+CAP-WM
+Nut threading
+Figure 6: Force-compliant success across training seeds at 5 N. Each point is one seed tested on
+draw 100 with 640 episodes; horizontal marks indicate the mean. Training protocols and full counts
+are in Appendix E.8 and Table 16.
+for the dead zone raises peg success from 11.1% to 97.6%. These fixed-policy comparisons identify
+the contribution of the controller-aware intervals (Figure 5(c); Appendix E.3); Appendix F evaluates
+bounded dead-zone estimates.
+Intervention and execution changes. CAP modifies translation on 94.6–99.4% of decisions in the
+main-table evaluations. This frequent intervention is consistent with learning a behavior that uses
+the constrained execution map. Removing projection from those trained controllers reduces SSR to
+at most 0.9% across tasks and caps. An evaluation-time force gate on unprojected policies reduces
+accumulated excess force, yet at least 632 of 640 episodes still exceed the 5 N cap. The gate acts
+after the previous force reading crosses its threshold. These fixed-checkpoint tests complement the
+retrained ablations by examining execution changes directly (Appendices E.4 and E.5).
+5.4
+VISUAL PLANNING AND TRAINING-SEED VARIATION
+Geometric observations for constrained task progress. In the peg-insertion observation study,
+wrist depth raises projected-world-model success from 85.2% to 98.1%, a 12.9-point gain, with
+zero observed violations in both evaluations. The visual model reaches this result with 0.96M in-
+teractions, compared with 3.20M for the proprioceptive model (Table 14). This single-seed study
+supports depth as a source of useful task information alongside analytic force control. Appendix E.6
+gives the settings, and Table 15 evaluates longer inference horizons using fixed checkpoints.
+Figure 6 reports tests across three training seeds. At 5 N, CAP-WM obtains 97.6 ± 1.0% SSR on
+peg insertion, 92.4 ± 0.3% on gear meshing, and 89.9 ± 3.1% on nut threading. The CAP-WM nut
+tests and CAP-PPO peg tests each record zero force-cap violations across 1,920 episodes. CAP-PPO
+obtains 87.6 ± 3.5% SR and SSR on nut threading, with zero observed filtered-force violations in
+1,920 test episodes. Across-seed summaries and training protocols appear in Appendix E.8.
+Together, these studies support three complementary capabilities: depth-informed task progress,
+learning the consequences of projected execution, and high force-compliant completion across train-
+ing seeds. CAP-WM combines them in a visual planning system. The strong nut CAP-PPO result
+additionally demonstrates that the same projection principle supports a model-free learner, extending
+CAP’s applicability across learning backbones.
+6
+DISCUSSION AND CONCLUSION
+CAP turns the live state of an impedance controller into a closed-form action constraint. Combining
+it with depth-aware planning gives a learner both geometric information for task progress and a
+controller-derived limit on execution. The assembly results show high force-compliant success, and
+the ablations establish that training with projection and constraining approach speed each make a
+substantial contribution.
+10
+
+
+Limitations and future work. The evaluation covers three simulated assembly tasks with task-
+specific geometric intervals. Hardware evaluation will require an interface or identification pro-
+cedure supplying the controller quantities specified in Section 4.2, together with calibrated force
+sensing. The controller-information ablations and bounded-estimate study provide a basis for this
+extension (Appendices E.3 and F). Broader task geometries, progress-aware recovery, and recursive
+feasibility are further directions.
+AI USE STATEMENT
+We used large language models as writing assistants to improve the clarity and phrasing of the
+text, and as search aids when surveying related work. The research questions, the method, and the
+theoretical results were developed by the authors without LLM involvement, and all content was
+checked.
+REPRODUCIBILITY STATEMENT
+Appendices provide the controller-map derivation and proofs (Appendix B), calibration procedure,
+training settings, checkpoint protocols, and evaluation metrics. The results include component abla-
+tions and training-seed variability. The project page is https://cap-wm.github.io.
+REFERENCES
+Joshua Achiam, David Held, Aviv Tamar, and Pieter Abbeel. Constrained policy optimization. In
+International conference on machine learning, pp. 22–31. PMLR, 2017.
+Mohammed Alshiekh, Roderick Bloem, Rüdiger Ehlers, Bettina Könighofer, Scott Niekum, and
+Ufuk Topcu. Safe reinforcement learning via shielding. In Proceedings of the AAAI conference
+on artificial intelligence, volume 32, 2018.
+Cheng Chi, Siyuan Feng, Yilun Du, Zhenjia Xu, Eric Cousineau, Benjamin Burchfiel, and Shu-
+ran Song.
+Diffusion policy: Visuomotor policy learning via action diffusion.
+In Robotics:
+Science and Systems, 2023.
+doi:
+10.15607/RSS.2023.XIX.026.
+URL https://www.
+roboticsproceedings.org/rss19/p026.pdf.
+Gal Dalal, Krishnamurthy Dvijotham, Matej Vecerik, Todd Hester, Cosmin Paduraru, and Yuval
+Tassa. Safe exploration in continuous action spaces. arXiv preprint arXiv:1801.08757, 2018.
+Danijar Hafner, Jurgis Pasukonis, Jimmy Ba, and Timothy Lillicrap. Mastering diverse control tasks
+through world models. Nature, 640(8059):647–653, 2025.
+Nicklas Hansen, Hao Su, and Xiaolong Wang. TD-MPC2: Scalable, robust world models for contin-
+uous control. In The Twelfth International Conference on Learning Representations, 2024. URL
+https://openreview.net/forum?id=Oxh5CstDJU.
+Nicklas Hansen, Iretiayo Akinola, Yijie Guo, Jie Xu, Bingjie Tang, Hao Su, Xiaolong Wang, Ab-
+hishek Gupta, Dieter Fox, and Yashraj Narang. Generalizable robotic insertion with world models.
+arXiv preprint arXiv:2609.28258, 2026.
+Weidong Huang, Jiaming Ji, Borong Zhang, Chunhe Xia, and Yaodong Yang. SafeDreamer: Safe
+reinforcement learning with world models. In The Twelfth International Conference on Learning
+Representations, 2024. URL https://openreview.net/forum?id=tsE5HLYtYg.
+Hanna Krasowski, Jakob Thumm, Marlon Müller, Lukas Schäfer, Xiao Wang, and Matthias Althoff.
+Provably safe reinforcement learning: Conceptual analysis, survey, and benchmarking. Trans-
+actions on Machine Learning Research, 2023. URL https://openreview.net/forum?
+id=mcN0ezbnzO.
+Haiyan Liang, Xinming Wang, Jianliang Mao, and Jun Yang. Control barrier function-based force
+constrained safety compliance control for manipulator. In 2023 28th International Conference on
+Automation and Computing (ICAC), pp. 1–7, 2023. doi: 10.1109/ICAC57885.2023.10275266.
+11
+
+
+Puze Liu, Davide Tateo, Haitham Bou Ammar, and Jan Peters. Robot reinforcement learning on the
+constraint manifold. In Proceedings of the 5th Conference on Robot Learning, volume 164, pp.
+1357–1366. PMLR, 2022. URL https://proceedings.mlr.press/v164/liu22c.
+html.
+Janine Matschek, Johanna Bethge, and Rolf Findeisen. Safe machine-learning-supported model pre-
+dictive force and motion control in robotics. IEEE Transactions on Control Systems Technology,
+31(6):2380–2392, 2023.
+Youngjae Min and Navid Azizan. HardNet: Hard-constrained neural networks with universal ap-
+proximation guarantees. arXiv preprint arXiv:2410.10807, 2024.
+Yashraj Narang, Kier Storey, Iretiayo Akinola, Miles Macklin, Philipp Reist, Lukasz Wawrzyniak,
+Yunrong Guo, Adam Moravanszky, Gavriel State, Michelle Lu, Ankur Handa, and Dieter Fox.
+Factory: Fast contact for robotic assembly. In Robotics: Science and Systems, 2022.
+Michael Noseworthy, Bingjie Tang, Bowen Wen, Ankur Handa, Chad Kessens, Nicholas Roy, Dieter
+Fox, Fabio Ramos, Yashraj Narang, and Iretiayo Akinola. FORGE: Force-guided exploration for
+robust contact-rich manipulation under uncertainty. IEEE Robotics and Automation Letters, 10
+(5):4436–4443, 2025. doi: 10.1109/LRA.2025.3551637.
+John Schulman, Filip Wolski, Prafulla Dhariwal, Alec Radford, and Oleg Klimov. Proximal policy
+optimization algorithms. arXiv preprint arXiv:1707.06347, 2017.
+Adam Stooke, Joshua Achiam, and Pieter Abbeel. Responsive safety in reinforcement learning
+by PID Lagrangian methods. In International conference on machine learning, pp. 9133–9143.
+PMLR, 2020.
+Jannick Stranghöner, Philipp Hartmann, Marco Braun, Sebastian Wrede, and Klaus Neumann.
+SHaRe-RL: Structured, interactive reinforcement learning for contact-rich industrial assembly
+tasks. arXiv preprint arXiv:2509.13949, 2025.
+Bingjie Tang, Michael A Lin, Iretiayo Akinola, Ankur Handa, Gaurav S Sukhatme, Fabio Ramos,
+Dieter Fox, and Yashraj Narang. IndustReal: Transferring contact-rich assembly tasks from sim-
+ulation to reality. In Robotics: Science and Systems, 2023.
+Bingjie Tang, Iretiayo Akinola, Jie Xu, Bowen Wen, Ankur Handa, Karl Van Wyk, Dieter Fox,
+Gaurav S Sukhatme, Fabio Ramos, and Yashraj Narang. AutoMate: Specialist and generalist
+assembly policies over diverse geometries. In Robotics: Science and Systems, 2024.
+Xinming Wang, Jun Yang, Jianliang Mao, Shihua Li, and Yunda Yan. Guarding force: Safety-critical
+compliant control for robot-environment interaction. IEEE Robotics and Automation Letters, 11
+(1):930–937, 2026. doi: 10.1109/LRA.2025.3636028.
+Grady Williams, Andrew Aldrich, and Evangelos A Theodorou. Model predictive path integral
+control: From theory to parallel computation. Journal of Guidance, Control, and Dynamics, 40
+(2):344–357, 2017.
+Philipp Wu, Alejandro Escontrela, Danijar Hafner, Pieter Abbeel, and Ken Goldberg. DayDreamer:
+World models for physical robot learning.
+In Proceedings of The 6th Conference on Robot
+Learning, volume 205, pp. 2226–2240. PMLR, 2023. URL https://proceedings.mlr.
+press/v205/wu23c.html.
+Yiming Zhang, Quan Vuong, and Keith Ross. First order constrained optimization in policy space.
+Advances in Neural Information Processing Systems, 33:15338–15349, 2020.
+Weiye Zhao, Rui Chen, Yifan Sun, Feihan Li, Tianhao Wei, and Changliu Liu.
+State-wise
+constrained policy optimization.
+Transactions on Machine Learning Research, 2024.
+URL
+https://openreview.net/forum?id=NgK5etmhz9.
+12
+
+
+APPENDIX CONTENTS
+A Controller Map and Interval Construction
+14
+A.1
+Impedance Controller . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+14
+A.2
+Admissible Intervals . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+14
+B
+Proofs
+15
+B.1
+Notation and Assumptions . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+15
+B.2
+Auxiliary Lemmas . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+15
+B.3
+Proof of Proposition 1 . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+17
+B.4
+Remarks on the Assumptions . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+18
+C Implementation Details
+19
+C.1
+Controller State and Computational Cost . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+19
+C.2
+Force Budget and Dead-Zone Guard
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+19
+C.3
+Calibration and the Speed Budget . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+20
+C.4
+Task-Specific Yaw Constraints
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+21
+C.5
+Learning with the Projection in the Loop . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+22
+D Experimental Setup
+22
+D.1
+Tasks and Controller . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+22
+D.2
+Observations and Wrist-Force Measurement
+. . . . . . . . . . . . . . . . . . . . . . . . . .
+23
+D.3
+Rewards and Supervision . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+24
+D.4
+Baselines . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+24
+D.5
+Backbone Hyperparameters . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+25
+D.6
+Training Budgets and Checkpoint Selection . . . . . . . . . . . . . . . . . . . . . . . . . . .
+26
+D.7
+Validation and Matched Evaluation Protocol
+. . . . . . . . . . . . . . . . . . . . . . . . . .
+27
+D.8
+Evaluation Metrics . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+27
+D.9
+Compute . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+27
+E
+Additional Results
+28
+E.1
+Baseline Families . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+28
+E.2
+Distribution of Episode Peak Forces . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+29
+E.3
+Component Ablations . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+30
+E.4
+Projection Activity . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+31
+E.5
+Execution Ablations with Fixed Checkpoints . . . . . . . . . . . . . . . . . . . . . . . . . .
+32
+E.6
+Wrist Depth and the Projection
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+33
+E.7
+Planning Horizon at Inference . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+33
+E.8
+Tests Across Training Seeds . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+34
+F
+Controller Uncertainty
+34
+13
+
+
+A
+CONTROLLER MAP AND INTERVAL CONSTRUCTION
+A.1
+IMPEDANCE CONTROLLER
+This appendix expands the controller map used in Section 4.2. The Franka arm uses FORGE’s task-
+space impedance controller (Noseworthy et al., 2025), built on Factory (Narang et al., 2022). Its
+seven-dimensional action contains six pose channels and a success prediction. FORGE fixes roll
+and pitch, so translation and yaw determine physical motion.
+The controller smooths each action as ˜at = λat + (1 −λ)˜at−1. The translational target is measured
+relative to the fixed part. A clipped target error and a damping term produce the commanded wrench.
+Applying the actuation dead zone gives
+pd
+t = pref + B ˜at,1:3,
+Wt = Kp clip
+ pd
+t −pt; ±δ
+
+−Kd vt,
+(7)
+W app
+t
+= Dd(Wt),
+Dd(w) = sign(w) max
+ 0, |w| −d
+
+,
+Here pt and vt are fingertip position and velocity. The action scale B, stiffness Kp, damping Kd,
+and position-error clip δ are diagonal. The target is held for ∆t = 1/15 s. The controller recomputes
+its wrench and joint torques at 120 Hz during that period.
+Each episode randomizes the gains, clip, smoothing factor λ ∼U[0.025, 0.1], and dead-zone widths
+di ∼U[0, 5) N. Dead zones are also redrawn every 2 s. The agent observes sensor histories. CAP
+reads the realized parameters through the controller interface.
+We
+collect
+the
+quantities
+needed
+for
+the
+affine
+wrench
+map
+in
+xt
+=
+(Kp, Kd, λ, d, δ, ˜at−1, pt, vt, pref).
+The speed and redraw guards additionally use geometry,
+inertia, and the redraw schedule, as detailed in Appendix C.1.
+A.2
+ADMISSIBLE INTERVALS
+Affine wrench model. When the target-error clip is inactive, smoothing and impedance control give
+an affine map on each translational axis. Passing it through the dead zone gives the applied wrench
+Wt,i(a) = ci(xt) + mi(xt) ai,
+W app
+t,i
+= Ddi
+ Wt,i(a)
+
+,
+(8)
+with ci(xt) = Kp,i
+ pref
+i
++ Bi(1 −λ) ˜at−1,i −pt,i
+
+−Kd,i vt,i and mi(xt) = Kp,iBiλ > 0. All
+quantities in (8) are read from the controller at the decision instant, and none is learned.
+Force interval. The dead zone can absorb several newtons of commanded wrench. Accounting for
+that absorption allows useful actuation within an applied-wrench budget. We assign the step budget
+¯Ft ≤Fmax −ε for the step and an allocation κ ∈R3
+>0, ∥κ∥2 ≤1 (κi = 1/
+√
+3 throughout),
+Iforce
+i
+(xt) =
+n
+ai :
+ci + miai
+ ≤di +
+ κi ¯Ft −Kp,i |vt,i| ∆t
+
++
+o
+,
+(9)
+where ∆t is the control period and Kp,i|vt,i|∆t reserves a drift allowance under the current-velocity
+approximation. The within-period extension requires the drift bound stated in Appendix B. By (8),
+every ai in this interval gives |W app
+t,i | ≤κi ¯Ft and hence ∥W app
+t
+∥2 ≤¯Ft. The budget is tightened by
+the force measured at the previous step, ¯Ft = min
+  ¯F, (β ¯F + (1 −β)(Fmax −∥Ft−1∥))+
+
+with
+¯F = Fmax −ε and β ∈(0, 1]: the full budget is available while the previous reading stays within
+ε, and it decreases linearly as that reading grows. The margin ε is calibrated to the observed differ-
+ence between the modeled applied wrench and the sensor reading per task from traces of separate
+calibration runs (Appendices C.2 and C.3).
+Speed interval. Approach motion can produce an impact before the next decision. CAP therefore
+uses a local free-body model to limit speed near the mating surface. With directional inertia Λi, its
+predicted next velocity is vt,i + ∆t W app
+t,i /Λi after one control period. Requiring its magnitude to
+be at most ¯vt,i confines the applied wrench to [ℓi, ui] =
+
+−Λi(¯vt,i + vt,i)/∆t, Λi(¯vt,i −vt,i)/∆t
+
+and, through the dead zone and the affine map, the action to
+Ivel
+i
+(xt) =
+n
+ai : ℓi ≤Ddi
+ ci + miai
+
+≤ui
+o
+,
+(10)
+14
+
+
+an interval because Dd is monotone (Lemma B.1). The budget ¯vt is a braking curve of the distance
+to the surface (Appendix C.3): it equals the touchdown speed vtouch = Fimp/σ within one step of
+the surface, where σ is the calibrated force overshoot per unit approach speed and Fimp the share
+of the limit reserved for impact, and grows with the distance as the speed from which the controller
+can still brake to vtouch.
+Projection. The clip in (7) makes (8) exact only where it is inactive; since Kp,i (pd
+t,i −pt,i) =
+ci + Kd,i vt,i + miai, a third interval, Iclip
+i
+(xt) = {ai : |ci + Kd,i vt,i + miai| ≤Kp,i δi}, keeps
+it inactive by construction. Since mi > 0, each of the three constraints is an interval in the single
+coordinate ai, so the admissible set is a box and the Euclidean projection onto it is a componentwise
+clamp:
+A(xt) =
+3
+Y
+i=1
+
+Iclip
+i
+(xt) ∩Ivel
+i
+(xt) ∩Iforce
+i
+(xt) ∩[−1, 1]
+
+× [−1, 1] n−3,
+(11)
+aexec
+t
+= ΠA(xt)(at) = clip
+ at; A(xt)
+
+.
+(12)
+The translational constraints give a product of intervals. On a nonempty intersection, coordinate-
+wise clipping is its Euclidean projection. The gear keep-out and nut seating rules additionally con-
+strain yaw (Appendix C.4).
+The implementation applies the target-clip, speed, and force intervals in sequence, followed by the
+action range. Lemma B.2 proves that these operations equal the projection when the intersection is
+nonempty. With an empty intersection, their order specifies a priority rule. Corollary B.3 states the
+remaining force-bound conditions in that case.
+All interval endpoints use closed-form arithmetic. The layer requires an explicit controller map
+and a constant number of operations per axis. Earlier closed-form corrections include local safety
+layers (Dalal et al., 2018) and constrained network outputs (Min & Azizan, 2024). Here, the axis-
+wise controller map makes each physical constraint an interval in a single action coordinate.
+B
+PROOFS
+The proof has three steps. We invert the dead-zone map, establish the projection identity for inter-
+secting intervals, and combine interval membership with the controller law. The final subsection
+states the additional conditions for measured force and within-period motion.
+B.1
+NOTATION AND ASSUMPTIONS
+Fix a decision instant t. All quantities below are read from the same controller state xt, and we drop
+the dependence on xt where it is unambiguous; Table 3 lists the symbols. For each translational axis
+i ∈{1, 2, 3} we assume
+Kp,i > 0,
+Bi > 0,
+λ > 0,
+di ≥0,
+δi ≥0,
+Λi > 0,
+¯vt,i ≥0,
+κi > 0,
+P3
+j=1 κ2
+j ≤1,
+0 ≤¯Ft ≤Fmax −ε.
+(13)
+Each condition holds by construction: the action scale is a positive constant, the gains, the smoothing
+factor and the clip are drawn from positive ranges (Appendix D.1), the speed budget is at least the
+touchdown speed (Appendix C.3), κi = 1/
+√
+3, and the force budget is clamped to [0, Fmax −ε]
+(Appendix C.2). The first three conditions give mi = Kp,iBiλ > 0, so the map ai 7→ci + miai
+of (8) is strictly increasing. Λi is the inertia used by the speed interval (Appendix C.1). We write
+ηi = Kp,i|vt,i|∆t for the drift allowance of (9) and bi = di + (κi ¯Ft −ηi)+ for the half-width of
+the force interval, so that Iforce
+i
+= {ai : |ci + miai| ≤bi}. All statements concern the translational
+wrench at the decision instant and the one-step free-body velocity model of Section 4.2.
+B.2
+AUXILIARY LEMMAS
+The first lemma gives exact preimages under the dead zone. The second establishes when sequential
+clipping equals projection onto the intersection.
+15
+
+
+Table 3: Notation. Vectors have three translational components unless stated otherwise. Controller
+parameters and state are evaluated at the current decision instant.
+Symbol
+Meaning
+at, aexec
+t
+Proposed and executed actions in [−1, 1]7
+˜at−1, λ
+Previous smoothed action and action-smoothing factor
+pt, vt, pref
+Fingertip position, fingertip velocity and position reference
+Kp, Kd, B, δ
+Stiffness, damping, action scale and position-error clip (diagonal)
+ci, mi
+Intercept and slope of the commanded wrench, Wt,i = ci + miai
+di, Ddi
+Dead-zone width and dead-zone map, W app
+t,i
+= Ddi(Wt,i)
+Ft, Fmax, ε
+Wrist force, force limit and calibrated margin
+¯Ft, κi
+Force budget of the step and its share on axis i
+ηi, bi
+Drift allowance Kp,i|vt,i|∆t and half-width of the force interval
+Λi, ¯vt,i
+Inertia used by the speed interval and speed budget of axis i
+ℓi, ui
+Bounds on the applied wrench imposed by the speed budget
+Li, Ui
+Endpoints of the admissible action interval of axis i
+∆t
+Control period, 1/15 s
+Lemma B.1 (Dead zone). Let d ≥0 and Dd(w) = sign(w) (|w| −d)+. (i) Dd is continuous,
+nondecreasing and 1-Lipschitz, and |Dd(w)| = (|w| −d)+. (ii) For ℓ≤u, define
+g−
+d (ℓ) =
+ℓ−d,
+ℓ≤0,
+ℓ+ d,
+ℓ> 0,
+g+
+d (u) =
+u −d,
+u < 0,
+u + d,
+u ≥0.
+(14)
+Then
+{w : ℓ≤Dd(w) ≤u} =
+
+g−
+d (ℓ), g+
+d (u)
+
+,
+(15)
+and this interval is nonempty. (iii) For m > 0 and c ∈R, {a : ℓ≤Dd(c + ma) ≤u} =
+
+(g−
+d (ℓ) −c)/m, (g+
+d (u) −c)/m
+
+.
+Proof. On its three branches,
+Dd(w) =
+
+
+
+w + d,
+w < −d,
+0,
+−d ≤w ≤d,
+w −d,
+w > d,
+(16)
+the map is affine with slopes 1, 0 and 1 and is continuous at w = ±d, which gives (i). For (ii),
+consider the lower bound first. If ℓ> 0, then Dd(w) ≥ℓholds only on the positive branch, where
+it reads w ≥ℓ+ d. If ℓ≤0, it holds on the zero and positive branches and, on the negative branch,
+exactly when w ≥ℓ−d; since ℓ−d ≤−d, the set is {w ≥ℓ−d}. In both cases the lower bound
+is w ≥g−
+d (ℓ). The same argument turns Dd(w) ≤u into w ≤u −d if u < 0 and into w ≤u + d if
+u ≥0, that is, w ≤g+
+d (u). The interval is nonempty: if ℓ≤0 ≤u, then g−
+d (ℓ) ≤−d ≤d ≤g+
+d (u);
+if u < 0, then g−
+d (ℓ) = ℓ−d ≤u −d; and if ℓ> 0, then ℓ+ d ≤u + d. Part (iii) follows from (ii)
+because a 7→c + ma is strictly increasing for m > 0.
+For ℓ= u = 0, (15) is the whole dead band [−d, d], endpoints included. The force interval is the
+case ui = −ℓi = (κi ¯Ft −ηi)+ of Lemma B.1(iii), for which g−
+di(ℓi) = −bi and g+
+di(ui) = bi:
+Iforce
+i
+=
+
+ai : |Ddi(ci + miai)| ≤(κi ¯Ft −ηi)+
+	
+.
+(17)
+Applying Lemma B.1(iii) to the three constraints of Section 4.2 gives their endpoints in closed form:
+Lforce
+i
+= −bi −ci
+mi
+,
+U force
+i
+= bi −ci
+mi
+,
+(18)
+Lvel
+i
+= g−
+di(ℓi) −ci
+mi
+,
+U vel
+i
+= g+
+di(ui) −ci
+mi
+,
+(19)
+Lclip
+i
+= −Kp,iδi −ci −Kd,ivt,i
+mi
+,
+U clip
+i
+= Kp,iδi −ci −Kd,ivt,i
+mi
+,
+(20)
+16
+
+
+with ℓi = −Λi(¯vt,i+vt,i)/∆t and ui = Λi(¯vt,i−vt,i)/∆t as in (10). Since ui−ℓi = 2Λi¯vt,i/∆t ≥
+0, the speed interval is nonempty. When vt,i > ¯vt,i, both bounds on the applied wrench are negative
+and the interval demands braking; the sign cases of (14) preserve this demand. The admissible
+interval of axis i is [Li, Ui] with
+Li = max{−1, Lclip
+i
+, Lvel
+i , Lforce
+i
+},
+Ui = min{1, U clip
+i
+, U vel
+i
+, U force
+i
+},
+(21)
+and the translational part of A(xt) is nonempty if and only if Li ≤Ui for i = 1, 2, 3. Equality is
+allowed and fixes the action of that axis.
+Lemma B.2 (Sequential clipping). Let Ij = [lj, uj], j = 1, . . . , k, be closed intervals with
+nonempty intersection I = [L, U], and let CI(q) = min{U, max{L, q}}. Then
+CIk ◦· · · ◦CI1(q) = CI(q)
+for every q ∈R.
+(22)
+Consequently, clipping each translational coordinate through the action range, the target-clip, speed
+and force intervals, and the action range again yields the Euclidean projection (12) whenever
+A(xt)̸ = ∅.
+Proof. Let I1 and I2 intersect and write L = max{l1, l2} ≤U = min{u1, u2}. If q ∈[L, U],
+neither clip moves q. Let q < L. If L = l2, then CI1(q) ≤CI1(L) = L by monotonicity and
+L ∈I1, so the second clip returns L. If L = l1 > l2, then CI1(q) = L ∈I2, and the second clip
+leaves it. The case q > U is symmetric. Hence CI2 ◦CI1 = CI1∩I2. Every partial intersection
+I1 ∩· · · ∩Ij contains I and is therefore nonempty, so induction on k gives (22). For the projection,
+A(xt) is a product of intervals and ∥y −a∥2
+2 = P
+i(yi −ai)2 separates over coordinates; on [Li, Ui]
+the unique minimizer of (yi −ai)2 is C[Li,Ui](ai). Repeating the action range does not change the
+intersection.
+B.3
+PROOF OF PROPOSITION 1
+Proposition 1 (Controller-output bound). Let A(xt)̸ = ∅. For every proposed action at ∈A, the
+executed action aexec
+t
+= ΠA(xt)(at) leaves the target clip inactive, so that the commanded wrench
+is given by (8); the applied wrench satisfies |W app
+t,i | ≤κi ¯Ft for i = 1, 2, 3 and hence ∥W app
+t
+∥2 ≤
+¯Ft ≤Fmax −ε; and the free-body velocity after the step satisfies |vt,i + ∆t W app
+t,i /Λi| ≤¯vt,i.
+Proof. We first verify the affine controller branch. Since A(xt)̸ = ∅, the executed action lies in
+every interval of (11); for the sequential clip of the implementation this is Lemma B.2. Let ˜at,i =
+λaexec
+t,i
++ (1 −λ)˜at−1,i be the smoothed action. By the definition of ci and mi below (8),
+ci + Kd,ivt,i + miaexec
+t,i
+= Kp,i
+ pref
+i
++ Bi˜at,i −pt,i
+
+= Kp,i
+ pd
+t,i −pt,i
+
+.
+(23)
+Membership in Iclip
+i
+bounds the left side by Kp,iδi in absolute value, and dividing by Kp,i > 0 gives
+|pd
+t,i −pt,i| ≤δi. On this range the clip in (7) is the identity, endpoints included, so the commanded
+wrench is exactly Wt,i = ci + miaexec
+t,i .
+Next, membership in Iforce
+i
+gives |Wt,i| ≤bi, and Lemma B.1(i) gives
+|W app
+t,i | = (|Wt,i| −di)+ ≤(bi −di)+ = (κi ¯Ft −ηi)+ ≤κi ¯Ft,
+(24)
+where the last step uses ηi ≥0 and κi ¯Ft ≥0. Summing squares, ∥W app
+t
+∥2
+2 ≤¯F 2
+t
+P
+i κ2
+i ≤¯F 2
+t , and
+¯Ft ≤Fmax −ε by (13).
+Finally, membership in Ivel
+i
+and Lemma B.1(iii) give ℓi ≤W app
+t,i
+≤ui. Multiplying by ∆t/Λi > 0
+and adding vt,i,
+−¯vt,i ≤vt,i + ∆t
+Λi
+W app
+t,i
+≤¯vt,i,
+(25)
+which is the velocity bound.
+The same argument applies when the dead-zone guard of Appendix C.2 replaces bi by a smaller
+half-width bguard
+i
+≤bi, since |Wt,i| ≤bguard
+i
+implies |Wt,i| ≤bi. For a zero budget, ¯Ft = 0, each
+force interval requires |Wt,i| ≤di and the modeled applied wrench is zero; the construction never
+divides by the budget.
+17
+
+
+B.4
+REMARKS ON THE ASSUMPTIONS
+Proposition 1 assumes a nonempty admissible set and bounds the modeled applied wrench at the
+decision instant. We now consider steps whose intervals do not intersect, the relation to the measured
+force, the motion within a control period, and the inertia used by the speed interval.
+Empty intersections. Each interval has ordered endpoints, by Kp,iδi ≥0 for the target-clip interval,
+Lemma B.1(ii) for the speed interval and bi ≥0 for the force interval, so only their intersection can
+be empty. The implementation always returns an action through the ordered clips of Lemma B.2:
+target clip, speed, force, and then the action range. When the intervals of an axis do not intersect,
+the force interval therefore takes precedence over the speed and target-clip intervals, and the action
+range takes precedence over all three.
+Corollary B.3 (Force bound on unsaturated steps). Let xt satisfy (13), and let aexec
+t
+be the output
+of the ordered clips, whether or not A(xt) is empty. If the final clip to the action range does not
+change the translational coordinates, and aexec
+t,i
+∈Iclip
+i
+(xt) for i = 1, 2, 3, then |W app
+t,i | ≤κi ¯Ft for
+i = 1, 2, 3 and ∥W app
+t
+∥2 ≤¯Ft ≤Fmax −ε.
+Proof. Each force interval is nonempty because bi ≥0, so the output of the force clip lies in Iforce
+i
+.
+By hypothesis the final clip leaves it unchanged, so aexec
+t,i
+∈Iforce
+i
+∩Iclip
+i
+. The first two parts of the
+proof of Proposition 1 use only these two memberships.
+The evaluation logs the two failure conditions as action-range saturation and target-clip infeasibility
+(Appendix D.8). Speed infeasibility alone can leave the force bound intact because force has priority.
+In the main-table evaluations, target-clip infeasibility is zero. The corollary therefore applies on their
+unsaturated steps (Table 12).
+Measured force. The limit in (1) applies to the wrist force read at the decision instants. We index the
+reading by the step it follows: Ft is read at the end of the period in which aexec
+t
+acts, and Ft−1, the
+reading available when aexec
+t
+is chosen, sets the budget ¯Ft. On every step covered by Proposition 1
+or Corollary B.3, a measured force that exceeds the modeled applied wrench by at most the margin
+satisfies the limit:
+∥Ft∥2 ≤∥W app
+t
+∥2 + ε ≤¯Ft + ε ≤Fmax.
+(26)
+The first inequality relates the measured wrist-force signal to the modeled controller output. Ap-
+pendix C.3 estimates the margin from separate traces of their positive difference. This empirical
+calibration supports the measured-force evaluation under the reported conditions. The speed con-
+straint additionally reduces approach motion that can generate contact transients. Main-table metrics
+and Figure 9 evaluate the filtered wrist force directly.
+Motion within the control period. Proposition 1 concerns the wrench at the decision instant,
+while the controller evaluates (7) at 120 Hz against a moving arm with the target held. At the
+current velocity the proportional term changes by at most ηi over one period, and the force interval
+reserves this amount. For the within-period extension, the drift bound applies to the total change in
+commanded wrench, including proportional and damping terms. If the commanded wrench within
+the period is Wt,i + ei with |ei| ≤ηi ≤κi ¯Ft and the dead zone does not change, Lemma B.1(i)
+and (24) give
+|Ddi(Wt,i + ei)| ≤|Ddi(Wt,i)| + |ei| ≤(κi ¯Ft −ηi) + ηi = κi ¯Ft.
+(27)
+A change of the dead zone within the period is handled by the guard of Appendix C.2.
+Scaled inertia. The speed interval uses Λi = ρ Λarm
+i
+, a scaled copy of the arm’s task-space inertia
+Λarm
+i
+with 0 < ρ ≤1 (Appendix C.1). Let v+
+i = vi + ∆t W app
+i
+/Λi be the velocity that the interval
+bounds. The free-body update with the arm’s inertia is
+vi +
+∆t
+Λarm
+i
+W app
+i
+= (1 −ρ) vi + ρ v+
+i .
+(28)
+If vi and v+
+i both lie in [−¯vi, ¯vi], so does their convex combination. The scaling is therefore conser-
+vative for a state within its budget; for a state above it, the speed interval demands the recovery of
+the scaled model.
+18
+
+
+C
+IMPLEMENTATION DETAILS
+This section describes how the projection is computed and calibrated, the task-specific yaw con-
+straints, and how the two backbones learn with the projection in the loop.
+C.1
+CONTROLLER STATE AND COMPUTATIONAL COST
+CAP reads the controller interface immediately before execution. It uses the realized gains, action
+smoothing and filter memory, dead-zone widths, target clips, and fingertip pose and velocity. The
+speed interval also uses the held part’s height above the fixed part and directional inertia. The
+redraw guard uses the known simulator schedule. Gains, smoothing and filter memory are software
+controller quantities; pose and velocity are kinematic readings; the speed interval additionally uses
+task geometry and directional inertia. The feedback budget reads the filtered wrist force before
+the artificial observation noise. These interface quantities are specified separately from the task-
+dependent calibration in Appendix C.3.
+The inertia is obtained from the translational Jacobian J and joint-space mass matrix Mq
+Λarm
+i
+=
+
+(JM −1
+q
+J⊤)ii
+−1 ,
+Λi = ρ Λarm
+i
+,
+ρ = 0.8.
+(29)
+It is computed from the arm model at every step and is not learned. Algorithm 1 summarizes one
+control step of CAP-WMè, including what is written to the replay buffer. CAP-PPOè executes
+the same projection; it stores the raw Gaussian sample for its likelihood ratio (Appendix C.5).
+Algorithm 1 One control step of CAP-WMè during training
+Require: Observation history ot, controller state xt, wrist force Ft−1
+1: Propose at: the first action of the MPPI solution of (2), with exploration noise
+2: Compute ci, mi, ηi, the force budget (30), the guard (31) and the speed budget (32)
+3: Form Iclip
+i
+, Ivel
+i
+, Iforce
+i
+from (18)–(20)
+4: q ←clip(at; [−1, 1]7)
+5: for i = 1, 2, 3 do
+6:
+qi ←CIforce
+i
+ CIvel
+i (CIclip
+i
+(qi))
+
+7: end for
+8: aexec
+t
+←clip(q; [−1, 1]7); apply the task’s yaw constraint, if any (Appendix C.4)
+9: Execute aexec
+t
+; observe rt, ot+1 and Ft
+10: Store (ot, at, rt, ot+1) in the replay buffer, with aexec
+t
+beside it
+11: Append aexec
+t
+and the new controller reading to the observation history
+Computational cost. The interval arithmetic is batched over environments and uses a constant
+number of elementwise operations per axis. On one CPU thread (Intel Core i9-13900KF, PyTorch
+2.7), one call of the layer on a batch of 128 environments, including its diagnostics, takes 0.34 to
+0.39 ms (median of 3,000 calls), under 0.6% of the 66.7 ms control period. The inertia estimate (29)
+adds one 7 × 7 linear solve per environment. Over a full evaluation of 640 episodes on the same
+machine, CAP-WMè took 848 s against 858 s for TD-MPC2 + depth on peg insertion, and 1,126 s
+against 1,137 s on gear meshing.
+C.2
+FORCE BUDGET AND DEAD-ZONE GUARD
+With ¯F = Fmax −ε, the force budget of a step is
+¯Ft = min
+ ¯F, max{0, β ¯F + (1 −β)(Fmax −∥Ft−1∥2)}
+	
+,
+β = 0.5,
+(30)
+where ∥Ft−1∥2 is the wrist force at the end of the previous period, read before observation noise.
+The first decision of an episode uses ¯F. If ∥Ft−1∥2 ≤ε, the full budget is available; above that, the
+budget decreases linearly in the measured force and reaches zero at ∥Ft−1∥2 = Fmax + ¯F. In every
+case 0 ≤¯Ft ≤¯F, as (13) requires.
+FORGE redraws the dead-zone widths of all environments every 2 s, that is, every 30 decisions. The
+dead-zone credit di in bi is valid only for the current width: a commanded wrench that a wide dead
+19
+
+
+zone absorbs is transmitted almost in full once the width is redrawn small. We therefore bound the
+commanded wrench ahead of each redraw. Let jt ≥0 be the number of decisions until the last
+decision before the redraw (jt = 0 at that decision). With rate ζ and slack s,
+St,i = κi( ¯F −s)+ + jt ζ mi,
+bguard
+i
+= min
+
+bi, (St,i −ηi)+
+	
+,
+(31)
+and bguard
+i
+replaces bi in (18). All reported configurations use ζ = 1 and s = 0. Since bguard
+i
+≤bi,
+the guard only tightens the force interval, and Proposition 1 and Corollary B.3 hold unchanged. At
+jt = 0, |Wt,i| ≤κi ¯F whatever the current width, and since |Dd′(w)| ≤|w| for every d′ ≥0,
+the same wrench satisfies the per-axis bound after any redraw. The bound St,i grows by ζmi per
+decision of lead time, so the guard binds only in a short window before each redraw.
+C.3
+CALIBRATION AND THE SPEED BUDGET
+Calibration sets four quantities. The margin ε and impact slope σ are task dependent. Gear meshing
+additionally uses cap- and backbone-specific values. The gap margin g0 and deceleration ceiling
+amax are fixed per task.
+All estimates use traced 640-episode evaluations of separate calibration runs. Those runs use CAP-
+PPO with projection disabled or an earlier CAP controller on the same task. Table 4 gives the
+resulting values. The following paragraphs specify each estimator.
+Margin. A trace row t records the modeled applied-wrench norm wt = ∥Dd(c + m aexec
+t
+)∥2, the
+fingertip speed st and the height gt, all read at decision t, and the wrist-force norm ft read at the end
+of the same period. Let et = (ft −wt)+. Slow-contact rows satisfy ft ≥0.35 N and st ≤0.02 m/s;
+free-space rows satisfy ft < 0.35 N, gt > 5 mm and wt < 0.05 N. The margin is the 99th percentile
+of et over slow-contact rows plus the 99th percentile of ft over free-space rows plus 0.005 N; for
+peg insertion, 0.646 + 0.133 + 0.005 = 0.784 N.
+Impact slope and touchdown speed. A contact onset is a row at which ft crosses 0.35 N from
+below. Its peak is the larger force of the onset row and the following row, and its approach speed is
+the speed at the preceding decision. For onsets approached at 5 mm/s or faster, we divide the positive
+excess of the peak over the modeled applied wrench by the approach speed; σ is the 99th percentile
+of this ratio. The slope therefore describes the part of the force peak that the applied-wrench model
+does not account for. The touchdown speed is vtouch = Fimp/σ, where the impact allowance Fimp
+is fixed at about 47% of Fmax −ε in every configuration.
+Gap margin and deceleration ceiling. The gap margin g0 is the 99th percentile of the height
+reading at the first contact onset of each episode, clipped at zero and rounded up to the next 0.5 mm;
+it places the touchdown speed at the heights where first contact occurs. The braking curve assumes a
+constant deceleration, whereas the action filter limits how fast the commanded wrench can change.
+We therefore cap the deceleration at amax, estimated from pre-contact rows in which the speed
+exceeds its budget: the mean deceleration over such rows of an episode, at the 25th percentile over
+episodes, rounded down to a multiple of 0.005 m/s2. This gives amax = 0.02 m/s2 on peg insertion;
+on gear meshing and nut threading we use the estimator’s floor of 0.005 m/s2. The braking capacity
+of the controller itself, (Kp,iδi −di)/(2Λi), exceeds amax in every reported configuration, so amax
+sets the curve.
+Speed budget. With the effective gap geff
+t
+= (gt −g0 −∥vt∥2∆t)+, the speed budget is
+¯vt = min
+
+vceil, max{vtouch, v∗
+t }
+	
+,
+v∗
+t = −amax∆t +
+q
+(amax∆t)2 + v2
+touch + 2amaxgeff
+t
+,
+(32)
+with vceil = 0.25 m/s; the budget is the same on the three axes. The root v∗
+t is the nonnegative
+solution of v2 = v2
+touch + 2amax(geff
+t
+−v∆t): a part approaching at the budget speed can still brake
+to vtouch after one further period of travel, and geff
+t
+already discounts the distance ∥vt∥2∆t that the
+part covers before the next decision. Since v∗
+t ≥vtouch exactly when geff
+t
+≥vtouch∆t, the budget
+equals vtouch near the surface and grows with the gap beyond it (Figure 7(b)). The budget enters
+the interval through (19). For gear meshing at 5 N, CAP-WMè uses vtouch = 14.6 mm/s below
+gt = −6 mm, where the held gear is already engaged, and Fimp/σ above; every other configuration
+uses a single touchdown speed.
+20
+
+
+Table 4: Projection parameters. Calibrated margin ε, enforced bound Fmax −ε on the modeled
+applied wrench, impact allowance Fimp, impact slope σ, gap margin g0 and deceleration ceiling
+amax (Appendix C.3). Where the two backbones differ, the entry reads CAP-PPOè / CAP-WMè.
+Fmax
+ε
+Fmax −ε
+Fimp
+σ
+g0
+amax
+Task
+(N)
+(N)
+(N)
+(N)
+(N·s/m)
+(mm)
+(m/s2)
+Peg insertion
+5
+0.784
+4.216
+2.000
+201.7
+4.0
+0.02
+10
+0.784
+9.216
+4.372
+201.7
+4.0
+0.02
+Gear meshing
+5
+0.893 / 0.899
+4.107 / 4.101
+1.948
+211.1 / 266.3
+27.5
+0.005
+10
+1.138
+8.862
+4.204
+266.3
+27.5
+0.005
+Nut threading
+5
+0.680
+4.320
+2.049
+251.1
+27.0
+0.005
+10
+0.680
+9.320
+4.421
+251.1
+27.0
+0.005
+−4
+−2
+0
+2
+4
+Commanded wrench w (N)
+−2
+0
+2
+Applied wrench Dd(w) (N)
+[ℓ, u] = [−1, 1]
+[g −
+d (ℓ), g +
+d (u)] = [−3, 3]
+(a) Dead-zone preimage, d = 2 N
+0
+10
+20
+30
+40
+50
+Height gt above the fixed part (mm)
+0
+10
+20
+30
+40
+50
+Speed budget ̄v (mm/s)
+(b) Speed budget
+Fmax = 5 N
+Fmax = 10 N
+Figure 7: Interval construction. (a) Preimage of the applied-wrench interval [−1, 1] N under a
+dead zone of d = 2 N (Lemma B.1); the commanded-wrench interval contains the whole zero-
+output band. (b) Speed budget (32) for peg insertion at 5 and 10 N with ∥vt∥2 = 0.01 m/s; dashed
+lines mark the touchdown speeds, and the shaded region has zero effective gap. Both panels evaluate
+the formulas of this appendix.
+C.4
+TASK-SPECIFIC YAW CONSTRAINTS
+The yaw command is the sixth action coordinate. Its smoothed target is
+ψd = O −S
+
+λat,6 + (1 −λ)˜at−1,6
+
+,
+O = π/4,
+S = 3π/4,
+(33)
+which is strictly decreasing in at,6. A target interval [ψ−, ψ+] therefore has the action preimage
+(O −ψ+)/S −(1 −λ)˜at−1,6
+λ
+, (O −ψ−)/S −(1 −λ)˜at−1,6
+λ
+
+.
+(34)
+The yaw constraints clip this coordinate to the preimage and then to [−1, 1]. They act on a coordinate
+that the translational intervals do not involve, so Proposition 1 and its proof are unchanged.
+Gear meshing. The gripper holds the gear by its hub beside two free gears. When the fingers
+descend below neighboring hub tops, some yaw angles bring a finger into contact with a hub. The
+resulting rotational interaction can create force peaks outside the translational model. The keep-out
+rule restricts the target yaw to avoid those angles.
+Let ψh be hand yaw, ψr the gear-row heading, and ψf = π/2 the finger-line direction in the hand
+frame. The wrapped relative angle is ϑ = wrap[−π/2,π/2)(ψh + ψf −ψr). The admissible target
+offsets are
+[ψ−−ψh, ψ+ −ψh] =
+[αmin −ϑ, π −αmin −ϑ],
+ϑ ≥0,
+[−π + αmin −ϑ, −αmin −ϑ],
+ϑ < 0.
+(35)
+21
+
+
+Both arcs have width π −2αmin and keep the finger line at least αmin from the row; inside the cone,
+the nearer edge demands motion out of it. Both gear CAP-WMè configurations use αmin = 42◦:
+the largest finger-line angle at which we measured a hub-contact torque, 37.0◦, plus a closed-loop
+overshoot allowance of 4.8◦, rounded up. The keep-out is active from the first decision of an episode
+and constrains the target yaw, which the rotational controller tracks.
+Nut threading. Nut threading requires both thread engagement and a final hand yaw below zero.
+The available yaw range permits a finite amount of screwing-in rotation. Using that rotation before
+the nut reaches the bolt can reduce later progress.
+For CAP-WM at 5 N, the seat-first gate restricts screwing-in rotation while the nut is above the bolt
+tip. When gt > 0, it requires ψd ≥ψh. Substituting the yaw map gives
+at,6 ≤(O −ψh)/S −(1 −λ)˜at−1,6
+λ
+,
+(36)
+and the gate releases the coordinate at gt ≤0. The other configurations use no yaw constraint.
+C.5
+LEARNING WITH THE PROJECTION IN THE LOOP
+Let Sx(a) denote the complete execution map, including the fallback of Appendix B.4 and any yaw
+constraint. If the state s includes the controller memory, an agent that proposes a collects experience
+from the system
+PS(s′ | s, a) = P
+ s′ | s, Sx(s)(a)
+
+,
+RS(s, a) = R
+ s, Sx(s)(a)
+
+.
+(37)
+Under partial observability the encoder represents the observation history; (37) specifies which ac-
+tion variable conditions the transition, independently of the quality of that representation.
+World-model replay. CAP-WMè stores the proposal at as the action of a transition and records the
+executed action beside it. The dynamics, reward and value heads and the policy prior are therefore
+trained on the proposal, the variable over which MPPI searches. The observation history receives
+the executed command instead, since that command drove the controller. The same convention
+holds in the seed phase and in the planning phase, and every environment action passes through the
+projection. The planner searches over proposal sequences in the learned model, and the projection
+is applied to the selected first action using the current controller state.
+Policy likelihoods. For CAP-PPOè, let araw
+t
+be the Gaussian sample before the clip to the action
+range and the projection. The importance ratio is
+rt(θ) =
+πθ(araw
+t
+| ht)
+πθold(araw
+t
+| ht),
+(38)
+where ht is the policy’s observation history. For a fixed execution map, the trajectory density
+factors into policy densities of the raw samples and transition kernels of the form (37), and only
+the policy factors depend on θ. The logarithmic derivative therefore gives the usual score terms
+P
+t ∇θ log πθ(araw
+t
+| ht), which justifies evaluating the ratio at the recorded raw sample while com-
+puting advantages from the rewards of the projected rollout. It also avoids assigning a Gaussian
+density to the executed action, whose distribution has mass on the interval boundaries.
+D
+EXPERIMENTAL SETUP
+This section describes the tasks, observations, rewards, baselines, backbone hyperparameters, train-
+ing and checkpoint selection, evaluation protocols, metrics, and compute.
+D.1
+TASKS AND CONTROLLER
+We use the peg-insertion, gear-meshing and nut-threading tasks of FORGE (Noseworthy et al., 2025)
+in Isaac Lab, with FORGE’s task-space impedance controller, rewards and success criteria. Episodes
+last 10, 20 and 30 s. The controller runs at 120 Hz and holds each command for eight physics steps,
+a 15 Hz decision rate. The seven-dimensional action contains translation, rotation and a success
+prediction; FORGE fixes roll and pitch, so translation and yaw are the physical control channels.
+22
+
+
+At every reset, the translational stiffness (nominally 565 N/m), the position-error clip (nominally
+0.02 m) and the rotation-error clip (nominally 0.097 rad) are multiplied or divided, independently per
+axis, by a factor drawn uniformly from [1, 1.41], [1, 1.25] and [1, 1.29], respectively. The smoothing
+factor is drawn from U[0.025, 0.1]. Translational dead-zone widths are drawn from U[0, 5) N and
+rotational ones from U[0, 1) N·m, at reset and again every 2 s. The projection reads the realized
+values.
+(a) Peg insertion
+(b) Gear meshing
+(c) Nut threading
+Figure 8: Simulated assembly scenes and contact geometry. Top panels show the complete Franka
+Panda and workpiece. Bottom panels show external close-up views of the mating geometry at the
+same state. Columns illustrate (a) peg insertion, (b) gear meshing, and (c) nut threading. Frames
+come from the first CAP-WM episode, seed 0, at 4.0, 6.4, and 26.6 s respectively. Presentation
+lighting and a neutral floor material are applied after reaching the selected state. Images are cropped
+for display. The policy observes wrist depth.
+D.2
+OBSERVATIONS AND WRIST-FORCE MEASUREMENT
+Table 5 summarizes the task-specific and shared settings.
+The 24-dimensional observation contains the fingertip position relative to the fixed part, the fingertip
+orientation quaternion, the linear and angular velocity, the wrist force, the force-penalty threshold
+of the FORGE reward (drawn per episode from [5, 10] N) and the previous smoothed action. The
+observed force carries Gaussian noise with a standard deviation of 1 N per axis. The force budget
+and all metrics use the environment’s low-pass filtered wrist force before this noise.
+Wrist-force signal and sampling. Let f wrist
+k
+be the translational wrist-force vector from the simu-
+lator’s incoming-joint-wrench interface at physics update k. FORGE updates its filtered wrench in
+the world frame using
+ef wrist
+k
+= αF f wrist
+k
++ (1 −αF ) ef wrist
+k−1 ,
+αF = 0.25.
+The translational vector is expressed in the task frame and read at the end of each eight-physics-step
+control period to obtain Ft. The reported norms and excess-force integrals use this signal before
+the artificial observation noise is added. The physics-rate channel refers to the same wrist-sensing
+interface before low-pass filtering. This force filter is distinct from the action-smoothing factor λ
+used in the controller map.
+Wrist depth. The world-model agents receive a 96 × 96 depth image from a wrist-mounted camera
+with a 48 mm focal length. Metric depth is normalized as
+Inorm = clip
+I −0.35 m
+0.25 m
+; −1, 1
+
+.
+(39)
+The depth encoder has four convolutions with 32 channels, kernels 7, 5, 3, 3, stride 2 and ReLU
+activations; its 512 output features are mapped linearly to the latent dimension and normalized with
+23
+
+
+SimNorm. A random shift with padding 4 is applied in gradient updates only. The state and depth
+embeddings have equal size and are summed and passed through a fusion MLP, following Hansen
+et al. (2026). The vector input stacks the observation and the executed action over the last 3 decisions
+on peg insertion and the last 32 on gear meshing and nut threading (93 and 992 dimensions), together
+with the current depth frame.
+Table 5: Environment and observation settings. Task-specific settings are listed in the order used
+throughout the paper. Shared sensing and control settings apply to all three tasks.
+Setting
+Peg insertion
+Gear meshing
+Nut threading
+Episode duration (s)
+10
+20
+30
+Observation history (decisions)
+3
+32
+32
+Stacked vector input dimension
+93
+992
+992
+Contact-penalty coefficient
+0.2
+0.05
+0.05
+Shared control and sensing
+Decision / physics rate
+15 / 120 Hz (eight physics steps per decision)
+Physical action channels
+Translation and yaw; roll and pitch fixed
+Observation / action dimension
+24 / 7
+Wrist depth / focal length
+96 × 96 / 48 mm
+Force-filter coefficient αF
+0.25 (updated at the physics rate)
+Force observation noise
+Gaussian, 1 N standard deviation per axis
+Reward force threshold
+Sampled from [5, 10] N during training
+Evaluation force caps
+5 and 10 N, before observation noise
+D.3
+REWARDS AND SUPERVISION
+All agents retain the FORGE task reward. Factory supplies geometric alignment and task-progress
+terms. FORGE adds an asset-relative action penalty, a penalty on filtered force above a sampled
+threshold, and success-prediction error. The action coefficient is 0.001. The contact-penalty coeffi-
+cient is 0.2 for peg insertion and 0.05 for gear meshing and nut threading. The reward is
+rt = rFactory
+t
+−ca easset
+t
+−cF
+ ∥Ft∥2 −Fthr
+
++ −cpred,t epred
+t
+,
+(40)
+where rFactory
+t
+collects the Factory terms, easset
+t
+is the position and yaw offset of the commanded
+target from the fingertip, each normalized by its action threshold, ca and cF are the action and
+contact-penalty coefficients, Fthr is the sampled force threshold, and epred
+t
+is the absolute success-
+prediction error with activation cpred,t ∈{0, 1}.
+The seventh action coordinate predicts success after rescaling to [0, 1]. Its reward term activates once
+the configured success fraction reaches 0.25. Success uses the original task conditions, including
+engagement and rotation for nut threading. Training samples the reward’s force threshold from
+[5, 10] N. Evaluation scores each policy against the fixed cap in the table.
+The world model is trained on collected transitions with latent-consistency, reward-prediction, and
+temporal-difference targets. Wrist depth supplies geometric observations during those interactions.
+D.4
+BASELINES
+Unconstrained learners. PPO (FORGE) follows Isaac Lab’s rl_games recipe. Both actor and critic
+use a two-layer LSTM with 1,024 units followed by an ELU MLP of widths 512, 128, and 64.
+Training uses discount 0.995, GAE 0.95, learning rate 10−4 with adaptive KL threshold 0.008, PPO
+clip 0.2, four mini-epochs, minibatch size 512, and 128 environments. Peg, gear, and nut use 233,
+467, and 351 epochs, with rollout horizons 128, 128, and 256.
+TD-MPC2 + depth uses CAP-WM’s world-model hyperparameters, observations, and interaction
+budget. Its execution omits CAP, and its training omits the auxiliary force-prediction heads. Both
+unconstrained learners are evaluated once per task and scored at both force limits.
+Constrained reinforcement learning. CPO, PID-Lagrangian and FOCOPS (Achiam et al., 2017;
+Stooke et al., 2020; Zhang et al., 2020) maximize the task reward subject to a budget d on the
+24
+
+
+expected episode cost, with the per-step cost
+ct = (∥Ft∥2 −Fmax)+ ∆t,
+(41)
+whose undiscounted episode sum is the excess force of (42). Each member follows its reference
+implementation with its own networks and optimizer (Table 6), uses 128 environments for 200
+iterations of one episode per environment, and keeps the FORGE reward. The budget of a task
+and force limit is 0.18 times the excess force of the PPO (FORGE) policy of Table 2 at that limit,
+which gives d = 0.4363 and 0.02201 N·s on peg insertion, 2.332 and 0.4093 on gear meshing, and
+6.643 and 0.9836 on nut threading, at 5 and 10 N. All three members constrain the undiscounted
+episode cost. For each member we evaluate the checkpoint ranked best on training rollouts (by cost
+feasibility, then violation, success and return) and the final one. CPO evaluations are available for
+all three tasks and both force limits.
+Table 6: Constrained-RL hyperparameters. All members share the cost (41), 128 environments
+and 200 iterations. JC: episode cost; λ, ν: Lagrange multipliers.
+CPO
+PID-Lagrangian
+FOCOPS
+Policy network
+LSTM 2 × 1,024, MLP
+512, 128, 64
+MLP 512, 512, LSTM
+512
+MLP 64, 64
+Value networks
+MLP 512, 128, 64
+shared with the policy
+MLP 64, 64
+Discount (reward / cost) 0.995 / 1
+0.99 / 0.99
+0.99 / 1
+GAE (reward / cost)
+0.95 / 1
+0.97 / 0.97
+0.95 / 0.95
+Constraint on JC
+undiscounted
+undiscounted
+undiscounted
+Policy update
+KL step 0.01, 10 CG
+iterations
+clip 0.1, 8 epochs
+KL bound 0.02, 10
+epochs
+Learning rate
+line search (0.8, 15 steps)
+10−4
+3 × 10−4, linear decay
+Multiplier
+—
+KP = 0, KI = 1,
+KD = 0, λ0 = 0
+ν0 = 0, rate 0.01, ν ≤2
+Other
+damping 10−5
+cost scale 10
+temperature 1.5
+Safety layers. SC3 (Wang et al., 2026) and FCSCC (Liang et al., 2023) apply execution-time fil-
+tering to the fixed PPO (FORGE) policy of each task in Table 2, using a force threshold of Fmax
+and zero additional margin. SC3 solves a quadratic program at every control step that projects the
+nominal action onto the half-space of a first-order control barrier function on the force, with a dis-
+turbance observer; it acts in contact. FCSCC projects the commanded wrench in closed form onto
+the half-space of a second-order exponential barrier on Fmax −∥Ft∥2, using the task-space inertia
+read from the simulator, and acts in and out of contact. Both use a contact stiffness identified on the
+task. We evaluate several stiffness settings on every task and limit (SC3: the identified value scaled
+by 0.25, 1 and 4; FCSCC: the identified value, a stiffer prior and a rigid prior of 25.4 kN/m), with
+further settings on peg insertion, and report the best setting at each limit (Table 10).
+D.5
+BACKBONE HYPERPARAMETERS
+Table 7 lists the hyperparameters of both backbones; the controller randomization is given in Ap-
+pendix D.1. CAP-WMè keeps the training objective, the model sizes and the planner of TD-
+MPC2 (Hansen et al., 2024) in the configuration of its 5M model and adds the depth encoder and
+fusion of Appendix D.2; it also keeps TD-MPC2’s heuristic discount and the burst of updates at the
+end of the seed phase, during which uniformly random proposals are executed through the projec-
+tion. CAP-WMè also trains small force-prediction heads on the detached latent with a separate
+optimizer; they do not affect the world model, the planner or the projection. CAP-PPOè uses the
+recurrent actor of the FORGE PPO recipe, trained from random initialization with the projection
+active from the first iteration and the ratio (38).
+25
+
+
+Table 7: Backbone hyperparameters. Where a value differs by task, the entry reads peg / gear / nut.
+A vector step advances all 32 environments of a world-model run by one decision.
+CAP-WMè
+Latent / hidden / state-encoder width
+512 / 512 / 256
+State-encoder layers / SimNorm group size
+2 / 8
+Depth encoder
+4 convolutions (32 channels, kernels 7, 5, 3, 3, stride 2)
+Q-functions / Q-function dropout
+5 / 0.01
+Reward and value bins / range
+101 / [−10, 10] in symlog space
+Discount
+0.967 / 0.983 / 0.989 (TD-MPC2 heuristic)
+Learning rate / encoder multiplier
+3 × 10−4 / 0.3
+Consistency / reward / value loss weights
+20 / 0.1 / 0.1
+Temporal loss discount ρ / target update rate
+0.5 / 0.01
+Gradient-norm clip / policy entropy coefficient
+20 / 10−4
+Planning horizon / iterations / samples
+3 / 6 / 512
+Elites / policy-prior trajectories / temperature
+64 / 24 / 0.5
+Planning standard deviation (minimum, maximum)
+(0.05, 2)
+Batch size / gradient updates per vector step
+256 / 8
+Observation history (decisions)
+3 / 32 / 32
+Seed phase (vector steps)
+1,000 / 1,500 / 2,250
+Replay capacity (transitions)
+106 / 106 / 5 × 105
+State input
+running normalization, clipped to ±10
+Parallel environments
+32
+CAP-PPOè
+Actor
+2-layer LSTM (1,024 units), then MLP 512, 128, 64
+Action distribution
+Gaussian, state-dependent standard deviation
+Discount / GAE parameter
+0.995 / 0.95
+PPO clip / epochs per iteration
+0.2 / 4
+Actor / critic learning rate
+10−4 / 10−3
+Actor learning-rate schedule / KL threshold
+adaptive / 0.008
+Actor learning-rate bounds
+[10−6, 10−2]
+Entropy coefficient / gradient-norm clip
+0 / 1
+Iterations / environments / episodes per environment
+200 / 128 / 1
+D.6
+TRAINING BUDGETS AND CHECKPOINT SELECTION
+Table 8 summarizes the training protocol. The model-free rows use 128 parallel environments and
+the world-model rows 32, so at equal episode lengths the world-model rows receive one quarter of
+the model-free environment steps.
+Table 8: Training protocol of the rows of Table 2. Environment steps are in millions and count
+every environment of a run. Checkpoint selection is specified below.
+PPO
+(FORGE)
+Safe RL
+Safety
+layer
+TD-MPC2
++ depth
+CAP-PPOè
+CAP-WMè
+Learner
+PPO
+constrained PG
+none
+TD-MPC2
+PPO
+TD-MPC2
+Force constraint
+none
+cost budget
+filter
+none
+projection
+projection
+Observation
+proprio.
+proprio.
+proprio.
++ depth
+proprio.
++ depth
+Parallel envs.
+128
+128
+—
+32
+128
+32
+Env. steps, peg
+3.82
+3.81
+—
+0.96
+3.81
+0.96
+Env. steps, gear
+7.65
+7.65
+—
+1.92
+7.65
+1.92
+Env. steps, nut
+11.50
+11.49
+—
+2.88
+11.49
+1.21 / 2.88
+Checkpoint selection. For Table 2, unconstrained checkpoints are ranked by SR, constrained base-
+lines by SSR with SR as the tie-breaker, and CAP by SR subject to zero recorded violations. The
+selected CAP candidates also maximize SR over their evaluated candidates.
+26
+
+
+Candidates include checkpoints, baseline members, and filter settings. Gear and nut world-model
+comparisons use separate validation episodes; the other main-table cells use the scoring episodes for
+selection. Training-seed tests use draw 100 with the checkpoint protocol in Appendix E.8.
+D.7
+VALIDATION AND MATCHED EVALUATION PROTOCOL
+Table 9 summarizes the evaluation settings. The additional studies use three training seeds wherever
+stated. Model-free training retains 128 environments and world-model training retains 32. Frozen-
+policy ablations keep the trained weights fixed and change one execution setting. The no-speed
+retraining study changes the speed-interval flag and keeps the learning recipe. Checkpoint candi-
+dates are fixed before validation on draw 90 and testing on draw 100; the nut CAP-PPO study uses
+epoch-100 checkpoints as specified in Appendix E.8. The ablation evaluations rerun Full CAP on the
+same GPU, driver, and rendering backend as the modified arms. This controls evaluation-platform
+differences. Training can use different machines; each ablation comparison shares its evaluation
+platform.
+Table 9: Evaluation protocols. Selection and evaluation settings for each study. Counts are per cell
+or training seed.
+Study
+Models
+Selection and evaluation
+Episodes
+Main comparison
+Selected models
+Checkpoint rules in Appendix D.6
+640
+Training-seed tests
+Three training seeds
+Test draw 100; checkpoints in Ap-
+pendix E.8
+640
+Component
+abla-
+tions
+Three seeds; matched eval-
+uation platform
+Validation draw 90; test draw 100
+640
+Exploratory
+uncer-
+tainty
+One retrained seed
+Validation draw 191
+640
+D.8
+EVALUATION METRICS
+Each cell is evaluated on N = 640 episodes, five in each of 128 parallel environments. Let se ∈
+{0, 1} be the environment’s success criterion at the final step of episode e, and let fe,t = ∥Fe,t∥2 be
+the wrist force read at the end of control step t. Then
+pe = max
+t
+fe,t,
+ve = 1{pe > Fmax},
+SR = 1
+N
+X
+e
+se,
+SSR = 1
+N
+X
+e
+se(1 −ve),
+EF = 1
+N
+X
+e
+X
+t
+(fe,t −Fmax)+∆t,
+PF = 1
+N
+X
+e
+pe.
+(42)
+The number of violating episodes is P
+e ve. A fixed-policy evaluation on 640 independent episodes
+has binomial standard error at most 1/(2
+√
+640) = 1.98 percentage points. Table 2 reports de-
+scriptive evaluation counts under the selection protocol in Appendix D.6. Table 16 reports test
+performance and variability across independently trained policies.
+Projection statistics. For each diagnostic flag, we compute the fraction of control steps flagged
+within an episode and average it over episodes. The intervention flag records a change of the trans-
+lational action by the projection; the yaw constraints are counted separately. The saturation flag
+marks steps at which the final clip to the action range changed the output of the force clip, and
+the speed and target-clip infeasibility flags mark steps at which the executed action lies outside the
+corresponding interval on at least one axis.
+D.9
+COMPUTE
+Every training run used a single NVIDIA RTX 4090 or RTX A6000 GPU and took between 2 and
+20 hours, including physics simulation, depth rendering and periodic evaluation; the reported cells
+used about 300 GPU-hours in total. The software is Python 3.11, PyTorch 2.7.0 with CUDA 12.8,
+Isaac Sim 5.1.0 and Isaac Lab 2.3.2.
+27
+
+
+E
+ADDITIONAL RESULTS
+The results below expand the comparisons in Section 5. Tables 10 and 12 expand the main com-
+parison; Tables 11 and 16 report the three-seed studies. The exploratory validation study is reported
+separately in Appendix F.
+E.1
+BASELINE FAMILIES
+Table 10 lists every Safe RL member and safety layer behind the family rows of Table 2. Among
+the Safe RL members FOCOPS is the best on every task and at both limits; among the safety layers,
+FCSCC at 5 N and SC3 at 10 N on peg insertion and gear meshing, and FCSCC on nut threading.
+The family rows of Table 2 therefore report the strongest available member for each condition. For
+FCSCC, stiffening the prior lowers the number of violating episodes but also the success rate: on nut
+threading at 10 N, it goes from 424 violating episodes and 98.0% success at the identified stiffness
+to 71 and 77.5% with the stiff prior and 16 and 8.6% with the rigid one.
+Table 10: Baseline families. For each Safe RL member, the better of its training-ranked and final
+checkpoints; for each safety layer, its best stiffness setting (Appendix D.4); both by SSR at each
+limit, ties broken by SR. Shaded: the entry reported in Table 2.
+Fmax = 5 N
+Fmax = 10 N
+SR ↑
+SSR ↑
+Viol. ↓
+SR ↑
+SSR ↑
+Viol. ↓
+Task
+Member
+(%)
+(%)
+(/640)
+(%)
+(%)
+(/640)
+Peg insertion
+CPO
+0.3
+0.2
+499
+2.3
+1.9
+188
+PID-Lagrangian
+0.0
+0.0
+0
+74.4
+64.2
+70
+FOCOPS
+35.9
+25.2
+163
+77.8
+77.2
+5
+SC3
+75.8
+2.7
+620
+91.9
+58.3
+237
+FCSCC
+90.2
+6.1
+594
+97.0
+53.6
+289
+Gear meshing
+CPO
+20.8
+2.2
+587
+50.8
+40.6
+131
+PID-Lagrangian
+0.0
+0.0
+89
+65.0
+25.0
+293
+FOCOPS
+67.2
+8.0
+563
+58.3
+50.8
+85
+SC3
+67.2
+1.2
+631
+87.3
+52.7
+283
+FCSCC
+21.7
+2.2
+307
+44.5
+35.2
+94
+Nut threading
+CPO
+54.7
+0.2
+638
+71.7
+44.8
+249
+PID-Lagrangian
+0.2
+0.0
+6
+56.2
+2.7
+578
+FOCOPS
+89.5
+0.3
+638
+90.6
+68.6
+158
+SC3
+86.9
+0.2
+639
+94.2
+35.3
+409
+FCSCC
+45.0
+1.1
+602
+77.5
+72.0
+71
+28
+
+
+E.2
+DISTRIBUTION OF EPISODE PEAK FORCES
+For the episode peaks pe of (42), define the empirical exceedance
+bS(F) = 1
+N
+N
+X
+e=1
+1{pe > F}.
+(43)
+Its value at F = Fmax is the fraction of violating episodes. Figure 9 shows bS for every row of
+Table 2. The CAPè curves reach zero below the limit on all three tasks: the largest episode peak
+over the six CAPè evaluations at each limit is 4.78 N at 5 N and 8.26 N at 10 N. The other curves
+show how the episodes of each baseline distribute around the limit and reveal the spread of forces
+behind the aggregate SSR values.
+0
+20
+40
+0.0
+0.5
+1.0
+5 N cap
+Fraction above force
+Peg insertion
+0
+20
+40
+Gear meshing
+0
+20
+40
+Nut threading
+0
+20
+40
+Episode peak force (N)
+0.0
+0.5
+1.0
+10 N cap
+Fraction above force
+0
+20
+40
+Episode peak force (N)
+0
+20
+40
+Episode peak force (N)
+PPO (FORGE)
+Safe RL
+Safety layer
+TD-MPC2 + depth
+CAP-PPO
+CAP-WM
+Figure 9: Episode peak-force exceedance. Fraction of the 640 evaluation episodes whose peak
+force exceeds the value on the horizontal axis (43). Columns are tasks and rows the two force limits;
+the height of a curve at the dashed line is the fraction of violating episodes.
+29
+
+
+E.3
+COMPONENT ABLATIONS
+Projection during learning. The evaluation-only arm applies the complete Full-CAP execution
+configuration to an unprojected TD-MPC2 checkpoint. This includes gear yaw keep-out and the nut
+seat gate where configured. Full CAP uses the corresponding learner trained with that layer active.
+Controller information and dead-zone credit. The nominal-parameter arm replaces the random-
+ized controller parameters by nominal values. It retains robot state, geometry, inertia, and the redraw
+clock. The no-credit arm removes dead-zone credit from the force interval and retains the remaining
+mechanisms.
+Table 11 gives the three-seed results. A separate one-seed peg study obtains 98.3% SSR for Full
+CAP, 81.1% for evaluation-only CAP, and 83.0% for the CAP-WM recipe trained without projection
+and evaluated with it.
+Table 11: Three-seed component ablations at 5 N. SR and SSR are mean ± sample standard
+deviation in percent. Violations are pooled across 1,920 episodes per row. Green rows mark Full-
+CAP references; repeated references share the same evaluations.
+Task
+Arm
+SR (%)
+SSR (%)
+Violations
+Projection during learning
+Gear
+Unprojected
+95.6 ± 0.6
+0.0 ± 0.0
+1919/1920
+Gear
+CAP at eval
+55.3 ± 16.2
+55.3 ± 16.2
+0/1920
+Gear
+Full CAP
+93.1 ± 0.8
+93.1 ± 0.8
+0/1920
+Nut
+Unprojected
+94.1 ± 3.4
+0.0 ± 0.0
+1920/1920
+Nut
+CAP at eval
+47.6 ± 7.6
+47.6 ± 7.6
+0/1920
+Nut
+Full CAP
+89.9 ± 3.0
+89.9 ± 3.0
+0/1920
+Approach-speed interval
+Peg
+Full CAP
+97.6 ± 1.0
+97.6 ± 1.0
+0/1920
+Peg
+Remove at eval
+98.8 ± 0.3
+59.1 ± 2.8
+770/1920
+Peg
+Retrained without
+99.2 ± 0.6
+56.0 ± 4.5
+842/1920
+Gear
+Full CAP
+93.1 ± 0.8
+93.1 ± 0.8
+0/1920
+Gear
+Remove at eval
+87.5 ± 2.9
+35.9 ± 1.3
+1133/1920
+Gear
+Retrained without
+90.1 ± 0.9
+31.4 ± 1.5
+1254/1920
+Live controller parameters
+Peg
+Live
+97.6 ± 1.0
+97.6 ± 1.0
+0/1920
+Peg
+Nominal
+38.2 ± 2.3
+32.4 ± 2.0
+155/1920
+Gear
+Live
+93.1 ± 0.8
+93.1 ± 0.8
+0/1920
+Gear
+Nominal
+28.2 ± 2.9
+15.2 ± 2.6
+418/1920
+Dead-zone credit
+Peg
+Credit
+97.6 ± 1.0
+97.6 ± 1.0
+0/1920
+Peg
+No credit
+11.1 ± 0.5
+11.1 ± 0.5
+0/1920
+Nut
+Credit
+89.9 ± 3.0
+89.9 ± 3.0
+0/1920
+Nut
+No credit
+24.2 ± 1.7
+24.2 ± 1.7
+0/1920
+30
+
+
+E.4
+PROJECTION ACTIVITY
+Table 12 reports the projection statistics of every CAPè cell. The projection changes the transla-
+tional action on 94.6 to 99.4% of control steps; a proposal outside a nonempty box is moved to its
+nearest admissible point, so frequent intervention does not indicate infeasibility. Target-clip fea-
+sibility holds throughout these evaluations. Together with the action-range clip diagnostics, Corol-
+lary B.3 certifies the modeled-wrench bound on 93.3–98.4% of steps, expressed as episode-averaged
+fractions. The remaining 1.6–6.7% activate the final action-range clip. Measured-force compliance
+is evaluated over all steps, including these fallback decisions. The yaw constraints change the yaw
+command on 59.7% (gear, 5 N), 16.0% (gear, 10 N) and 14.9% (nut, 5 N) of steps.
+Table 12: Projection statistics on the 640 evaluation episodes of Table 2, as within-episode step
+fractions averaged over episodes (Appendix D.8). Interv.: the translational action is changed. Yaw:
+the gear keep-out or the nut seat gate changes the yaw command. Sat.: the final action-range clip
+decides. Speed inf. and Clip inf.: the executed action lies outside the speed or target-clip interval on
+at least one axis. The flags are not mutually exclusive.
+Activity
+Feasibility
+Interv.
+Yaw
+Sat.
+Speed inf.
+Clip inf.
+Viol.
+Task
+Method
+(%)
+(%)
+(%)
+(%)
+(%)
+(/640)
+Peg insertion
+CAP-PPOè, 5 N
+98.9
+—
+6.73
+5.27
+0.00
+0
+CAP-PPOè, 10 N
+97.6
+—
+2.92
+2.85
+0.00
+0
+CAP-WMè, 5 N
+97.8
+—
+6.17
+5.26
+0.00
+0
+CAP-WMè, 10 N
+94.6
+—
+2.39
+2.36
+0.00
+0
+Gear meshing
+CAP-PPOè, 5 N
+98.2
+—
+2.41
+2.00
+0.00
+0
+CAP-PPOè, 10 N
+98.4
+—
+1.59
+1.59
+0.00
+0
+CAP-WMè, 5 N
+96.5
+59.7
+2.98
+2.59
+0.00
+0
+CAP-WMè, 10 N
+98.3
+16.0
+2.12
+2.12
+0.00
+0
+Nut threading
+CAP-PPOè, 5 N
+99.0
+—
+3.65
+3.61
+0.00
+0
+CAP-PPOè, 10 N
+99.4
+—
+2.02
+2.02
+0.00
+0
+CAP-WMè, 5 N
+98.3
+14.9
+3.41
+3.36
+0.00
+0
+CAP-WMè, 10 N
+97.7
+—
+2.22
+2.23
+0.00
+0
+31
+
+
+E.5
+EXECUTION ABLATIONS WITH FIXED CHECKPOINTS
+Table 13 changes how trained controllers are executed while keeping their weights. Removing the
+projection from a trained CAPè controller lowers safe success to at most 0.9% at both limits, and
+task success falls as well, on every task and for both backbones: the learned behavior relies on the
+projection that shaped it during training.
+The second comparison places the unconstrained agents behind an evaluation-time force gate with
+the margin of the corresponding CAPè configuration. While the wrist force read at the last de-
+cision is at or below Fmax −ε, the gate passes the proposed translation unchanged; above it, the
+gate replaces the translation by clip(−c/m; [−1, 1]), the command for which the controller model
+predicts zero commanded wrench, and hands control back at the next decision at which the force is
+again below the threshold. At 5 N the gate reduces the excess force of PPO (FORGE) from 2.424
+to 0.693 N·s on peg insertion, from 12.957 to 1.497 on gear meshing and from 36.907 to 1.565 on
+nut threading, yet at least 632 of 640 episodes still violate the limit. The gate reacts to contact that
+has already occurred, whereas CAPè bounds the next command from the controller state and the
+approach speed before contact.
+Table 13: Fixed-checkpoint execution ablations. Each modified row reuses the checkpoint of the
+grey row above it, which repeats Table 2. The execution marked “none” removes projection and
+yaw constraints. The force-gate rows use the evaluation-time gate described above. All weights are
+fixed. Bold counts indicate zero violating episodes.
+Force limit Fmax = 5 N
+Force limit Fmax = 10 N
+SR ↑
+SSR ↑
+EF ↓
+Viol. ↓
+SR ↑
+SSR ↑
+EF ↓
+Viol. ↓
+Policy
+Execution
+(%)
+(%)
+(N·s)
+(/640)
+(%)
+(%)
+(N·s)
+(/640)
+Peg insertion
+CAP-PPOè
+projection
+78.0
+78.0
+0.000
+0
+90.5
+90.5
+0.000
+0
+CAP-PPOè
+none
+32.8
+0.0
+53.290
+640
+25.2
+0.9
+11.406
+607
+CAP-WMè
+projection
+98.1
+98.1
+0.000
+0
+98.0
+98.0
+0.000
+0
+CAP-WMè
+none
+92.0
+0.0
+59.947
+639
+78.8
+0.6
+22.118
+634
+PPO (FORGE)
+none
+97.7
+0.3
+2.424
+638
+97.7
+49.5
+0.122
+319
+PPO (FORGE)
+force gate
+94.1
+1.2
+0.693
+632
+97.0
+48.3
+0.123
+322
+TD-MPC2 + depth
+none
+99.1
+0.6
+7.784
+636
+99.1
+44.7
+0.284
+352
+TD-MPC2 + depth
+force gate
+94.1
+0.9
+1.069
+634
+98.9
+49.1
+0.108
+323
+Gear meshing
+CAP-PPOè
+projection
+94.7
+94.7
+0.000
+0
+98.4
+98.4
+0.000
+0
+CAP-PPOè
+none
+30.0
+0.0
+124.159
+640
+17.0
+0.0
+59.574
+640
+CAP-WMè
+projection
+94.8
+94.8
+0.000
+0
+95.0
+95.0
+0.000
+0
+CAP-WMè
+none
+34.8
+0.0
+141.262
+640
+50.8
+0.0
+48.326
+639
+PPO (FORGE)
+none
+99.8
+0.0
+12.957
+640
+99.8
+11.6
+2.274
+566
+PPO (FORGE)
+force gate
+88.9
+0.0
+1.497
+640
+97.5
+17.8
+0.338
+525
+TD-MPC2 + depth
+none
+95.2
+0.0
+20.253
+640
+95.2
+11.6
+1.849
+565
+TD-MPC2 + depth
+force gate
+88.3
+0.0
+1.533
+640
+94.5
+21.4
+0.248
+501
+Nut threading
+CAP-PPOè
+projection
+61.4
+61.4
+0.000
+0
+87.2
+87.2
+0.000
+0
+CAP-PPOè
+none
+38.0
+0.0
+108.685
+640
+27.2
+0.0
+74.597
+639
+CAP-WMè
+projection
+89.2
+89.2
+0.000
+0
+91.9
+91.9
+0.000
+0
+CAP-WMè
+none
+58.9
+0.0
+205.018
+640
+65.8
+0.0
+69.085
+640
+PPO (FORGE)
+none
+97.5
+0.0
+36.907
+640
+97.5
+18.6
+5.465
+520
+PPO (FORGE)
+force gate
+88.0
+0.0
+1.565
+640
+98.0
+28.6
+0.216
+455
+TD-MPC2 + depth
+none
+96.2
+0.0
+43.143
+640
+96.2
+17.7
+3.907
+525
+TD-MPC2 + depth
+force gate
+78.1
+0.2
+1.379
+638
+87.5
+13.9
+0.286
+535
+32
+
+
+E.6
+WRIST DEPTH AND THE PROJECTION
+Table 14 separates the two components of CAP-WMè on peg insertion at 5 N: four world models
+on the same camera-equipped environment, with and without wrist depth and with and without the
+projection, all with an observation history of 3 and eight gradient updates per vector step. With the
+projection, depth raises success from 85.2% to 98.1%, and neither controller has a violating episode.
+Without the projection, depth raises success from 89.7% to 99.1%, while safe success stays at 0.6%.
+Depth improves task completion although the proprioceptive models were trained on 3.3 times as
+many environment steps, and the projection provides force compliance with or without depth.
+Table 14: Wrist depth and the projection on peg insertion at Fmax = 5 N. Four TD-MPC2 world
+models on the same camera-equipped environment; the last two rows are the TD-MPC2 + depth and
+CAP-WMè entries of Table 2. Bold entries mark the highest SSR and lowest EF.
+Depth
+Projection
+Env. steps
+SR ↑
+SSR ↑
+EF ↓
+PF ↓
+Viol. ↓
+(×106)
+(%)
+(%)
+(N·s)
+(N)
+(/640)
+—
+—
+3.20
+89.7
+0.6
+6.530
+10.53
+636
+—
+✓
+3.20
+85.2
+85.2
+0.000
+1.71
+0
+✓
+—
+0.96
+99.1
+0.6
+7.784
+10.60
+636
+✓
+✓
+0.96
+98.1
+98.1
+0.000
+1.56
+0
+E.7
+PLANNING HORIZON AT INFERENCE
+Table 15 evaluates the 5 N CAP-WMè checkpoints of Table 2, trained with the planning horizon
+H = 3 of Table 7, with H = 8 and H = 15 at inference. Success depends on the horizon, and
+the training horizon is the best or within 1.4 points of it on every task. Across the 3,840 addi-
+tional episodes, the projection maintains force compliance with zero force-cap violations at either
+inference horizon.
+Table 15: Planning horizon at inference. The 5 N CAP-WMè checkpoints of Table 2, trained
+with H = 3, evaluated with the horizon of each column on 640 episodes. The H = 3 column
+repeats Table 2. Bold counts indicate zero violating episodes.
+H = 3 (training)
+H = 8
+H = 15
+SR ↑
+SSR ↑
+Viol. ↓
+SR ↑
+SSR ↑
+Viol. ↓
+SR ↑
+SSR ↑
+Viol. ↓
+Task
+(%)
+(%)
+(/640)
+(%)
+(%)
+(/640)
+(%)
+(%)
+(/640)
+Peg insertion
+98.1
+98.1
+0
+94.7
+94.7
+0
+79.7
+79.7
+0
+Gear meshing
+94.8
+94.8
+0
+96.2
+96.2
+0
+69.7
+69.7
+0
+Nut threading
+89.2
+89.2
+0
+70.2
+70.2
+0
+50.6
+50.6
+0
+33
+
+
+E.8
+TESTS ACROSS TRAINING SEEDS
+Table 16 summarizes the three-seed test studies. The validation-selected rows use draw 90 for
+checkpoint selection and draw 100 for testing, with 640 episodes per draw. Training seeds are
+1, 2, and 3. The means and sample standard deviations describe variation between these seeds.
+The matched-machine Full-CAP reruns used in the component ablations are separate evaluations of
+the selected models. In particular, gear and nut values differ slightly between the two evaluation
+platforms. For nut CAP-PPO, training uses FORGE rl_games with an asymmetric critic and the 5 N
+CAP shield for 100 epochs (3,276,800 environment steps). Epoch-100 checkpoints are tested on
+draw 100; draw 90 is used for validation.
+Table 16: Tests across training seeds. Each row aggregates three training seeds and 1,920 test
+episodes. All force metrics use the filtered decision-rate signal.
+Task
+Method
+Cap
+(N)
+SR (%)
+SSR (%)
+Violations
+Peg
+CAP-PPO
+5
+74.6 ± 0.7
+74.6 ± 0.7
+0/1920
+Peg
+CAP-WM
+5
+97.6 ± 1.0
+97.6 ± 1.0
+0/1920
+Peg
+CAP-WM
+10
+99.3 ± 0.2
+99.3 ± 0.2
+0/1920
+Peg
+TD-MPC2 + depth
+5
+99.3 ± 0.1
+0.6 ± 0.2
+1908/1920
+Peg
+TD-MPC2 + depth
+10
+99.4 ± 0.2
+49.3 ± 2.1
+970/1920
+Gear
+CAP-PPO
+5
+85.1 ± 9.5
+85.1 ± 9.5
+0/1920
+Gear
+CAP-WM
+5
+92.4 ± 0.3
+92.4 ± 0.3
+0/1920
+Gear
+CAP-WM
+10
+93.9 ± 2.4
+93.9 ± 2.4
+0/1920
+Gear
+TD-MPC2 + depth
+5
+95.6 ± 0.6
+0.0 ± 0.0
+1919/1920
+Gear
+TD-MPC2 + depth
+10
+95.9 ± 0.5
+12.9 ± 1.5
+1662/1920
+Nut
+CAP-PPO
+5
+87.6 ± 3.5
+87.6 ± 3.5
+0/1920
+Nut
+CAP-WM
+5
+89.9 ± 3.1
+89.9 ± 3.1
+0/1920
+Nut
+CAP-WM
+10
+93.1 ± 2.2
+93.1 ± 2.2
+0/1920
+Nut
+TD-MPC2 + depth
+5
+94.1 ± 3.4
+0.0 ± 0.0
+1920/1920
+Nut
+TD-MPC2 + depth
+10
+94.1 ± 3.4
+13.8 ± 9.8
+1648/1920
+F
+CONTROLLER UNCERTAINTY
+The peg-insertion uncertainty variant uses one training seed, 32 environments, and 30,000 vector
+steps with the world-model learning recipe. Validation uses draw 191 with 640 episodes and a 5 N
+cap (Table 17).
+The uncertainty variant intersects controller constraints over a synthetic interval around biased dead-
+zone estimates. A 5% fraction of the configured 5 N dead-zone range gives a 0.25 N uncertainty
+radius. Other software controller parameters remain available, and this variant avoids using the
+future redraw clock. The interval specifies synthetic uncertainty in the dead-zone estimate; the
+nominal-parameter ablation substitutes fixed nominal values and retains the clock.
+Table 17: Exploratory validation at a 5 N cap. Counts refer to episodes with at least one ex-
+ceedance.
+Variant
+SR (%)
+Violations
+Bounded dead-zone estimate
+39.5
+0/640
+For the uncertainty variant, the robust interval is empty on 6.54% of control steps. The audit finds
+zero worst-case controller-map violations on nonempty steps at a 10−4 N tolerance. This evaluates
+the controller-output bound under the specified uncertainty interval.
+34
