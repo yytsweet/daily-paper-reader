@@ -1,0 +1,1600 @@
+Consecutive Action Chunks Generation for Vision-Language-Action Models
+Xiaojie Zhang1, Qichen Tan2,†, Jinghao Zhou1, Pengfei Zhang3,1, Ziyi Liu2, Zhijun Li1,†
+1
+Harbin Institute of Technology
+2
+Soochow University
+3 Jushi Intelligence (insightos.ai)
+First author 25B903126@stu.hit.edu.cn (Xiaojie Zhang)
+†Corresponding authors qctan@suda.edu.cn (Qichen Tan)
+lizhijun_os@hit.edu.cn (Zhĳun Li)
+Project Page
+|
+Code
+ABSTRACT
+Vision-language-action (VLA) models widely adopt action chunking to capture temporal dependencies in
+action sequences. However, current VLA models do not explicitly account for continuity between successive
+action chunks. Conditioned on the same multimodal context, the action expert can generate different action
+chunks. Consequently, resampling at successive replanning steps may produce action chunks that are
+incompatible with the ongoing motion, introducing abrupt transitions at chunk boundaries and potentially
+leading to task failure. To address this issue, we introduce an Attention-based Dispersion Predictor (ADP)
+and a History-conditioned Reference Predictor (HRP) for selective history guidance. We find that attention
+patterns in selected heads of the action expert can predict the dispersion of action chunks sampled under the
+same multimodal context. ADP estimates this dispersion from a single ordinary inference. When predicted
+dispersion is high, HRP predicts a reference chunk conditioned on the current context and execution history.
+We select the closest match from multiple VLA-generated action chunks to improve cross-chunk continuity.
+Our method improves the average success rate of the 𝜋0.5 baseline from 97.2% to 98.4% across the four
+LIBERO suites. On two real-world manipulation tasks, it increases the average success rate from 60% to
+78%.
+Cross-chunk inconsistency
+New chunk conflicts with
+ongoing motion.
+Replanning
+Executed history
+New action chunk
+1 Attention predicts action dispersion
+ADP reads action-expert attention from
+one ordinary VLA inference.
+Low dispersion
+Keep the ordinary chunk
+Concentrated attention
+High dispersion
+Trigger guidance
+Diffuse attention
+Guidance window
+2 History guidance
+HRP predicts a reference from the current
+context and executed actions.
+History
+Selected
+HRP reference
+Select the candidate closest to the reference.
+Cross-chunk continuity ↑
+Success rate ↑
+Figure 1. Attention-triggered history guidance. Replanning may produce chunks that conflict with ongoing motion.
+(1) Attention from a single ordinary VLA inference predicts action dispersion, without extra sampling for detection. (2)
+High predicted dispersion triggers history-guided candidate selection to improve cross-chunk continuity.
+1
+arXiv:2612.01298v1  [cs.CV]  1 Dec 2026
+
+
+1 Introduction
+Vision-language-action (VLA) models integrate visual perception, language understanding, and action generation
+to support general-purpose robotic manipulation [2, 3, 10, 14, 36, 38].
+Many policies generate a chunk of
+future actions [9, 23, 30], with receding-horizon variants executing a prefix before replanning from updated
+observations [5, 37]. This receding-horizon execution strategy improves interaction efficiency. However, it also
+creates a continuity requirement that a newly generated chunk should remain compatible with the motion that the
+robot has already executed. When a policy replans, the new chunk may prescribe a different continuation from the
+ongoing motion. Such a mismatch can introduce abrupt changes at chunk boundaries, disturb object interactions, and
+compromise task execution. Existing approaches have addressed temporal smoothing or continuity constraints in
+different ways, including temporal ensembling and the preservation or refinement of committed actions [4, 6, 22, 34, 37].
+Nevertheless, selecting a suitable continuation remains challenging when multiple plausible actions are consistent
+with the current observation [13] but differ in their compatibility with the actual execution history.
+Prior work has improved VLA execution from several complementary perspectives. Adaptive execution-horizon
+methods, such as Adaptive Action Chunking (AAC) and AutoHorizon, use action entropy or action self-attention
+to adapt how many actions are executed before replanning [16, 28]. These methods primarily determine when to
+replan. A separate line of work improves cross-chunk consistency by constraining or guiding the generation process:
+Real-Time Chunking (RTC) preserves committed actions through inpainting [4], while POTR and SEAM develop
+further inference-time guidance for continuity [6, 34]; Legato instead learns continuation behavior during training [21].
+Test-time candidate-selection and verification methods provide another relevant direction. BID combines backward
+coherence with prior predictions and forward contrast [20]. PTP evaluates candidates through consistency with
+reconstructed past actions [27]. RoboMonkey uses a learned VLM verifier [12], and VeriVLA uses cross-sample
+variation to trigger verification before ranking candidates by predicted task progress [26]. These methods establish the
+importance of adaptive execution, history-aware generation, and candidate evaluation. However, they leave open a
+complementary question addressed in this work: Can the conditional dispersion of a flow-based VLA be predicted
+from a single ordinary inference, and can that prediction selectively trigger candidate selection guided by the actions
+actually executed? Our goal is not to replace horizon adaptation or existing continuity constraints, but to complement
+them with a mechanism that predicts when alternative continuations warrant history-guided selection.
+Our analysis suggests a relationship between action-expert attention patterns and conditional action dispersion. At
+each observation in a rollout, we hold the multimodal context fixed and sample action chunks from different Gaussian
+initializations. The resulting dispersion varies across the rollout, with higher values observed around grasping and
+placement (Fig. 2). At these stages, selected action-expert heads exhibit broader action-to-action attention than the
+near-diagonal patterns observed during movement (Fig. 3). These observations motivate predicting conditional action
+dispersion using attention features from a single ordinary inference.
+Based on these observations, we propose a selective history-guidance framework consisting of an Attention-based
+Dispersion Predictor (ADP) and a History-conditioned Reference Predictor (HRP). ADP estimates conditional action
+dispersion using selected attention features, task identity, and execution progress, without requiring additional VLA
+sampling for the triggering decision. High predicted dispersion activates a short guidance window. Within this
+window, HRP uses the current context and actual execution history to predict a reference continuation. We then
+select, from the ordinary VLA output and additional candidates generated by the frozen policy, the candidate whose
+normalized arm actions are closest to this reference. Thus, ADP determines when to intervene, while HRP guides
+which continuation to select. Our contributions are summarized as follows.
+• We identify a predictive relationship between selected action-expert attention patterns and conditional action
+dispersion. Through controlled multi-sample analysis, we show that attention features from a single inference
+provide informative signals about the variability of action chunks generated under the same multimodal context.
+• Building on this finding, we propose a selective history-guidance framework comprising an Attention-based
+Dispersion Predictor (ADP) and a History-conditioned Reference Predictor (HRP). ADP predicts action
+dispersion from a single ordinary VLA inference to determine when intervention is needed, while HRP leverages
+actual execution history to guide candidate selection from the frozen VLA policy, improving cross-chunk
+continuity without modifying the policy parameters.
+• Extensive experiments on four LIBERO suites and two real-world manipulation tasks demonstrate consistent
+improvements in task execution performance. Further analyses validate the contribution of attention features to
+dispersion prediction and show reduced boundary jerk through history-guided candidate selection.
+Consecutive Action Chunks
+2
+
+
+2 Related Work
+2.1 Adaptive Execution and Uncertainty
+Adaptive execution methods determine how long a robot should act before replanning. Adaptive Action Chunking
+(AAC) estimates action entropy from sampled chunks to adapt the execution length [16], while AutoHorizon uses action
+self-attention to estimate execution horizons for flow-based VLAs [28]. These methods primarily regulate the timing
+of replanning. Related work also uses variation across generated actions as a signal for test-time decision-making:
+VeriVLA detects within-chunk variation and cross-sample variance from two sampled chunks before evaluating
+candidates with a latent world model [26]. Runtime monitors use temporal consistency, internal policy features, and
+uncertainty signals to detect potential failures [1, 7, 24, 32]. In contrast, our ADP predicts conditional action-sample
+dispersion from selected action-expert attention features extracted during a single ordinary inference. Its prediction
+is used to decide when history-guided selection should be activated, rather than to directly determine the execution
+horizon or task progress.
+2.2 History-Aware Cross-Chunk Continuity
+A number of methods support temporally consistent action generation by incorporating previous predictions or executed
+actions [15, 19]. ACT temporally ensembles overlapping predictions [37], whereas RTC preserves committed actions
+through inpainting during asynchronous execution [4]. POTR refines inference-time guidance with prior-corrected
+weights and an orthogonal trust region [6], and SEAM steers flow integration toward the unexecuted tail of a previous
+chunk [34]. Legato takes a training-time approach by learning continuation behavior for flow-based policies [21].
+These methods improve continuity through prediction aggregation, constraints on generation, flow steering, or learned
+continuation. Temporal context or memory also supports history-aware action generation [11, 25, 29, 31]. Our
+approach instead retains the frozen policy’s generated candidates and uses a history-conditioned reference to guide
+candidate selection selectively, without directly modifying the policy’s generative process.
+2.3 Test-Time Candidate Selection and Verification
+Candidate-selection methods use past-action consistency or learned evaluators to choose among generated actions. BID
+combines backward coherence with prior decisions and forward contrast during guided sampling [20], while PTP trains
+a long-context diffusion policy to reconstruct past actions and predict future actions, using reconstruction consistency
+for test-time self-verification [27]. RoboMonkey ranks sampled proposals with a learned VLM verifier [12], whereas
+VeriVLA uses a latent world model to rank candidates by predicted task progress after triggering verification from
+action variation [26]. Different from these approaches, our framework uses HRP to predict a reference continuation
+conditioned on the current context and actions actually executed; candidates are selected by their distance to this
+reference. Combined with ADP, this selection is activated only when single-inference attention features indicate high
+conditional dispersion.
+3 Method
+3.1 Preliminaries
+Conditional action generation.
+Flow matching has been developed for efficient robot action generation, including
+consistency-based policies such as ManiFlow and FlowPolicy [33, 35]. At replanning step 𝑡, the multimodal context is
+𝑐𝑡= (𝐼𝑡, ℓ, 𝑞𝑡), where 𝐼𝑡is the visual observation, ℓis the language instruction, and 𝑞𝑡is the robot proprioceptive state.
+Given an independently sampled Gaussian noise chunk 𝜖𝑡∼N (0, 𝐼), the VLA policy based on flow matching [17]
+generates
+𝐴𝑡= Φ𝜃(𝑐𝑡, 𝜖𝑡),
+(1)
+where 𝐴𝑡∈R𝑃×𝑑contains 𝑃future actions. The controller executes the first 𝐸≤𝑃actions and replans from the
+updated context.
+For a fixed context 𝑐𝑡, different noise initializations can produce different action chunks. Given 𝑀samples
+{𝐴(𝑚)
+𝑡
+}𝑀
+𝑚=1, let 𝑥(𝑚)
+𝑡
+denote the flattened, normalized arm-action channels of sample 𝑚. We define conditional
+arm-action dispersion as
+𝜇𝑡= 1
+𝑀
+𝑀
+∑︁
+𝑚=1
+𝑥(𝑚)
+𝑡
+,
+𝐷𝑡= 1
+𝑀
+𝑀
+∑︁
+𝑚=1
+𝑥(𝑚)
+𝑡
+−𝜇𝑡
+
+2
+2 .
+(2)
+𝐷𝑡measures variability among action continuations generated under the same multimodal context. We use 𝐷𝑡as a
+proxy for the risk of cross-chunk discontinuity. When candidate chunks differ substantially, replanning may be more
+likely to generate a continuation that is inconsistent with previously executed actions.
+Consecutive Action Chunks
+3
+
+
+Action-expert attention.
+The 𝜋0.5 policy couples a pretrained vision-language backbone with a transformer-based
+action expert. At layer 𝑙and head ℎ, action queries attend to context and action keys:
+𝑊𝑙,ℎ= softmax
+ 
+𝑈𝑙,ℎ
+𝐴[𝐾𝑙
+𝐶; 𝐾𝑙
+𝐴]⊤
+√𝑑ℎ
++ 𝑀
+!
+,
+(3)
+where 𝑈𝑙,ℎ
+𝐴denotes action queries, 𝐾𝑙
+𝐶and 𝐾𝑙
+𝐴denote context and action keys, 𝑑ℎis the query/key dimension, and 𝑀
+is the attention mask. We denote the action-query to action-key block by 𝑅𝑙,ℎ∈R𝑃×𝑃.
+3.2 Attention and Action Dispersion
+0
+4
+8
+12
+16
+20
+23
+Chunk index
+0.0
+0.2
+0.4
+Dt
+Dispersion Dt
+Highlighted chunks
+(a)
+(b)
+(c)
+(a) Soup
+placement
+(b) Cream-cheese
+grasp
+(c) Cream-cheese
+placement
+Figure 2. Localized action dispersion along a LIBERO rollout. The task is to place alphabet soup and cream cheese in a
+basket. At each observation, 𝐷𝑡is computed from 20 complete normalized arm-action chunks generated with different Gaussian
+initializations under the same context.
+Action dispersion varies across task stages.
+We examine how candidate action chunks vary along a rollout. At
+each replanning step, we fix the context 𝑐𝑡, generate 20 action chunks from independent Gaussian initializations, and
+compute their dispersion 𝐷𝑡. As illustrated in Fig. 2, dispersion remains relatively low during much of the rollout,
+with pronounced peaks around grasping and placement. Candidate chunks are similar at most steps, with greater
+variation around object interactions.
+0
+4
+9
+Key index
+0
+4
+9
+Query index
+0
+4
+9
+Key index
+0
+4
+9
+Query index
+0
+4
+9
+Key index
+0
+4
+9
+Query index
+0
+4
+9
+Key index
+0
+4
+9
+Query index
+0.0
+0.5
+1.0
+(a) Movement stage
+(b) Grasping or placement stage
+Scene
+Wrist
+Scene
+Wrist
+Scene
+Wrist
+Scene
+Wrist
+Attention weight
+Figure 3. Action-attention patterns across task stages. Row-normalized action-to-action attention from the same head in one
+rollout, with synchronized camera views.
+Selected attention patterns reflect task stages.
+We also observe changes in the action-to-action attention of selected
+action-expert heads as the task progresses. To visualize these patterns, we normalize each row of the attention block
+𝑅𝑙,ℎ:
+𝑟𝑙,ℎ
+𝑖
+=
+𝑃
+∑︁
+𝑗=1
+𝑅𝑙,ℎ
+𝑖𝑗,
+𝑄𝑙,ℎ
+𝑖𝑗=
+𝑅𝑙,ℎ
+𝑖𝑗
+𝑟𝑙,ℎ
+𝑖
+.
+(4)
+Consecutive Action Chunks
+4
+
+
+During movement, attention tends to concentrate in a narrow band around the diagonal, with action queries attending
+mainly to nearby action positions. Around grasping or placement, this concentration becomes less pronounced, and
+attention extends farther from the diagonal. Figure 3 illustrates this transition in the same head as the robot moves
+toward an object and makes contact during grasping. These patterns indicate that selected attention heads reflect
+changes in task stage.
+Together, these observations suggest that selected attention patterns may carry information about action dispersion.
+This motivates predicting the dispersion of candidate action chunks from attention obtained in a single VLA inference.
+3.3 Attention-based Selective History Guidance
+(a) Ordinary VLA inference
+(b) When to guide
+(c) Which continuation
+Low dispersion
+Execute ordinary chunk
+High dispersion: activate guidance
+Multimodal context
+Place the cube
+in the basket.
+Robot state
+VLM backbone
+Context
+Action expert
+Gaussian
+noise
+Ordinary candidate
+Single-inference attention
+Task ID
++ progress
+ADP
+Attention-based
+Dispersion Predictor
+Dispersion score
+High
+dispersion?
+Low
+High
+Executed history
++ current context
+HRP
+History-conditioned
+Reference Predictor
+Predicted reference
+Extra VLA samples only during guidance
+VLA candidates
+Ordinary + new samples
+Match to reference
+Execute
+selected chunk
+Reference and candidates refresh at each guided chunk
+Executed history
+Ordinary candidate
+HRP reference
+Selected candidate
+Other candidates
+Figure 4. Overview of attention-based selective history guidance. ADP predicts action dispersion from selected attention heads
+in a single VLA inference. High predicted dispersion triggers history guidance. HRP uses executed-action history to predict
+a reference for candidate selection, promoting cross-chunk continuity. Dashed curves denote HRP references; trajectories are
+schematic.
+As illustrated in Fig. 4, our method consists of two modules: the Attention-based Dispersion Predictor (ADP)
+and the History-conditioned Reference Predictor (HRP). During VLA inference, ADP uses attention features to
+predict action dispersion under the current context. When the predicted dispersion is low, the current action chunk
+is executed directly. When it is high, HRP predicts a reference action chunk from the execution history. We then
+generate additional candidate chunks under the same context and execute the candidate closest to the reference.
+Attention-based Dispersion Predictor (ADP).
+ADP estimates conditional action dispersion from selected action-
+expert heads. For each head, we encode both the raw attention block 𝑅𝑙,ℎand its row-normalized counterpart 𝑄𝑙,ℎ.
+We augment these matrices with row-wise attention mass, entropy, and moments of the offset from the diagonal.
+These features describe both the attention allocated to action tokens and its distribution across action positions.
+Concatenating the head features gives 𝑓attn,𝑡. We append a one-hot task encoding 𝑒𝑘(𝑡) and normalized execution
+progress 𝑝𝑡:
+𝑧𝑡= Concat   𝑓attn,𝑡, 𝑒𝑘(𝑡), 𝑝𝑡
+ .
+(5)
+A lightweight MLP ensemble 𝐺𝜓predicts log action dispersion:
+b𝑦𝑡= 𝐺𝜓(𝑧𝑡) ≈log10 𝐷𝑡.
+(6)
+We supervise ADP with dispersion labels computed offline from multiple VLA samples under fixed contexts. At
+deployment, its input comes from the ordinary candidate’s inference. A calibration function 𝐶maps the prediction to
+a percentile score, which determines whether to activate history guidance:
+𝑠𝑡= 𝐶(b𝑦𝑡),
+𝑏𝑡= I[𝑠𝑡> 𝜂𝑘(𝑡)],
+(7)
+where 𝜂𝑘(𝑡) is the threshold for the current task.
+Consecutive Action Chunks
+5
+
+
+History-conditioned Reference Predictor (HRP).
+HRP provides a continuation reference for candidate selection.
+It combines visual and language features from the frozen VLM backbone with the robot state and the history of
+executed actions. We encode past actions using the VLA’s action projection and augment them with temporal action
+differences. Observation and action representations form an interleaved sequence processed by a causal Transformer.
+The representation at the current observation integrates the current context with preceding observations and executed
+actions, yielding a reference chunk:
+b𝐴𝑡= 𝐻𝜔(𝑐0:𝑡, 𝐴exec
+0:𝑡−1).
+(8)
+The reference and candidate chunks share the VLA’s normalized action coordinates. When guidance is active, we
+retain the ordinary candidate 𝐴(0)
+𝑡
+and draw 𝐾−1 additional candidates under the same context. Let ¯𝐴( 𝑗)
+𝑡
+denote
+normalized candidate 𝑗, and let Πarm extract its arm-action channels. Our candidate selection criterion minimizes the
+mean squared deviation from the reference over the arm-action channels:
+𝑑( 𝑗)
+𝑡
+=
+1
+𝑃𝑑arm
+Πarm
+
+¯𝐴( 𝑗)
+𝑡
+−b𝐴𝑡
+
+2
+𝐹,
+𝑗★= arg min
+0≤𝑗<𝐾𝑑( 𝑗)
+𝑡
+.
+(9)
+Algorithm 1 Attention-based Selective History Guidance
+Require: VLA 𝜋𝜃, ADP 𝐺𝜓, HRP 𝐻𝜔, calibration 𝐶, thresholds 𝜂𝑘, candidate count 𝐾, window length 𝐵, initial
+history length 𝑊
+1: Initialize executed history and 𝑟←0
+2: for each replanning step 𝑡= 0, 1, . . . do
+3:
+Observe 𝑐𝑡; generate ordinary candidate 𝐴(0)
+𝑡
+4:
+if 𝑟= 0 and 𝑡≥𝑊then
+5:
+Extract 𝑧𝑡from the ordinary inference
+6:
+𝑠𝑡←𝐶(𝐺𝜓(𝑧𝑡))
+7:
+if 𝑠𝑡> 𝜂𝑘(𝑡) then
+8:
+𝑟←𝐵
+9:
+end if
+10:
+end if
+11:
+if 𝑟> 0 then
+12:
+b𝐴𝑡←𝐻𝜔(𝑐0:𝑡, 𝐴exec
+0:𝑡−1)
+13:
+Generate 𝐾−1 additional VLA candidates
+14:
+Select 𝑗★by Eq. (9)
+15:
+Execute the first 𝐸actions of 𝐴( 𝑗★)
+𝑡
+16:
+𝑟←𝑟−1
+17:
+else
+18:
+Execute the first 𝐸actions of 𝐴(0)
+𝑡
+19:
+end if
+20:
+Append the observed context and executed actions to history
+21: end for
+Algorithm 1 summarizes the main procedure of our method. Implementation and training details for ADP and
+HRP, along with gate calibration, are available in the Supplementary Material.
+4 Experiments
+4.1 Experimental Setup
+Benchmark. We evaluate on LIBERO [18], a simulation benchmark for language-conditioned robot manipulation
+designed to study knowledge transfer in lifelong learning. Built on robosuite, LIBERO provides procedurally generated
+tasks and human-teleoperated demonstrations. Our evaluation covers four suites with 10 tasks each: Spatial varies
+spatial relationships among a shared set of objects; Object varies the objects to be manipulated; Goal varies task
+objectives while keeping objects and their spatial configurations fixed; and Long comprises the 10 long-horizon tasks
+from LIBERO-100, involving multiple manipulation steps. These suites cover spatial reasoning, object recognition,
+goal-conditioned behavior, and extended task execution.
+Consecutive Action Chunks
+6
+
+
+Evaluation protocol and metrics. All methods use the same 𝜋0.5 checkpoint [2] and are evaluated on LIBERO-Spatial,
+Object, Goal, and Long. We run 50 trials per task (500 per suite and 2,000 in total) and report the success rate (SR)
+for each suite and their unweighted mean (Avg. SR). All model weights remain fixed during evaluation.
+Baselines and implementation. We compare our method with two fixed-horizon baselines (𝐸= 𝑃and 𝐸= 𝑃/2),
+AAC [16], AutoHorizon [28], RTC [4], VeriVLA [26], and RoboMonkey [12]. We implement RTC synchronously
+without simulated inference delay: each 10-action chunk is executed for five steps, and the remaining five actions
+provide a soft prefix constraint for generating the next chunk. AAC and AutoHorizon use their official code
+configurations. VeriVLA and RoboMonkey follow the VeriVLA settings. For our method, we use prediction and
+execution horizons of 10 actions and 10 flow steps (𝑃= 𝐸= 𝐹= 10). After 𝑊= 2 replanning steps (20 actions) of
+history collection, ADP triggers history guidance for 𝐵= 3 consecutive chunks. During guidance, we select from
+𝐾= 10 VLA-generated candidates, including the ordinary output, using an HRP reference conditioned on the current
+observation and execution history. The reference and candidates are updated for each guided chunk; outside these
+windows, the policy executes its ordinary output.
+4.2 Quantitative Results
+Table 1. Success rates (%) on LIBERO with 𝜋0.5. Best results are bold; second-best are underlined.
+Method
+Spatial
+Object
+Goal
+Long
+Avg. SR
+Fixed (𝐸= 𝑃)
+98.2
+98.8
+98.0
+93.6
+97.2
+Fixed (𝐸= 𝑃/2)
+98.5
+98.7
+98.1
+92.5
+97.0
+AAC (CVPR 26’)
+99.1
+99.2
+98.0
+95.2
+97.9
+AutoHorizon (ECCV 26’)
+98.2
+98.4
+97.0
+95.8
+97.4
+RTC (NeurIPS 25’)
+97.8
+98.2
+98.6
+93.6
+97.1
+VeriVLA (arXiv 26’)
+98.8
+98.8
+98.6
+94.0
+97.6
+RoboMonkey (CoRL 25’)
+98.6
+99.0
+97.6
+94.0
+97.3
+Ours
+99.0
+99.6
+98.0
+97.0
+98.4
+Comparison with existing methods.
+With the same 𝜋0.5 backbone, our method achieves the highest average SR of
+98.4%, exceeding the strongest competing method, AAC, by 0.5% (Tab. 1). It achieves the best results on Object and
+Long while remaining competitive on Spatial and Goal. The largest advantage is on Long, where our method reaches
+97.0%, outperforming the best baseline, AutoHorizon, by 1.2% and the full-horizon fixed baseline by 3.4%.
+Long combines multiple dependent manipulation stages, where a discontinuity at one chunk boundary can affect
+subsequent subgoals. Coherent continuation across repeated replanning steps is therefore particularly important. ADP
+uses attention from the ordinary inference to trigger guidance when predicted dispersion is high. HRP supplies a
+reference conditioned on the current context and executed-action history, promoting candidate continuations consistent
+with ongoing motion. Guidance spans three consecutive chunks, with the reference updated at each replan, while
+ordinary execution is retained outside triggered windows. The larger gain on Long is consistent with this combination
+of selective intervention and history-conditioned continuation. The Long-suite ablations (Tab. 2) support both choices:
+selective triggering outperforms guidance at every chunk, and the learned reference outperforms random selection or
+using the previous chunk as the reference.
+94
+96
+98
+100
+5
+10
+15
+20
+Success rate (%)
+Gating threshold setting (%)
+Spatial
+Object
+Goal
+Long
+Avg. SR
+Figure 5. LIBERO gating threshold sensitivity. The threshold
+setting is the upper-tail percentage used for calibration (10%:
+90th percentile).
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Spearman ρ ↑
+0.822
+0.365
+0.599
+Long
+0.799
+0.422
+0.640
+Spatial
+0.848
+0.481
+0.703
+Object
+0.830
+0.422
+0.654
+Goal
+LIBERO suite
+Full
+No Attention
+D²-only
+Figure 6. Attention-feature ablation for ADP trained with
+conditional action dispersion labels.
+Consecutive Action Chunks
+7
+
+
+Sensitivity to the gating threshold.
+Figure 5 evaluates the calibration upper-tail fraction 𝛽∈{5%, 10%, 15%, 20%}.
+Increasing 𝛽lowers the calibration threshold and makes the triggering criterion more permissive. Across these settings,
+average SR varies by 1.35% and reaches its maximum of 98.4% at 𝛽= 10%. Long exhibits the largest variation,
+spanning 2.4%: its performance peaks at the same setting and declines as the gate is further relaxed. Goal improves
+with larger 𝛽, indicating that the preferred gate selectivity differs across suites. These results show that relaxing
+the gate does not yield uniform performance gains. They support 𝛽= 10%, corresponding to the 90th-percentile
+calibration threshold, as the default setting with the best overall performance among the tested configurations.
+Table 2. Ablation results on LIBERO. Success rates are in percent; best results in each column are bold, and second-best are
+underlined.
+Method
+Trigger policy
+Candidate selection
+Spatial
+Object
+Goal
+Long
+Avg. SR
+Ablation1
+–
+Ordinary output
+98.2
+98.8
+98.0
+93.6
+97.2
+Ablation2
+Random†
+HRP
+97.6
+99.2
+98.0
+94.6
+97.4
+Ablation3
+Always‡
+HRP
+98.4
+99.0
+97.2
+96.0
+97.7
+Ablation4
+ADP
+Uniform random
+99.0
+99.0
+97.6
+94.4
+97.5
+Ablation5
+ADP
+Previous executed chunk
+98.2
+99.6
+98.8
+94.2
+97.7
+Ours
+ADP
+HRP
+99.0
+99.6
+98.0
+97.0
+98.4
+ADP indicates dispersion-based gating; HRP indicates selection using the history-conditioned reference. Ablation4 samples uniformly from all
+𝐾= 10 candidates. †Random-trigger probabilities are calibrated per task and fixed during evaluation. ‡Always triggering starts after warm-up.
+Ablation studies.
+Table 2 evaluates the trigger policy and candidate-selection strategy. Ablation1 (native 𝜋0.5)
+executes ordinary policy outputs without correction. Ablation2 retains HRP-guided selection but replaces ADP gating
+with a suite- and task-specific Bernoulli trigger. Random triggers are sampled at replanning steps after the 20-action
+warm-up, only when no three-chunk guidance window is active. Trigger probabilities are calibrated on three initial
+states per task disjoint from evaluation to approximately match the full method’s post-warm-up fraction of guided
+chunks. Ablation3 retains HRP-guided selection and applies guidance at every chunk after warm-up. Ablation4 and
+Ablation5 retain ADP gating but select candidates uniformly at random or use the previously executed chunk as the
+reference, respectively.
+Combining ADP gating with HRP-guided selection yields 98.4% average SR, exceeding Ablation1 by 1.2% and
+Ablation2–Ablation5 by 0.7%–1.0%. On Long, the full method outperforms guidance at every chunk by 1.0%, while
+random candidate selection and the previous-chunk reference reduce SR by 2.6% and 2.8%, respectively. These results
+support combining selective triggering with a learned history-conditioned reference for long-horizon manipulation.
+4.3 ADP Prediction and Cross-Chunk Continuity
+Table 3. Test-set accuracy of ADP for 𝜋0.5.
+Suite
+Spearman 𝜌↑
+95% CI
+RMSE ↓
+Spatial
+0.7993
+[0.7754, 0.8219]
+0.1658
+Object
+0.8476
+[0.8244, 0.8660]
+0.1806
+Goal
+0.8298
+[0.8057, 0.8509]
+0.1737
+Long
+0.8221
+[0.8019, 0.8391]
+0.1758
+ADP prediction quality.
+We first evaluate whether ADP can predict the conditional action dispersion associated
+with a given multimodal context. For each held-out demonstration, we collect the predicted dispersion and the
+corresponding ground-truth label at every evaluation context. The ground-truth label is computed by sampling 20
+complete 10-step action chunks from independent Gaussian initializations under the same fixed context, flattening
+their normalized six-dimensional arm actions, and calculating the mean squared deviation from the sample mean. We
+then apply log10 to this dispersion value. For each demonstration, we compute Spearman’s rank correlation between
+the predicted and ground-truth log10 dispersion over its contexts. The suite-level score is the arithmetic mean of
+these per-demonstration correlations, so each held-out demonstration contributes equally. This demonstration-wise
+evaluation measures whether ADP correctly ranks contexts by their conditional action dispersion, without allowing
+longer demonstrations to dominate the metric.
+Table 3 reports the results on the four LIBERO suites. ADP achieves mean Spearman correlations of 0.7993 on
+Spatial, 0.8476 on Object, 0.8298 on Goal, and 0.8221 on Long. The consistently high correlations across all four
+Consecutive Action Chunks
+8
+
+
+suites indicate that attention features from a single ordinary inference provide strong predictive information about the
+relative conditional dispersion of alternative action chunks.
+Attention-feature ablation.
+We next examine whether action-expert attention contributes to ADP beyond task
+identity and execution progress. We compare three predictors: Full, which uses the complete attention-based feature
+representation together with task identity and execution progress; No Attention, which masks all attention inputs and
+retains only task identity and execution progress; and D2-only, which retains the six head-wise 𝐷2 statistics in addition
+to task identity and execution progress. All variants use the same MLP architecture, demonstration-level data split,
+dispersion targets, ensemble protocol, loss, optimizer, and training schedule. The No Attention and D2-only variants
+are retrained from scratch with the corresponding inputs masked during both training and inference.
+Figure 6 shows mean Spearman correlations of 0.799–0.848 for Full, compared with 0.365–0.481 for No Attention
+and 0.599–0.703 for D2-only. Full exceeds No Attention by 0.367–0.457 across suites, with paired 95% confidence
+intervals excluding zero in every suite. These results show that the attention features provide substantial predictive
+information beyond task identity and execution progress. The stronger performance of Full ADP over D2-only also
+indicates that the predictive signal is not captured by the six 𝐷2 scalars alone.
+Boundary-jerk reduction after history guidance.
+Finally, we examine guidance windows in 25 trajectories that
+succeeded with our method but failed with the original baseline. We use all 35 complete paired windows contributed
+by 21 of these trajectories across seven tasks, each spanning one pre-trigger chunk and three subsequent chunks.
+The uncorrected branch shares the executed prefix and starts from the same trigger state. We compute end-effector
+translational jerk from executed Cartesian positions using third-order finite differences at a 0.05 s interval. Jerk at
+the three joins 𝐵1, 𝐵2, and 𝐵3 is averaged within each event, then within each trajectory, with equal weights across
+trajectories.
+Mean boundary jerk decreases from 5.395 to 4.259 m/s3 (21.1%), with reductions of 11.7%, 29.3%, and 24.9%
+at 𝐵1, 𝐵2, and 𝐵3, respectively. Improvements occur in 29 of 35 events and 17 of 21 contributing trajectories. These
+results show that history guidance reduces boundary jerk, improving continuity between successive action chunks.
+4.4 Real-World Experiments
+Task 1
+Cube-in-Basket
+Pick up the cube
+and place it in
+the basket.
+Task 2
+Block Stacking
+Pick up the orange
+block and stack it
+on the cube.
+Figure 7. Real-world task execution: Cube-in-Basket (top) and Block Stacking (bottom). Frames are ordered chronologically from
+left to right.
+Table 4. Success rates (%) on real-world tasks.
+Method
+Cube-in-Basket
+Block Stacking
+Avg.
+𝜋0.5 (baseline)
+64.0
+56.0
+60.0
+Ours
+80.0
+76.0
+78.0
+Setup. We evaluate our method on real-world tabletop manipulation using the right six-DoF arm and two-finger
+gripper of a Galaxea R1 Lite. The seven-dimensional action space comprises six absolute joint target positions and a
+gripper open/close command. Visual observations consist of main and wrist RGB views, each at a native resolution of
+640 × 480. We collect 100 demonstration trajectories per task through leader-follower teleoperation and use these data
+to fine-tune 𝜋0.5 with LoRA [8]. We compare our method with the 𝜋0.5 baseline, evaluating each task over 50 trials
+with varied initial object placements and reporting success rates.
+Consecutive Action Chunks
+9
+
+
+Tasks. We consider two tabletop tasks spanning object transport and precise placement (Fig. 7). Task 1: Cube-in-
+Basket. The robot grasps a Rubik’s cube from the table, moves it above a brown basket, and releases it into the basket.
+Task 2: Block Stacking. The robot grasps an orange block and places it on top of the cube before release. This task
+imposes tighter placement constraints, as the block must be aligned with and supported by the cube’s top surface.
+Both tasks require the object to remain stably placed after gripper release.
+Results. Table 4 shows that our method improves success rates on both tasks, raising the average from 60.0% to
+78.0%, an 18.0% gain over the 𝜋0.5 baseline. This corresponds to a 45.0% relative reduction in the average failure
+rate, from 40.0% to 22.0%. The improvement covers both object transport and precise placement, demonstrating
+more reliable task completion on the physical platform.
+The gain is larger on Block Stacking (20.0%) than on Cube-in-Basket (16.0%). Stacking requires accurate
+alignment with the cube and stable support after release, making final placement more constrained than release into a
+basket. The larger gain on this task shows that the benefit extends to manipulation with tighter placement requirements.
+Figure 7 illustrates our method executing the grasping, transport, and release stages of both tasks. Together, these
+results extend the benefits of selective history guidance from simulation to physical manipulation with a fine-tuned
+VLA.
+5 Conclusion
+We presented a selective history-guidance framework for improving cross-chunk continuity in VLA policies. Our
+key finding is that selected action-expert attention patterns provide predictive information about conditional action
+dispersion, enabling ADP to identify when history guidance is needed from a single ordinary inference. HRP then
+predicts a reference continuation from the current context and executed-action history to guide candidate selection.
+Experiments show improvements on four LIBERO suites and two real-world tasks, together with a 21.1% reduction in
+boundary jerk on selected guided trajectories. Future work will investigate generalization to unseen tasks and different
+VLA backbones, as well as more efficient candidate generation.
+References
+[1] Christopher Agia, Rohan Sinha, Jingyun Yang, Ziang Cao, Rika Antonova, Marco Pavone, and Jeannette Bohg. Unpacking
+failure modes of generative policies: Runtime monitoring of consistency and progress. In Proceedings of the 8th Conference
+on Robot Learning, pages 689–723. PMLR, 2025.
+[2] Kevin Black, Noah Brown, James Darpinian, Karan Dhabalia, Danny Driess, Adnan Esmail, Michael Robert Equi, Chelsea
+Finn, Niccolo Fusai, Manuel Y. Galliker, Dibya Ghosh, Lachy Groom, Karol Hausman, Brian Ichter, Szymon Jakubczak, Tim
+Jones, Liyiming Ke, Devin LeBlanc, Sergey Levine, Adrian Li-Bell, Mohith Mothukuri, Suraj Nair, Karl Pertsch, Allen Z.
+Ren, Lucy Xiaoyang Shi, Laura Smith, Jost Tobias Springenberg, Kyle Stachowicz, James Tanner, Quan Vuong, Homer
+Walke, Anna Walling, Haohuan Wang, Lili Yu, and Ury Zhilinsky. 𝜋0.5: A vision-language-action model with open-world
+generalization. In Proceedings of the 9th Conference on Robot Learning, pages 17–40. PMLR, 2025.
+[3] Kevin Black, Noah Brown, Danny Driess, Adnan Esmail, Michael Robert Equi, Chelsea Finn, Niccolo Fusai, Lachy Groom,
+Karol Hausman, Brian Ichter, Szymon Jakubczak, Tim Jones, Liyiming Ke, Sergey Levine, Adrian Li-Bell, Mohith Mothukuri,
+Suraj Nair, Karl Pertsch, Lucy Xiaoyang Shi, Laura Smith, James Tanner, Quan Vuong, Anna Walling, Haohuan Wang, and
+Ury Zhilinsky. 𝜋0: A vision-language-action flow model for general robot control. In Proceedings of Robotics: Science and
+Systems, 2025.
+[4] Kevin Black, Manuel Y. Galliker, and Sergey Levine. Real-time execution of action chunking flow policies. In Advances in
+Neural Information Processing Systems, pages 37596–37620, 2025.
+[5] Cheng Chi, Siyuan Feng, Yilun Du, Zhenjia Xu, Eric Cousineau, Benjamin CM Burchfiel, and Shuran Song. Diffusion Policy:
+Visuomotor policy learning via action diffusion. In Proceedings of Robotics: Science and Systems, 2023.
+[6] Kai Fang, Hailong Pei, and Xuemin Chi. Smoother action chunking flow policy via prior-corrected orthogonal trust-region
+guidance. arXiv preprint arXiv:2605.24433, 2026.
+[7] Qiao Gu, Yuanliang Ju, Shengxiang Sun, Igor Gilitschenski, Haruki Nishimura, Masha Itkina, and Florian Shkurti. SAFE:
+Multitask failure detection for vision-language-action models. In Advances in Neural Information Processing Systems, 2025.
+[8] Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu Chen. LoRA:
+Low-rank adaptation of large language models. In International Conference on Learning Representations, 2022.
+[9] Moo Jin Kim, Chelsea Finn, and Percy Liang. Fine-tuning vision-language-action models: Optimizing speed and success. In
+Proceedings of Robotics: Science and Systems, 2025.
+[10] Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, Ted Xiao, Ashwin Balakrishna, Suraj Nair, Rafael Rafailov, Ethan P. Foster,
+Pannag R. Sanketi, Quan Vuong, Thomas Kollar, Benjamin Burchfiel, Russ Tedrake, Dorsa Sadigh, Sergey Levine, Percy
+Liang, and Chelsea Finn. OpenVLA: An open-source vision-language-action model. In Proceedings of the 8th Conference on
+Robot Learning, pages 2679–2713. PMLR, 2025.
+Consecutive Action Chunks
+10
+
+
+[11] Myungkyu Koo, Daewon Choi, Taeyoung Kim, Kyungmin Lee, Changyeon Kim, Younggyo Seo, and Jinwoo Shin.
+HAMLET: Switch your vision-language-action model into a history-aware policy. In International Conference on Learning
+Representations, 2026.
+[12] Jacky Kwok, Christopher Agia, Rohan Sinha, Matt Foutter, Shulu Li, Ion Stoica, Azalia Mirhoseini, and Marco Pavone.
+RoboMonkey: Scaling test-time sampling and verification for vision-language-action models. In Proceedings of the 9th
+Conference on Robot Learning, pages 3200–3217. PMLR, 2025.
+[13] Seungjae Lee, Yibin Wang, Haritheja Etukuru, H. Jin Kim, Nur Muhammad Mahi Shafiullah, and Lerrel Pinto. Behavior
+generation with latent actions. In Proceedings of the 41st International Conference on Machine Learning, pages 26991–27008.
+PMLR, 2024.
+[14] Xiang Li, Ya-Li Li, Yuan Wang, and Shengjin Wang. TRM-VLA: Temporal-aware chain-of-thought reasoning and
+memorization for vision-language-action models. In Proceedings of the IEEE/CVF Conference on Computer Vision and
+Pattern Recognition, pages 10943–10953, 2026.
+[15] Zaĳing Li, Bing Hu, Rui Shao, Gongwei Chen, Dongmei Jiang, Pengwei Xie, Jianye Hao, and Liqiang Nie. Global prior
+meets local consistency: Dual-memory augmented vision-language-action model for efficient robotic manipulation. In
+Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition, pages 35135–35145, 2026.
+[16] Yuanchang Liang, Xiaobo Wang, Kai Wang, Shuo Wang, Xiaojiang Peng, Haoyu Chen, David Kim Huat Chua, and Prahlad
+Vadakkepat. Adaptive action chunking at inference-time for vision-language-action models. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition, pages 20802–20811, 2026.
+[17] Yaron Lipman, Ricky T. Q. Chen, Heli Ben-Hamu, Maximilian Nickel, and Matt Le. Flow matching for generative modeling.
+In International Conference on Learning Representations, 2023.
+[18] Bo Liu, Yifeng Zhu, Chongkai Gao, Yihao Feng, Qiang Liu, Yuke Zhu, and Peter Stone. LIBERO: Benchmarking knowledge
+transfer for lifelong robot learning. In Advances in Neural Information Processing Systems, pages 44776–44791, 2023.
+[19] Xiao Liu, Yifan Zhou, Fabian Weigend, Shubham Sonawani, Shuhei Ikemoto, and Heni Ben Amor. Diff-Control: A stateful
+diffusion-based policy for imitation learning. In IEEE/RSJ International Conference on Intelligent Robots and Systems, pages
+7453–7460, 2024.
+[20] Yuejiang Liu, Jubayer Ibn Hamid, Annie Xie, Yoonho Lee, Maximilian Du, and Chelsea Finn. Bidirectional decoding:
+Improving action chunking via guided test-time sampling. In International Conference on Learning Representations, 2025.
+[21] Yufeng Liu, Hang Yu, Juntu Zhao, Bocheng Li, Di Zhang, Mingzhu Li, Wenxuan Wu, Yingdong Hu, Junyuan Xie, Junliang
+Guo, Dequan Wang, and Yang Gao. Learning native continuation for action chunking flow policies. In Proceedings of
+Robotics: Science and Systems, 2026.
+[22] Minho Park, Kinam Kim, Junha Hyung, Hyojin Jang, Hoiyeong Jin, Jooyeol Yun, Hojoon Lee, and Jaegul Choo. ACG:
+Action coherence guidance for flow-based vision-language-action models. In IEEE International Conference on Robotics and
+Automation, 2026.
+[23] Karl Pertsch, Kyle Stachowicz, Brian Ichter, Danny Driess, Suraj Nair, Quan Vuong, Oier Mees, Chelsea Finn, and Sergey
+Levine. FAST: Efficient action tokenization for vision-language-action models. In Proceedings of Robotics: Science and
+Systems, 2025.
+[24] Ralf Römer, Adrian Kobras, Luca Worbis, and Angela Schoellig. Failure prediction at runtime for generative robot policies.
+In Advances in Neural Information Processing Systems, 2025.
+[25] Hao Shi, Bin Xie, Yingfei Liu, Lin Sun, Fengrong Liu, Tiancai Wang, Erjin Zhou, Haoqiang Fan, Xiangyu Zhang, and
+Gao Huang. MemoryVLA: Perceptual-cognitive memory in vision-language-action models for robotic manipulation. In
+International Conference on Learning Representations, 2026.
+[26] Xueli Sun, Yuxiang Lu, Yantong Liu, Xianzhe Fan, Xi Chen, Zhe Liu, and Hengshuang Zhao. VeriVLA: Adaptive test-time
+verification for flow-based VLAs with latent world models. arXiv preprint arXiv:2610.21985, 2026.
+[27] Marcel Torne Villasevil, Andy Tang, Yuejiang Liu, and Chelsea Finn. Learning long-context diffusion policies via past-token
+prediction. In Proceedings of the 9th Conference on Robot Learning, pages 1744–1755. PMLR, 2025.
+[28] Haoxuan Wang, Gengyu Zhang, Yan Yan, Ramana Rao Kompella, and Gaowen Liu. VLA knows its limits: Adaptive
+execution horizons for robot policies. In Computer Vision – ECCV 2026, pages 607–623. Springer, 2026.
+[29] Yi-Lin Wei, Haoran Liao, Yuhao Lin, Pengyue Wang, Zhizhao Liang, Guiliang Liu, and Wei-Shi Zheng. CycleManip:
+Enabling cycle-based manipulation via effective history perception and understanding. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition, pages 20780–20789, 2026.
+[30] Shĳie Wu, Yihang Zhu, Yunao Huang, Kaizhen Zhu, Jiayuan Gu, Jingyi Yu, Ye Shi, and Jingya Wang. AffordDP:
+Generalizable diffusion policy with transferable affordance. In Proceedings of the IEEE/CVF Conference on Computer Vision
+and Pattern Recognition, pages 6971–6980, 2025.
+[31] Lei Xiao, Jifeng Li, Juntao Gao, Feiyang Ye, Yan Jin, Jingjing Qian, Jing Zhang, Yong Wu, and Xiaoyuan Yu. AVA-VLA:
+Improving vision-language-action models with active visual attention. In Proceedings of the IEEE/CVF Conference on
+Computer Vision and Pattern Recognition, pages 13453–13463, 2026.
+[32] Chen Xu, Tony Khuong Nguyen, Emma Dixon, Christopher Rodriguez, Patrick Miller, Robert Lee, Paarth Shah, Rares Andrei
+Consecutive Action Chunks
+11
+
+
+Ambrus, Haruki Nishimura, and Masha Itkina. Can we detect failures without failure data? uncertainty-aware runtime failure
+detection for imitation learning policies. In Proceedings of Robotics: Science and Systems, 2025.
+[33] Ge Yan, Jiyue Zhu, Yuquan Deng, Shiqi Yang, Ri-Zhao Qiu, Xuxin Cheng, Marius Memmel, Ranjay Krishna, Ankit
+Goyal, Xiaolong Wang, and Dieter Fox. ManiFlow: A general robot manipulation policy via consistency flow training. In
+Proceedings of the 9th Conference on Robot Learning, pages 2268–2293. PMLR, 2025.
+[34] Dĳia Zhan, Xuemiao Xu, Jinyi Li, and Jie Tang. SEAM: Smooth execution of action-chunked motion for vision-language-action
+policies. arXiv preprint arXiv:2607.04609, 2026.
+[35] Qinglun Zhang, Zhen Liu, Haoqiang Fan, Guanghui Liu, Bing Zeng, and Shuaicheng Liu. FlowPolicy: Enabling fast and
+robust 3D flow-based policy via consistency flow matching for robot manipulation. In Proceedings of the AAAI Conference
+on Artificial Intelligence, pages 14754–14762, 2025.
+[36] Qingqing Zhao, Yao Lu, Moo Jin Kim, Zipeng Fu, Zhuoyang Zhang, Yecheng Wu, Zhaoshuo Li, Qianli Ma, Song Han, Chelsea
+Finn, Ankur Handa, Tsung-Yi Lin, Gordon Wetzstein, Ming-Yu Liu, and Donglai Xiang. CoT-VLA: Visual chain-of-thought
+reasoning for vision-language-action models. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 1702–1713, 2025.
+[37] Tony Z. Zhao, Vikash Kumar, Sergey Levine, and Chelsea Finn. Learning fine-grained bimanual manipulation with low-cost
+hardware. In Proceedings of Robotics: Science and Systems, 2023.
+[38] Brianna Zitkovich et al. RT-2: Vision-language-action models transfer web knowledge to robotic control. In Proceedings of
+the 7th Conference on Robot Learning, pages 2165–2183. PMLR, 2023.
+Consecutive Action Chunks
+12
+
+
+Consecutive Action Chunks
+Supplementary Material
+S1 ADP Implementation and Training
+S1.1 Attention features
+At deployment, we predict conditional dispersion from the action expert’s attention in a single ordinary inference. At
+layer 𝑙and head ℎof the 𝜋0.5 action expert, the 𝑃action queries 𝑈𝑙,ℎ
+𝐴attend jointly to the context keys 𝐾𝑙
+𝐶and action
+keys 𝐾𝑙
+𝐴. The resulting attention matrix is
+𝑊𝑙,ℎ= softmax
+ 
+𝑈𝑙,ℎ
+𝐴[𝐾𝑙
+𝐶; 𝐾𝑙
+𝐴]⊤
+√𝑑ℎ
++ 𝑀attn
+!
+,
+(S1.1)
+where [𝐾𝑙
+𝐶; 𝐾𝑙
+𝐴] concatenates the keys along the token axis, 𝑑ℎis the query and key width, and 𝑀attn is the additive
+attention mask. We apply the softmax over keys for each query. The Attention-based Dispersion Predictor (ADP)
+takes the action-key columns of 𝑊𝑙,ℎto form the raw block 𝑅𝑙,ℎ∈R𝑃×𝑃. With 𝑃= 10 actions per predicted chunk,
+we extract six blocks from the third flow evaluation (zero-based index 2). Their zero-based (layer, head) indices are
+(15, 5), (16, 1), (17, 0), (17, 3), (17, 4), and (17, 6).
+For each head, let 𝑅denote its raw block and 𝑟𝑖its 𝑖th row sum. We define the row-normalized entries as
+𝑄𝑖𝑗= 𝑅𝑖𝑗/𝑟𝑖and the signed offsets from the diagonal as 𝑜𝑖𝑗= ( 𝑗−𝑖)/(𝑃−1). We concatenate the feature groups
+in Table S1 in the order shown, evaluating log max(𝑄𝑖𝑗, 10−30) for the row entropy. The six heads contribute 1,446
+features. We append a 10-dimensional suite-local task one-hot vector and the executed-action count divided by 510 to
+obtain a 1,457-dimensional input.
+Table S1. ADP features for each attention head with 𝑃= 10.
+Feature
+Definition
+Dim.
+𝐷2 statistic
+√︃
+𝑃−1 Í
+𝑖𝑚2,𝑖
+1
+Raw block
+vec(𝑅)
+100
+Normalized block
+vec(𝑄)
+100
+Row mass
+𝑟𝑖= Í
+𝑗𝑅𝑖𝑗
+10
+Row entropy
+−Í
+𝑗𝑄𝑖𝑗log 𝑄𝑖𝑗/log 𝑃
+10
+Second offset moment 𝑚2,𝑖= Í
+𝑗𝑄𝑖𝑗𝑜2
+𝑖𝑗
+10
+First offset moment
+Í
+𝑗𝑄𝑖𝑗𝑜𝑖𝑗
+10
+Total per head
+241
+S1.2 Conditional dispersion labels
+To construct a training target at replanning step 𝑡, we fix the context 𝑐𝑡= (𝐼𝑡, ℓ, 𝑞𝑡), comprising the visual observation,
+language instruction, and robot state. We generate 𝑀= 20 complete action chunks of length 𝑃= 10 from independent
+Gaussian initializations using 𝐹= 10 flow evaluations per sample. We flatten the first six channels of each final chunk
+in the native normalized action coordinates of 𝜋0.5 to obtain 𝑥(𝑚)
+𝑡
+∈R60. These coordinates use the checkpoint’s
+quantile-based affine transform 2(𝑎−𝑞0.01)/(𝑞0.99 −𝑞0.01 + 10−6) −1 for a physical command 𝑎in a valid channel.
+We measure conditional dispersion 𝐷𝑡as the mean squared Euclidean distance to the sample centroid 𝜇𝑡.
+𝜇𝑡= 1
+𝑀
+𝑀
+∑︁
+𝑚=1
+𝑥(𝑚)
+𝑡
+,
+𝐷𝑡= 1
+𝑀
+𝑀
+∑︁
+𝑚=1
+𝑥(𝑚)
+𝑡
+−𝜇𝑡
+
+2
+2 .
+(S1.2)
+We train on the log dispersion 𝑦𝑡= log10 max(𝐷𝑡, 10−12). To define gripper disagreement, we undo the native gripper
+normalization and let 𝑝𝑖be the fraction of samples with a nonnegative physical gripper command at position 𝑖. The
+auxiliary target 𝑔𝑡= 𝑃−1 Í
+𝑖4𝑝𝑖(1 −𝑝𝑖) averages sign disagreement across the chunk. We use the arm prediction to
+drive the gate in Eq. (S3.2).
+Consecutive Action Chunks
+13
+
+
+S1.3 Architecture and optimization
+For each suite, we train an ensemble of three independently initialized MLPs with hidden widths 128 and 64, GELU
+activations, and dropout 0.1. Each member uses a linear head for the standardized arm target and a sigmoid head for
+the gripper target. We compute the training statistics for input standardization and for centering and scaling the arm
+target with equal weight per demonstration. We floor each input standard deviation at 10−6. In the original target
+coordinates, each member minimizes
+LADP =
+*
+(b𝑦−𝑦)2
+𝜎2𝑦
++ (b𝑔−𝑔)2
+𝜎2𝑔
++
+demo
+,
+(S1.3)
+where 𝜎2
+𝑦and 𝜎2
+𝑔are the training variances computed with equal weight per demonstration. The brackets average over
+contexts within each demonstration and then over demonstrations. We optimize with AdamW using a learning rate
+and weight decay of 10−3, a nominal batch size of 256, and up to 150 epochs with validation patience 20. For each
+member, we keep the checkpoint with the lowest weighted joint validation loss. For calibration and evaluation, we
+undo arm-target standardization and average the members’ predictions.
+S1.4 Demonstration splits
+Within each LIBERO suite, we allocate approximately 80%/10%/10% of the demonstrations to training, validation,
+and testing. We keep each demonstration intact and assign duplicates to the same partition. Table S2 lists the resulting
+splits. We freeze the ensemble and its calibration before evaluating the held-out test demonstrations.
+Table S2. ADP training, validation, and test splits. Each cell gives the numbers of demonstrations and contexts.
+Suite
+Training
+Validation
+Test
+Spatial
+346 / 42,645
+43 / 5,208
+43 / 5,117
+Object
+368 / 54,341
+43 / 6,350
+43 / 6,293
+Goal
+340 / 41,105
+44 / 5,469
+44 / 5,468
+Long
+303 / 81,171
+38 / 10,125
+38 / 10,173
+S2 HRP Architecture and Training
+S2.1 Observation and action tokens
+The History-conditioned Reference Predictor (HRP) builds observation tokens from features computed by the frozen
+vision-language backbone at prefill. We average-pool the 16 × 16 spatial grid of each camera view (main and wrist)
+to 4 × 4 and average the language features over valid tokens. This yields 33 vectors of width 2,048. We apply a
+shared projection to map each vector to width 64, concatenate the results, and project them to width 256. We add the
+embedding of the normalized 32-dimensional robot state to obtain an observation token.
+To encode a past action chunk, we apply the frozen VLA input projection to each padded 32-dimensional
+normalized action. We reduce the resulting 1,024-dimensional embeddings to width 32, concatenate them across 𝑃
+positions, and project the result to one action token. A parallel projection maps the 𝑃RMS-scaled six-axis action
+differences to a 256-dimensional vector, which we add to that token. We apply layer normalization to visual and action
+embeddings before their per-position projections and use GELU before packing. We interleave observation and action
+tokens in the Transformer input sequence
+[ 𝑂0,𝑈0, 𝑂1,𝑈1, . . . , 𝑂𝑡−1,𝑈𝑡−1, 𝑂𝑡],
+(S2.1)
+where 𝑂𝑡encodes context 𝑐𝑡and 𝑈𝑡encodes the chunk executed after observing 𝑐𝑡. We add learned observation or
+action type embeddings and sinusoidal encodings of absolute sequence positions. The causal Transformer has two
+layers, width 256, four heads, feed-forward width 1,024, and dropout 0.1. At 𝑂𝑡, the causal mask limits attention
+to observations through 𝑡and action chunks through 𝑡−1. Two linear heads at 𝑂𝑡predict the 𝑃× 6 normalized
+arm action components and 𝑃gripper logits of the reference chunk. We map nonnegative gripper logits to physical
+command +1 and negative logits to −1, then normalize the resulting commands.
+S2.2 Training objectives
+We train on consecutive 𝑃-action chunks from demonstrations. A key padding mask excludes padded observation and
+action tokens within each batch. A validity mask restricts the loss to observed action positions, including those in
+incomplete terminal chunks. Let 𝑎𝑡,𝑖and b𝑎𝑡,𝑖denote the demonstrated and predicted normalized arm actions. Let 𝑢𝑡,𝑖
+Consecutive Action Chunks
+14
+
+
+indicate a nonnegative physical gripper command and bℓ𝑡,𝑖denote the predicted gripper logit. We supervise the arm
+actions, gripper commands, and action differences with the losses
+Larm =
+
+ 1
+6 ∥b𝑎𝑡,𝑖−𝑎𝑡,𝑖∥2
+2
+
+valid ,
+Lgrip =
+D
+BCEWithLogits(bℓ𝑡,𝑖, 𝑢𝑡,𝑖)
+E
+valid ,
+LΔ =
+D
+1
+6 ∥b𝛿𝑡,𝑖−𝛿𝑡,𝑖∥2
+2
+E
+valid .
+The reduction ⟨·⟩valid first averages valid positions within each demonstration and then averages across demonstrations.
+We define the normalized difference target as 𝛿𝑡,𝑖= (𝑎𝑡,𝑖−𝑎𝑡,𝑖−1) ⊘𝑠Δ, where 𝑠Δ is the channel-wise training RMS in
+normalized action coordinates and ⊘denotes element-wise division. We compute b𝛿𝑡,𝑖from the predicted actions. At
+the first position of each chunk, both differences use the preceding demonstrated action as their anchor. At the start of
+a demonstration, the anchor corresponds to zero physical arm control. We give each term unit weight.
+LHRP = Larm + Lgrip + LΔ.
+(S2.2)
+We estimate the difference scale on 1,357 training demonstrations across all four suites, weighting each demonstration
+equally. We floor the physical RMS at 10−6 before mapping the scales to normalized action coordinates and reuse the
+resulting scales during suite-specific adaptation.
+S2.3 Optimization and suite adaptation
+We initialize the joint model from a full-history next-chunk predictor with separate arm and gripper heads, and set the
+output of the added difference branch to zero at initialization. We then adapt the joint checkpoint on each suite’s
+training partition. All five runs use AdamW with weight decay 10−4, gradient-norm clipping at 1, and batches of
+16 demonstrations. We use a learning rate of 10−4 for joint training and 3 × 10−5 for adaptation, with up to 100
+epochs and patience 12. We select the checkpoint that minimizes the sum of validation arm MSE and gripper binary
+cross-entropy.
+S3 Gate Calibration and Runtime Implementation
+S3.1 Weighted Empirical Calibration
+We calibrate ADP separately for each LIBERO suite. Let b𝑦𝑛𝑖denote the ensemble’s predicted log arm dispersion for
+context 𝑖in training demonstration 𝑛. We assign each context weight 𝑤𝑛𝑖= 1/𝑇𝑛, where 𝑇𝑛is the number of contexts
+in demonstration 𝑛, and pool the predictions across tasks to construct the weighted empirical CDF
+𝐶(𝑦) =
+Í
+𝑛,𝑖𝑤𝑛𝑖I[b𝑦𝑛𝑖≤𝑦]
+Í
+𝑛,𝑖𝑤𝑛𝑖
+.
+(S3.1)
+This weighting gives each demonstration equal total mass. To evaluate 𝐶(𝑦), we read the cumulative mass at the
+largest stored prediction at or below 𝑦. The score is zero below the smallest stored prediction. We then map the
+training predictions through 𝐶and set 𝜂𝑘to the weighted (1 −𝛽) quantile of the scores for task 𝑘. We use the smallest
+score at which the cumulative weight reaches 1 −𝛽of the task’s total weight. We hold the suite CDF and task
+thresholds fixed during evaluation.
+At an eligible replan 𝑡, we map the current prediction b𝑦𝑡to the score 𝑠𝑡and compare it with the threshold for the
+current task 𝑘(𝑡)
+𝑠𝑡= 𝐶(b𝑦𝑡),
+𝑏𝑡= I[𝑠𝑡> 𝜂𝑘(𝑡)].
+(S3.2)
+Here I denotes the indicator function. The gate opens only when the score strictly exceeds the threshold.
+We set 𝛽= 0.10 to define the upper tail of the weighted training scores. Table S3 gives the calibration set sizes
+and threshold ranges. During execution, trigger frequency depends on the contexts visited by the policy, and each
+triggered window can guide multiple action chunks.
+S3.2 Candidate Generation and Selection
+At each guided replan, we rank 𝐾= 10 candidate action chunks. Candidate zero is the ordinary prediction after all
+𝐹= 10 flow evaluations. When we check the gate, the ordinary prediction resumes from the intermediate state used to
+extract the gate features. We draw nine additional Gaussian initializations independently and run the same ten flow
+evaluations as one batch. The candidates share the current context and its prefill.
+Consecutive Action Chunks
+15
+
+
+Table S3. Gate calibration populations and ranges of the ten task thresholds per LIBERO suite.
+Suite
+Demos
+Contexts
+Range of 𝜂𝑘
+Spatial
+346
+42,645
+[0.7265, 0.9649]
+Object
+368
+54,341
+[0.8465, 0.9311]
+Goal
+340
+41,105
+[0.6493, 0.9582]
+Long
+303
+81,171
+[0.7429, 0.9775]
+HRP produces a reference action chunk b𝐴𝑡. We express each candidate ¯𝐴( 𝑗)
+𝑡
+in the same normalized action
+coordinates as the reference. The projection Πarm selects the 𝑑arm = 6 arm channels. We compute the mean squared
+distance over all 𝑃= 10 positions in double precision and select the candidate with the smallest distance
+𝑑( 𝑗)
+𝑡
+=
+1
+𝑃𝑑arm
+Πarm
+
+¯𝐴( 𝑗)
+𝑡
+−b𝐴𝑡
+
+2
+𝐹,
+𝑗★= arg min
+0≤𝑗<𝐾𝑑( 𝑗)
+𝑡
+.
+(S3.3)
+Here ∥· ∥𝐹denotes the Frobenius norm. We break ties by choosing the smallest candidate index and map its arm and
+gripper commands back to the environment action space. The default LIBERO setting is 𝐸= 𝑃= 10.
+S4 Additional Experimental Details
+S4.1 LIBERO Tasks and Evaluation Protocol
+We use a common protocol for the full method, the fixed full-horizon baseline, and the ablations that apply guidance
+at every replan after warm-up, sample candidates uniformly, or rank candidates against the previously executed chunk.
+We follow the default task order in LIBERO-Spatial, Object, Goal, and Long (libero_10). For each task, we run 50
+trials from the benchmark’s stored initial states 0–49, pairing the state indices across these methods. After 10 settling
+steps, we allow up to 210, 270, 290, and 510 policy actions in Spatial, Object, Goal, and Long, respectively. A trial
+ends on task success, environment termination or truncation, or exhaustion of the action budget. We count success
+using the benchmark predicate, compute each suite’s success rate (SR) across all 500 trials, and average the four suite
+rates to obtain Avg. SR.
+S4.2 Baseline Implementation Details
+All LIBERO methods use the same frozen 𝜋0.5 checkpoint. Table S4 summarizes the baseline configurations. At each
+replan, the fixed-horizon baselines obtain a new prediction and execute either the full chunk or its first half.
+Table S4. LIBERO baseline settings. 𝑃counts predicted steps per action chunk, 𝐸counts executed steps before replanning, and 𝐹
+counts action-expert forward passes per candidate chunk.
+Method
+Runtime configuration
+Fixed (𝐸= 𝑃)
+𝑃= 𝐸= 𝐹= 10, one ordinary sample per replan.
+Fixed (𝐸= 𝑃/2)
+Execute the first half of each predicted chunk.
+AAC
+Official 𝜋0.5 LIBERO code configuration.
+AutoHorizon
+Official configuration with 50 trials per task (originally 25). 𝑃= 𝐹= 10, one sample
+per replan, and bidirectional soft-pointer selection of 𝐸∈{1, . . . , 10}.
+RTC
+𝑃= 𝐹= 10, 𝐸= 5, synchronous with zero simulated delay.
+VeriVLA
+Two-axis trigger with latent world-model verification. Ranks candidates by predicted
+task progress gain.
+RoboMonkey
+VLM-based candidate scoring and ranking, following the RoboMonkey baseline in
+the same LIBERO comparison.
+We follow the configurations in the official AAC and AutoHorizon evaluation code. For AutoHorizon, we increase
+the number of trials per task from 25 to 50. Its native client assigns action budgets of 220, 280, 300, and 520 to Spatial,
+Object, Goal, and Long, respectively, with 10 additional settling steps.
+RTC generates its first chunk with ordinary inference. At subsequent replans, the five unexecuted actions from
+the preceding prediction serve as a soft prefix constraint. Each prediction requires one prefill and ten action-expert
+evaluations. From the second chunk onward, each flow step also computes one vector–Jacobian product for guidance.
+For VeriVLA and RoboMonkey, we follow the 𝜋0.5 evaluation protocol of Sun et al. (2026, Sec. 4.2, Table 3) on
+LIBERO, with 50 trials per task. VeriVLA uses a two-axis trigger based on temporal variation within action chunks
+Consecutive Action Chunks
+16
+
+
+and variance across sampled chunks. When triggered, it draws additional candidates and uses a latent world model to
+estimate the task progress gained by executing each chunk. It then selects the chunk with the largest predicted gain.
+For RoboMonkey, we score and rank candidate chunks using the vision-language model verifier adopted in the same
+LIBERO comparison.
+S4.3 Real-World Training and Evaluation Protocol
+Setup.
+We evaluate on a Galaxea R1 Lite using RGB images from the main and wrist cameras at a native resolution
+of 640 × 480. Each action specifies six absolute joint targets for the right arm and an open or close command for
+the two-finger gripper. The real-world protocol uses 100 demonstrations per task, collected by leader–follower
+teleoperation, to fine-tune 𝜋0.5 with LoRA. We evaluate each task over 50 trials with varied initial object placements.
+ADP training and calibration.
+We share one ADP ensemble across tasks and follow Sec. S1 for its MLPs, attention
+features, and AdamW settings. We append a two-dimensional one-hot task indicator and the frame index divided
+by 1,056 to the attention features. At each observation, we sample 20 action chunks independently to compute the
+six-joint log-dispersion target (Eq. (S1.2)). For the auxiliary gripper disagreement target, we assign commands of at
+least 50 on the robot’s 0–100 scale to one gripper state. We use the trajectory-weighted loss in Eq. (S1.3). With a
+150-epoch cap and early-stopping patience of 20 epochs, we select epochs 16, 22, and 15 by the lowest joint validation
+loss for each ensemble member.
+We average the arm predictions in log space and calibrate each task’s threshold at the trajectory-weighted 90th
+percentile of its training scores. Guidance triggers when the arm score strictly exceeds this threshold. On the held-out
+split, the frozen ensemble achieves a pooled Spearman correlation of 0.9017 at the 𝐸= 10 replanning queries.
+HRP training.
+We train one HRP for both tasks using the full-history causal Transformer in Sec. S2. Its history
+includes all seven action channels, and it predicts normalized targets for the six arm joints and one gripper logit at each
+of the ten future steps. We use the training objective in Sec. S2.2. For gripper supervision, we label demonstrated SDK
+commands of at least 50 on the 0–100 scale as open and lower commands as closed. We estimate each joint’s RMS on
+the training split and normalize the physical zero command for the first-chunk anchor using the action quantiles of the
+real-robot 𝜋0.5 policy. We train from scratch with AdamW at a constant learning rate of 3 × 10−5 and follow Sec. S2.3
+for the remaining optimizer settings and checkpoint selection.
+We score success after the gripper releases the object. In Cube-in-Basket, the Rubik’s cube must remain inside the
+basket. In Block Stacking, the orange block must remain supported by the cube. Our method succeeds in 40 of 50
+Cube-in-Basket trials and 38 of 50 Block Stacking trials. The 𝜋0.5 baseline succeeds in 32 and 28 trials, respectively.
+S5 Additional Analysis and Results
+S5.1 Attention at Low- and High-Dispersion Contexts
+Figure S1 illustrates how attention varies with sampled arm-action dispersion 𝐷in two LIBERO-Long expert
+demonstrations. At lower 𝐷, attention is concentrated near the main diagonal, with action queries attending primarily
+to nearby action positions. At higher 𝐷, all six heads assign more weight to positions farther from the diagonal. This
+correspondence motivates ADP, which predicts conditional arm-action dispersion from the attention recorded in a
+single standard policy inference.
+S5.2 Held-out ADP Predictions
+We evaluate ADP on 43, 43, 44, and 38 held-out demonstrations from Spatial, Object, Goal, and Long, respectively,
+covering 5,117, 6,293, 5,468, and 10,173 contexts. Figure S2 shows the predictions on the original log-dispersion
+scale and the distribution of Spearman correlations computed within demonstrations. We average one rank correlation
+per demonstration to obtain the suite mean. For RMSE, we average squared log-dispersion errors within each
+demonstration, then average across demonstrations and take the square root.
+We estimate two-sided 95% confidence intervals for the suite mean Spearman correlation using 100,000 bootstrap
+draws. Within each task, we resample whole demonstrations with replacement and preserve the original sample size.
+Let 𝑛𝑘be the number of demonstrations in task 𝑘and 𝑠2
+𝑘the sample variance of their correlations. For 𝑁= Í
+𝑘𝑛𝑘, the
+squared standard error is c
+SE
+2 = Í
+𝑘(𝑛𝑘/𝑁)2𝑠2
+𝑘/𝑛𝑘. We recompute the suite mean and its standard error in each draw,
+then invert the 2.5th and 97.5th percentiles of ( ˆ𝜌∗−ˆ𝜌)/c
+SE
+∗using the original standard error.
+For the attention ablation, we use the frozen Full predictions and train both masked variants from scratch for each
+of the four LIBERO suites. No Attention retains the 10-dimensional task one-hot vector and the executed-action count
+divided by 510, for 11 active inputs. D2-only adds the 𝐷2 statistic from each of the six attention heads (Table S1), for
+Consecutive Action Chunks
+17
+
+
+0
+9
+(15, 5)
+(16, 1)
+(17, 0)
+(17, 3)
+(17, 4)
+(17, 6)
+0
+9
+0
+9
+0
+9
+0
+9
+0
+9
+0
+9
+0
+9
+0
+9
+0
+9
+0.0
+0.5
+1.0
+Qij
+Task 04 / Demo 257
+Low  |  Chunk 5
+D = 0.0201
+Off-band 15.8%
+High  |  Chunk 7
+D = 0.0597
+Off-band 37.7%
+Task 08 / Demo 179
+Low  |  Chunk 11
+D = 0.0093
+Off-band 39.1%
+High  |  Chunk 31
+D = 0.0600
+Off-band 57.8%
+Action-query index
+Action-key index
+Figure S1. Attention maps at lower and higher arm-action dispersion. Each pair shows two observations from the same
+LIBERO-Long training demonstration. 𝐷denotes the sampled arm-action dispersion defined in Eq. (S1.2). Off-band is the
+percentage of attention weight more than one cell from the main diagonal (|𝑖−𝑗| > 1), averaged over queries and heads after row
+normalization. Rows and columns index action queries and keys, respectively. Column titles give the layer and head indices. All
+indices are zero-based. The maps use flow index 2 and a common color scale.
+17 active inputs. We mask all other standardized inputs during training and inference. In the first layer, omitting their
+contributions is equivalent to zeroing those inputs in the full 1,457 →128 →64 two-output MLP.
+Both variants use the same demonstration splits (Table S2), training-set normalization, and arm-dispersion and
+gripper-disagreement targets as Full. For each variant and suite, we train three independently initialized members on
+CPU with the demonstration-weighted joint loss in Eq. (S1.3). We use AdamW with a learning rate and weight decay
+of 10−3 and a nominal batch size of 256 contexts. Training runs for up to 150 epochs and stops after 20 epochs without
+improvement in the weighted joint validation loss. We retain each member’s checkpoint at its minimum validation loss
+and freeze the ensemble before testing. We undo arm-target standardization before averaging the three predictions.
+To compare variants, we pair within-demonstration Spearman correlations before resampling. We estimate 95%
+percentile confidence intervals for the paired differences using 2,000 resamples of whole demonstrations within each
+task.
+S5.3 Boundary Jerk at Complete Guidance Windows
+For the boundary jerk analysis, we select 25 LIBERO-Long initial states on which the guided rollout succeeds and
+its paired native rollout fails. These guided rollouts contain 44 triggers, including nine shortened windows. Three
+trajectories never trigger and one has only a shortened window. We analyze the 35 complete windows from the
+remaining 21 trajectories.
+At each trigger, we compare guided and unguided continuations from the same executed prefix, simulator state,
+and random-number state. Each branch then follows its own inference and execution procedure. A complete window
+spans one pre-trigger chunk and three subsequent chunks. We record 41 Cartesian end-effector positions along the
+executed trajectory, p0, . . . , p40, at Δ𝑡= 0.05 s. We compute the translational jerk magnitude directly from these
+positions without smoothing,
+𝑗𝑖= ∥p𝑖+3 −3p𝑖+2 + 3p𝑖+1 −p𝑖∥2
+(Δ𝑡)3
+,
+𝑖= 0, . . . , 37.
+(S5.1)
+At join 𝑘, located at 𝑏𝑘= 10𝑘for 𝑘∈{1, 2, 3}, we average the two finite differences that span the join to obtain
+𝐽𝐵𝑘= ( 𝑗𝑏𝑘−2 + 𝑗𝑏𝑘−1)/2. We average the three join values within each window, then average windows within each
+trajectory. The relative reduction is 100(1 −𝜇on/𝜇off), where each 𝜇is the mean over the 21 trajectories. We compute
+marginal 95% percentile intervals using 20,000 paired bootstrap draws of whole trajectories. Each draw retains all
+complete windows and both branches of each sampled trajectory.
+Consecutive Action Chunks
+18
+
+
+−3
+−2
+−1
+0
+−3
+−2
+−1
+0
+Predicted log10 D
+Spatial
+−3
+−2
+−1
+0
+Object
+−3
+−2
+−1
+0
+Goal
+−3
+−2
+−1
+0
+Long
+0.50
+0.75
+1.00 0.50
+0.75
+1.00 0.50
+0.75
+1.00 0.50
+0.75
+1.00
+Reference log10 D
+Within-demonstration Spearman ρ
+Figure S2. Full ADP on held-out demonstrations. The top row shows reference and predicted log dispersion for each test context.
+Cell intensity encodes the context count on a logarithmic scale within each suite. The dashed line marks equality. In the bottom
+row, dots represent individual demonstration correlations, and boxes show the median and interquartile range.
+Across these trajectories, guidance lowers the trajectory-weighted mean boundary jerk by 21.1% (Table S5). The
+median reduction across windows is 16.7%, and jerk decreases at all three joins in 10 of the 35 windows.
+Table S5. Trajectory-weighted boundary jerk in m/s3. The 95% confidence interval (CI) is for the relative reduction.
+Join
+Off
+On
+Reduction (%)
+CI (%)
+Overall
+5.395
+4.259
+21.1
+[10.3, 30.7]
+𝐵1
+6.600
+5.826
+11.7
+[3.5, 22.6]
+𝐵2
+5.704
+4.035
+29.3
+[13.9, 38.6]
+𝐵3
+3.882
+2.915
+24.9
+[3.6, 40.9]
+S6 Computational Efficiency
+S6.1 Shared Prefill and Parallel Candidate Generation
+At each replan, we encode the multimodal context once with the frozen VLA backbone. Prefill produces the prefix
+key–value cache and hidden features from the observation and instruction. The action expert then performs flow-based
+denoising on candidate-specific action tokens. Different initial noise samples change the action suffix while the context
+prefix is shared. We use the same cached keys and values at each flow step and reuse the prefix features for HRP.
+We start the ordinary candidate in a batch of one. When we check the gate, ADP reads its attention at the third
+flow evaluation. If guidance is active, we broadcast the same prefix cache to a single batch of nine additional noise
+samples. Each of the ten flow calls processes the nine suffixes together, amortizing kernel launches across the batch.
+All ten candidates reuse the same prefix computation. The ordinary candidate completes its own remaining flow steps.
+We then rank all ten against the history-conditioned HRP reference using Eq. (S3.3). An unguided replan executes the
+ordinary candidate.
+Consecutive Action Chunks
+19
+
+
+S6.2 Inference Latency Analysis
+Table S6 reports the mean latency of each inference stage in the real-robot experiments.
+Table S6. Measured real-robot path timings (top) and mean model-core latency under three-replan guidance (bottom), in
+milliseconds. The lower panel uses the measured path latencies and Eq. (S6.1), where 𝑝is the trigger rate among eligible replans.
+Overhead is relative to the native model latency.
+Measured path or component
+Mean (ms)
+Shared VLA prefill
+40.16
+ADP evaluation
+0.93
+HRP reference (guided path)
+2.16
+Nine additional candidates (one batch)
+46.09
+Candidate ranking
+Path-level timing
+Native 𝜋0.5 (model)
+84.14
+Untriggered (model core, one candidate)
+88.14
+Guided (model core, ten candidates)
+131.74
+Guided (server inference)
+140.87
+Trigger 𝑝
+0%
+5%
+10%
+20%
+100%
+Mean (ms)
+88.14
+94.09
+99.04
+106.83
+131.74
+Overhead
++4.76%
++11.83%
++17.72%
++26.97%
++56.58%
+The model-core timer includes prefill, ADP, HRP, denoising, and the Arm6 distance computation. The server
+timer also covers final selection and action postprocessing. We report candidate ranking at the path level. The
+nine-candidate measurement covers the batched action-expert calls and cache broadcast. The component timings are
+already accounted for within their respective path totals.
+Each trigger guides the current replan and the next two. Let 𝑁be the number of replans at which ADP checks the
+gate and 𝑚the number of triggers. The trigger rate is 𝑝= 𝑚/𝑁. ADP skips the gate on the two continuation replans.
+After warm-up and ignoring truncated windows, 𝑚triggers yield 3𝑚guided replans out of 𝑁+ 2𝑚total, giving a
+guided fraction of 3𝑚/(𝑁+ 2𝑚) = 3𝑝/(1 + 2𝑝). Using the measured model-core means 𝑇ordinary = 88.14 ms for one
+candidate and 𝑇guided = 131.74 ms for ten candidates, we obtain
+𝑇avg(𝑝) = (1 −𝑝)𝑇ordinary + 3𝑝𝑇guided
+1 + 2𝑝
+.
+(S6.1)
+At an eligible trigger rate of 10%, 25% of replans are guided. The mean model-core latency is 99.04 ms per replan,
+17.72% above native 𝜋0.5 (84.14 ms).
+Consecutive Action Chunks
+20

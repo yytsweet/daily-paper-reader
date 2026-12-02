@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-01</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-02</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 20 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 23 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>8</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>11</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-01 19:38:58 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-02 19:54:32 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,9 +69,9 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今天共筛出 20 篇论文，精读 8 篇、速读 12 篇，重点集中在 LLM 与 VLA 模型的高效量化及机器人操作模型。</p>
-<p>最值得看的是两篇 10 分量化工作：NestMSQ 通过嵌套多状态量化，同时加速 LLM 的 prefill 与解码；另一篇则用每权重两比特、每任务一个演示，实现 VLA 模型的 W2A4 高效量化。</p>
-<p>普通读者可以先了解这两篇的量化思路，再浏览 Parvulus、COMPASS、CogACT2，把握机器人操作模型的最新动向。</p>
+<p>今天共筛出23篇论文（精读11篇、速读12篇），重点查看视觉-语言-动作模型在机器人任务中的适配与泛化能力。</p>
+<p>最值得看的是两篇9.0分精读：MIKU用检索增强的流引导实现免训练适配，SpikeFlowVLA把逻辑门控脉冲流匹配引入VLA建模；速读论文则关注VLA向移动机器人导航的泛化，以及用“方向引导”释放通用策略的隐藏技能。</p>
+<p>普通读者可先看这两篇高分精读的图示与实验设置，再结合速读论文中的导航泛化结论，判断这些方法能否用于自己关注的机器人场景。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -80,12 +80,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">8 篇</strong>
+    <strong class="dpr-home-dashboard-count">11 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="NestMSQ: Nested Multi-State Quantization for Fast and Accurate LLM Prefill and Decoding">NestMSQ: Nested Multi-State Quantization for Fast and Accurate LLM Prefill and Decoding</span></li><li><span class="dpr-home-dashboard-paper-title" title="Two Bits per Weight, One Demo per Task: Data-Efficient W2A4 Quantization of VLA Models">Two Bits per Weight, One Demo per Task: Data-Efficient W2A4 Quantization of VLA Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="Joint KV-Cache and Recurrent-State Quantization in Hybrid Linear-Attention LLMs">Joint KV-Cache and Recurrent-State Quantization in Hybrid Linear-Attention LLMs</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="MIKU: Training-Free Adaptation of Vision-Language-Action Models via Retrieval-Augmented Flow Steering">MIKU: Training-Free Adaptation of Vision-Language-Action Models via Retrieval-Augmented Flow Steering</span></li><li><span class="dpr-home-dashboard-paper-title" title="SpikeFlowVLA: Vision-Language-Action Modeling with Logic-Gated Spiking Flow Matching">SpikeFlowVLA: Vision-Language-Action Modeling with Logic-Gated Spiking Flow Matching</span></li><li><span class="dpr-home-dashboard-paper-title" title="AlignVLA: Action and Progress Alignment for Robust Vision-Language-Action Models">AlignVLA: Action and Progress Alignment for Robust Vision-Language-Action Models</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">quantization <strong>7</strong></span><span class="dpr-home-dashboard-tag">vla-control <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>7</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>4</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -96,9 +96,9 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Parvulus: A 10M-Scale World Action Model for Robot Manipulation">Parvulus: A 10M-Scale World Action Model for Robot Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="COMPASS: Bridging Agentic Reasoning and Dexterous Policies via Compiled Task Fields">COMPASS: Bridging Agentic Reasoning and Dexterous Policies via Compiled Task Fields</span></li><li><span class="dpr-home-dashboard-paper-title" title="CogACT2: Pretraining Simple Vision-Language-Action Models for Strong and Generalizable Robotic Manipulation">CogACT2: Pretraining Simple Vision-Language-Action Models for Strong and Generalizable Robotic Manipulation</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Do Vision-Language-Action Foundation Models Generalize to Mobile Robot Navigation?">Do Vision-Language-Action Foundation Models Generalize to Mobile Robot Navigation?</span></li><li><span class="dpr-home-dashboard-paper-title" title="Unlocking Hidden Skills of Generalist Robot Policies by Steering Them in the Right Direction">Unlocking Hidden Skills of Generalist Robot Policies by Steering Them in the Right Direction</span></li><li><span class="dpr-home-dashboard-paper-title" title="GenVLA: Execution-Conditioned Parameter Generation for Vision-Language-Action Policies">GenVLA: Execution-Conditioned Parameter Generation for Vision-Language-Action Policies</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>12</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>11</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>1</strong></span></div>
 </section>
 </div>
 
