@@ -1,0 +1,3384 @@
+Who Should Share a Scale? Correction-Aware Token Regrouping for
+Multimodal KV Cache Quantization
+Yangchengyu Zhou1,*
+Yuhang Zhou1,*
+Lisha Ji1,*
+Zhiping Wu2
+Wenbin Li1,†
+1 School of Intelligence Science and Technology, Nanjing University
+2 School of Electronic Science and Engineering, Nanjing University
+Abstract
+Deploying vision-language models (VLMs) on memory-
+constrained GPUs motivates extremely low-bit KV cache
+quantization. In block-wise quantization of cached keys, the
+tokens in a block share a scale, so a single token can enlarge
+the quantization step size of the entire block, and the same
+key is reconstructed more or less accurately depending on
+which tokens share its block. This raises a central question:
+who should share a scale? Grouping by sequence position
+or key similarity does not account for the attention bias
+correction applied after quantization.
+Since regrouping
+changes the shared scales, it affects both key reconstruction
+and this correction, so lower key reconstruction error does
+not necessarily imply lower attention-output error after cor-
+rection. We therefore propose Correction-Aware Token Re-
+grouping (CATR), which optimizes scale sharing through
+token exchanges between blocks, guided by their estimated
+effect on the attention-layer output error after Jensen cor-
+rection. CATR requires no training or calibration data and
+leaves the quantization bitwidth and KV cache storage un-
+changed. On five multimodal benchmarks with Qwen3-VL-
+2B, Qwen3-VL-4B, and InternVL3.5-4B, CATR attains the
+lowest effective KV bitwidth among the compared methods,
+using 14.0–24.9% fewer bits with comparable or higher av-
+erage accuracy. Under a matched 2-bit configuration, it
+achieves the highest average accuracy on all three models.
+1. Introduction
+Vision-language models (VLMs) keep long sequences of vi-
+sual and textual tokens in the KV cache, which makes the
+cache a dominant source of inference memory. Extremely
+low-bit KV cache quantization reduces this cost [7, 11], but
+at 2 bits, accuracy hinges on which tokens share a scale.
+In block-wise per-channel key quantization, all tokens in
+a block share one quantization step size per channel, so
+a single token that widens a channel’s range coarsens the
+reconstruction of every other token in the block.
+At a
+fixed bitwidth, the same cached key can therefore be recon-
+structed more or less accurately depending only on which
+*Equal contribution.
+†Corresponding author: liwenbin@nju.edu.cn.
+BF16
+KIVI
+DKVQ
+OScaR
+AKVQ-VL
+CATR (Ours)
+Average accuracy (%)
+Effective KV Cache Bitwidth
+Qwen3-VL-2B
+75
+76
+77
+78
+79
+3.5
+4.0
+4.5
+16
+BF16
+3.31
+Lowest 
+memory
+Qwen3-VL-4B
+82.5
+83.0
+83.5
+84.0
+3.5
+4.0
+4.5
+16
+BF16
+3.31
+Qwen3-VL-2B Output Error
+Layer 24
+Arrival
+CATR
+Correction-Aware
+Token Regrouping
+Output Distortion↓
+Figure 1. Top: post-correction output error |ˆo −o|/RMS(o) of
+arrival-order blocks vs. CATR on Qwen3-VL-2B at layer 24, using
+the same tokens, 2-bit budget, and Jensen correction. Bottom:
+average accuracy over five benchmarks vs. effective KV bitwidth.
+tokens share its block. This raises a central question: who
+should share a scale?
+Existing quantizers improve quantization statistics or
+granularity rather than directly optimizing token member-
+ship. KIVI [11] quantizes keys per channel within sequen-
+tial token blocks, DKVQ [5] adapts block granularity to lo-
+cal outliers, SKVQ [4] reorders channels, and OScaR [19]
+combines rotation with token scaling. In all of them, the
+tokens sharing a scale are still determined by sequence po-
+sition. Clustering-based methods explicitly reassign tokens,
+but pursue different objectives. QVG [24] groups video to-
+kens with k-means, and QuantWM [28] selects centroids
+by query sensitivity and residual error. However, both as-
+sign tokens to stored centroids for residual coding in video
+generation, rather than deciding which tokens share a scale
+in fixed-capacity blocks. Neither evaluates an assignment
+by its effect on the attention-layer output after correction:
+QVG relies on key similarity alone, and QuantWM com-
+pensates only after the assignment is fixed.
+Modality-aware methods treat visual and textual tokens
+differently, but they also keep membership fixed. AKVQ-
+VL [17] changes per-token precision, CalibQuant [6] cal-
+1
+arXiv:2612.04275v1  [cs.CV]  2 Dec 2026
+
+
+ibrates attention over a fixed visual sharing set, and Win-
+dowQuant [21] and OmniKVQuant [25] form groups from
+visual windows or consecutive tokens. These methods indi-
+cate that visual and textual tokens should not be quantized
+alike. Block-wise quantization can accommodate this dif-
+ference by routing visual and textual keys to separate pools
+of fixed-capacity blocks, so that the two modalities never
+share a scale. However, the tokens of a modality-pure block
+can still differ markedly in their channel-wise distributions,
+and arrival order leaves their membership unoptimized.
+A natural criterion for choosing block membership is key
+reconstruction error, but it does not account for the attention
+bias correction applied after quantization. The Jensen bias
+correction of Tuncer et al. [22], derived from quantization
+step sizes, counteracts the attention-weight inflation caused
+by key quantization. Under shared per-channel scales, the
+correction is constant across tokens within a block for a
+given query: it compensates for shifts in attention mass
+across blocks, but cannot remove token-specific logit errors
+within a block. Since regrouping changes the shared scales,
+it alters both the key reconstruction error and how much of
+that error the correction removes. Consequently, a group-
+ing with lower key reconstruction error does not necessarily
+yield lower attention-output error after correction.
+As illustrated in Fig. 1 (top), arrival-order blocks still
+leave pronounced spikes in the attention-output error even
+after Jensen correction. Our key insight is therefore to op-
+timize token membership by the attention-layer output af-
+ter correction, rather than key reconstruction error alone.
+Based on this insight, we propose Correction-Aware To-
+ken Regrouping (CATR), which suppresses these spikes
+with the same tokens and 2-bit budget.
+CATR formu-
+lates this as a correction-aware optimization problem over
+fixed-capacity blocks, whose objective is the output error
+measured after the output projection WO and thus cap-
+tures the joint effects of key reconstruction and the cor-
+rection. To solve this problem, CATR uses prefill queries
+to guide bounded token exchanges among fixed-capacity
+blocks within separate visual and textual pools. Each can-
+didate placement is scored by a first-order surrogate of this
+error that accounts for changes in the reconstruction and
+correction of both the moved token and the existing mem-
+bers of its destination block, and a capacity-constrained as-
+signment then updates block membership. CATR preserves
+the token count, block capacity, 2-bit encoding, and KV
+cache storage budget of the arrival-order baseline, and re-
+quires neither model training nor offline calibration data. As
+shown in Fig. 1 (bottom), CATR achieves a better accuracy–
+bitwidth trade-off than existing methods across five multi-
+modal benchmarks: on Qwen3-VL-2B, it improves the av-
+erage accuracy over the strongest baseline by 0.94% with
+14.9% fewer effective KV bits, and on Qwen3-VL-4B, it
+matches the strongest baseline with 24.9% fewer bits.
+Our contributions are threefold:
+• We formulate token membership in fixed-capacity KV
+quantization blocks as a correction-aware optimization
+problem, capturing the joint effects of key reconstruction
+and Jensen bias correction on attention-layer outputs.
+• We propose CATR, which uses prefill queries to guide to-
+ken exchanges between fixed-capacity blocks, accounting
+for changes in the reconstruction and correction of both
+moved tokens and the other members of their new blocks
+while preserving the 2-bit KV cache budget.
+• CATR achieves strong performance across five multi-
+modal benchmarks, particularly under 2-bit KV quanti-
+zation, where it outperforms existing methods in average
+accuracy while requiring fewer effective KV bits.
+2. Related Work
+KV Cache Quantization. KIVI [11] adopts per-channel
+key and per-token value quantization, while KVQuant [7]
+combines pre-RoPE key quantization with non-uniform
+quantization and outlier isolation. SKVQ [4] reorders chan-
+nels and applies group-wise clipped dynamic quantization.
+CQ [27] couples multiple channels through learned code-
+books, and TurboQuant [26] combines random rotation with
+near-optimal scalar quantization. DKVQ [5] adapts block
+granularity to local outliers, OTT [16] keeps outlier tokens
+in full precision, and OScaR [19] combines channel rota-
+tion [1, 18] with token scaling to reduce token-norm im-
+balance. For VLMs, AKVQ-VL [17] allocates precision
+by attention saliency, CalibQuant [6] calibrates low-bit vi-
+sual attention, and VidKV [20] combines mixed-precision
+keys with sub-2-bit values. WindowQuant [21] allocates
+window-wise precision, TriAxialKV [15] uses temporal,
+modal, and semantic tags, and OmniKVQuant [25] uses lo-
+cal key ranges and modality-specific value rotations. They
+improve the quantizer, its granularity, or its adaptation to
+modality, but do not directly optimize which tokens share
+the same scale within existing fixed-capacity blocks.
+Token Grouping and Attention Correction. PAROAtten-
+tion [29] reorders spatiotemporal token layouts for block-
+wise sparse and quantized computation. QVG [24] clusters
+video tokens by similarity and quantizes residuals to clus-
+ter centroids. QuantWM [28] incorporates query sensitiv-
+ity and residual statistics into centroid selection, and then
+applies low-rank attention compensation.
+NanoKV [12]
+compresses centroid residuals into low-bit latent codes
+and optimizes key decoders to preserve Transformer out-
+puts. Tuncer et al. [22] derive a Jensen bias correction for
+attention-weight inflation caused by key quantization, while
+CompKV [8] selects blocks for exact sparse-attention reads
+by the error remaining after compensation. CATR keeps
+the 2-bit key quantizer and value cache fixed, and optimizes
+membership in fixed-capacity blocks by the attention-layer
+output after Jensen correction.
+2
+
+
+3. Preliminaries
+3.1. Modality-Separated Block Quantization
+We consider one query head of width d in a fixed attention
+layer and omit its head index in this section. Let qt de-
+note the query at position t, and ki, vi the key and value
+at position i from its associated KV head. Visual and tex-
+tual tokens are routed to separate pools, each partitioned
+into fixed-capacity key blocks B of G = 64 tokens, while
+incomplete blocks remain in BF16. We write Π for the re-
+sulting key partition and BΠ(i) for the block containing to-
+ken i. Keys and values are rotated by a normalized Walsh-
+Hadamard transform R and then quantized with asymmet-
+ric uniform quantization at bq = 2 bits. A set of values S
+that share one scale has step size
+∆S = max S −min S
+2bq −1
+.
+(1)
+Following KIVI [11], each key block shares one scale per
+channel across its G tokens, and each value token has its
+own scale over its d channels, giving the sharing sets
+SK
+B,c =
+
+[Rkj]c : j ∈B
+	
+,
+SV
+i =
+
+[Rvi]c : c = 1, . . . , d
+	
+.
+(2)
+We denote by bki(B) the key reconstructed in the original
+basis when token i is quantized in block B, and by bvi
+the reconstructed value. Values are packed in arrival or-
+der with fixed quantization grids, so only key-block mem-
+bership changes, while the original token indices preserve
+key–value pairing and causal masking.
+3.2. Jensen-Corrected Attention
+Let sti and bsti(B) denote the original and quantized logits,
+with perturbation δti(B) = bsti(B) −sti:
+sti = q⊤
+t ki
+√
+d
+,
+bsti(B) = q⊤
+t bki(B)
+√
+d
+.
+(3)
+Under independent zero-mean uniform quantization er-
+rors across rotated key channels, Jensen’s inequality gives
+E[exp(δ)] ≥1, so key quantization inflates the expected un-
+normalized attention weight. Following Tuncer et al. [22],
+the second-order approximation log E[exp(δ)] ≈Var(δ)/2
+yields the Jensen offset βt,B and the corrected logit
+βt,B =
+1
+24d
+d
+X
+c=1
+[Rqt]2
+c e∆2
+B,c,
+esti(B) = bsti(B) −βt,B,
+(4)
+where e∆B,c is the effective step size of SK
+B,c, set to zero for
+exactly reconstructed constant channels. For a given query,
+the offset is constant across all tokens in a block.
+Quantized keys use the corrected logits esti(BΠ(i)),
+while BF16 keys retain their original logits sti. The atten-
+tion weights pti(Π) are the softmax of these logits over all
+causally visible positions in both pools, and are combined
+with the reconstructed values to compute the attention-layer
+output after the output projection WO.
+4. Method
+4.1. Problem Formulation
+CATR optimizes scale sharing by changing key-block mem-
+bership in the modality-separated cache of Sec. 3.1. It pre-
+serves the quantizer, bitwidth, block capacities, values, and
+logical token positions.
+We evaluate each layout by its
+attention-layer output distortion after Jensen correction, so
+the search accounts for both key reconstruction and the cor-
+rection applied at decoding.
+We restore the query-head index h ∈{1, . . . , H} as a
+superscript (h). Keys and values with this label come from
+the associated KV head. Thus, query heads in the same
+GQA group share these keys and values. For visible posi-
+tions Vt and corrected attention weights p(h)
+ti (Π), the head
+and projected outputs under partition Π are
+o(h)
+t
+(Π) =
+X
+i∈Vt
+p(h)
+ti (Π) bv(h)
+i
+,
+byt(Π) =
+X
+h
+W(h)
+O o(h)
+t
+(Π) + bO.
+(5)
+Here bv(h)
+i
+is the value read from the cache, W(h)
+O
+∈RD×d
+contains the output-projection columns for head h, and bO
+is its bias (zero when absent). We recompute the BF16 ref-
+erence y⋆
+t ∈RD using the original keys, values, queries,
+and output projection. Trial outputs use the fixed quantized
+values, including BF16 tails. For fitting queries T , normal-
+ized output distortion is
+Et = max
+∥y⋆
+t ∥2
+2
+D
+, ε
+
+,
+L(Π) =
+1
+|T |
+X
+t∈T
+∥byt(Π) −y⋆
+t ∥2
+2
+DEt
+,
+(6)
+where ε = 10−12 sets the reference-energy floor per output
+dimension. This corrected output NMSE measures the com-
+bined contribution of all query heads after WO, including
+heads that share a KV cache. It is the objective underlying
+both candidate selection and destination scoring.
+Keeping the value cache fixed does not remove value
+quantization from the objective. Its error remains in the out-
+put residual, so regrouping is evaluated by how corrected
+attention redistributes mass over the actual cached values.
+Neither the cached values nor the output projection is con-
+sidered by key MSE alone.
+3
+
+
+BF16 Prefill
+Correction-Aware Token Regrouping (CATR)
+Autoregressive Decoding
+Text inputs
+BF16 Prefill
+BF16 KV Cache
+K
+(a) Arrival-order K blocks
+with candidate swaps
+(b) Candidate
+scoring
+(c) Capacity-constrained
+assignment
+Visual
+Text
+Score by
+corrected
+output risk
+sampled queries,
+quantized V,
+BF16 output, WO
+Regrouped K blocks
+K Regrouping, V Preservation
+Quantized
+KV Cache
+K (regrouped)
+V (fixed)
+Decode query q t
+Jensen correction
+(corrected logits)
+Softmax
+Attention (over V)
+W O
+ŷ t
+Visual inputs
+a
+b
+c
+d
+Visual
+Text
+e
+f
+g
+h
+Tree color?
+Sky color?
+Building color?
+Tram color?
+qₜ Kᵀ
+V
+K
+Candidate Tokens
+Figure 2. CATR framework. BF16 prefill provides queries and reference KV states. Within each modality pool, (a) arrival-order K blocks
+define candidate swaps, (b) candidate scoring estimates their effect on corrected outputs, and (c) capacity-constrained assignment produces
+regrouped K blocks. Autoregressive decoding uses the fixed V cache and Jensen-corrected attention.
+4.2. Framework Overview
+Figure 2 shows the CATR pipeline:
+BF16 prefill,
+correction-aware token regrouping, and autoregressive de-
+coding.
+The regrouping stage follows panels (a)–(c):
+arrival-order K blocks with candidate swaps, candidate
+scoring, and capacity-constrained assignment. Scoring uses
+sampled queries, quantized values, BF16 reference outputs,
+and the output projection WO.
+BF16 prefill processes all prompt tokens except the final
+one, supplying queries and reference keys and values. From
+this N-token prefix, we retain the last n = min(16, N)
+queries. With u = ⌊n/4⌋, the first n −2u queries fit the
+grouping, while two sets of u queries are used only for di-
+agnostics (typically 8 + 4 + 4). For n < 4, CATR keeps
+the arrival-order layout. This input-specific search requires
+neither model training nor an offline calibration dataset.
+Each search uses the full causal context, including prior
+window updates and visible BF16 tails. Original token in-
+dices preserve the causal mask and key–value pairing. Sep-
+arate modality pools restrict token exchanges while atten-
+tion spans both modalities.
+4.3. Correction-Aware Token Regrouping
+(a) Arrival-order K blocks with candidate swaps.
+Within each modality pool, consecutive keys form blocks
+of G = 64 tokens. A search window contains M = 4
+blocks and reserves m = 4 candidate slots per block. Panel
+(b) scores and selects the movable tokens, while panel (c)
+jointly assigns them to the available slots. The remaining to-
+kens serve as anchors. We process each complete 256-token
+window once in arrival order, first within the text pool and
+then within the visual pool. Other blocks retain their arrival-
+order layout, while incomplete blocks containing fewer than
+64 tokens remain in BF16 within each pool.
+Figure 3 illustrates the reason for changing scale shar-
+ing before evaluating corrected attention. On the left, ex-
+changing tokens changes both blocks’ quantization grids.
+-----
+Scale sharing
+Correction and attention
+B1   Δ = 5  Z = 2
+B2   Δ = 5.67 Z = 2
+Arrival
+1
+B1   Δ = 2  Z = 0
+CATR
+Quantization
+step Δ
+B1: 5 → 2
+B2: 5.67 → 3
+BF16 
+→
+73%
+K-MSE
+CATR
+Keys
+6
+Before Jensen
+After Jensen
+Jensen 
+   Correction
+β = 0.09375
+β = 0.04167
+Pair attention
+73%
+Equal key MSE does not imply equal corrected output error
+7
+1
+7
+1
+5
+5
+-11
+-9
+-2
+-2
+-9
+-11
+-8
+-8
+6
+6
+B2   Δ = 3  
+Z = 4
+5
+7
+27%
+73%
+6
+6
+4
+6
+3.0
+3.0
+2.0
+3.0
+2.9
+2.9
+1.9
+2.9
+27%
+73%
+73%
+50%
+50%
+17
+1
+5
+-11
+-9
+-2
+-8
+6
+Visual Keys
+Key MSE
+0.0
+0.5
+1.0
+1.5
+2.0
+2.5
+Arrival
+2.33
+K-MSE
+0.75
+CATR
+0.75
+Output NMSE after Jensen
+Arrival
+K-MSE
+CATR
+0.00
+0.05
+0.10
+0.15
+0.20
+0.192
+0.177
+0.026
+Guides
+BF16 Prefill
+𝑐𝑖→𝑏
+Tram color?
+Figure 3. An INT2 example of scale sharing and corrected atten-
+tion. ∆denotes the quantization step, Z the integer zero-point, β
+the Jensen offset, and ci→b the correction-aware cost (Eq. (11)).
+On the right, two layouts with equal key MSE produce dif-
+ferent corrected output NMSE. For a fixed query, the shared
+Jensen offset preserves within-block logit differences and
+pairwise attention ratios, but cannot recover differences lost
+during key reconstruction. In this example, pair attention is
+normalized over keys 5 and 7, while output NMSE uses all
+eight keys. Logits are truncated to one decimal place.
+(b) Candidate scoring.
+An exhaustive search over block
+memberships is combinatorial. CATR instead scores can-
+didate placements using one sensitivity evaluation per win-
+dow and trial-dependent corrected-logit changes.
+To estimate output changes efficiently, we linearize
+Eq. (6) at the current cache Π0. Unless a partition or trial
+is specified, all quantities below are evaluated at Π0. The
+resulting first-order estimate of the loss change is
+∆L ≈
+X
+t∈T
+X
+h
+X
+i∈Vt
+g(h)
+ti ∆es(h)
+ti .
+(7)
+4
+
+
+The sensitivity g(h)
+ti
+= ∂L/∂es(h)
+ti
+propagates the output
+residual through the projection and softmax:
+u(h)
+t
+= 2
+ W(h)
+O
+⊤(byt −y⋆
+t )
+|T | DEt
+,
+g(h)
+ti
+= p(h)
+ti
+
+u(h)
+t
+, bv(h)
+i
+−o(h)
+t
+
+.
+(8)
+The centered value captures softmax competition across to-
+kens. We hold g fixed for all trials in a window and set it
+to zero at masked positions. The residual follows the BF16
+output-projection path, with casts treated as identities in this
+continuous approximation.
+We first select candidates by the corrected output risk
+shown in panel (b). With s(h)
+ti
+denoting the original BF16
+logit from Eq. (3), this risk is
+ri =
+X
+t∈T
+X
+h
+g(h)
+ti
+ es(h)
+ti −s(h)
+ti
+ .
+(9)
+The absolute value prevents contributions from different
+queries or heads from canceling during selection. A large
+risk marks a token with a large local effect, but does not
+prescribe whether or where it should move. The top m = 4
+keys in each current block B0
+b form Cb, with ties resolved by
+original token index. The remaining set Ab = B0
+b \ Cb con-
+tains 60 anchors. This yields 16 candidates in C = S
+b Cb,
+with one shared membership across KV heads. Risk deter-
+mines which keys can move, while the signed cost deter-
+mines their destinations. Keeping G −m anchors per block
+limits the search to mM movable tokens, while each place-
+ment cost still includes its effect on all destination anchors.
+For candidate i and destination b, we fit virtual quan-
+tizers to Ab and A+i
+b
+= Ab ∪{i}. Each trial recomputes
+the reconstructed keys and the Jensen offset in Eq. (4), us-
+ing the same rules as the final cache. For trial i →b, the
+corrected-logit shifts are
+∆es(h)
+ti
+= es(h)
+ti (A+i
+b ) −es(h)
+ti ,
+∆es(h)
+tj = es(h)
+tj (A+i
+b ) −es(h)
+tj (Ab),
+j ∈Ab.
+(10)
+The candidate is compared against its current cached logit,
+whereas anchors use their anchor-only logits. Weighting
+these shifts gives the correction-aware cost
+ci→b =
+X
+t∈T
+X
+h
+
+g(h)
+ti ∆es(h)
+ti +
+X
+j∈Ab
+g(h)
+tj ∆es(h)
+tj
+
+.
+(11)
+The two terms account for the candidate and destination
+anchors. The anchor-only baseline is common to all as-
+signments and cancels in their comparison.
+This signed
+first-order estimate is not an NMSE and omits interactions
+among simultaneous insertions.
+(c) Capacity-constrained assignment.
+The costs form a
+16 × 4 matrix. Let binary xib indicate whether candidate i
+is assigned to block b. The capacity constraints give
+min
+X
+X
+i∈C
+M
+X
+b=1
+ci→b xib
+s.t.
+M
+X
+b=1
+xib = 1,
+i ∈C,
+X
+i∈C
+xib = m,
+b = 1, . . . , M,
+xib ∈{0, 1},
+i ∈C, b = 1, . . . , M.
+(12)
+Each row of X chooses a destination, while each column
+fills the same number of vacated slots. These constraints co-
+ordinate candidate assignments, since independently choos-
+ing the cheapest block for each token could violate capac-
+ity. An exact augmenting-path solver minimizes this addi-
+tive objective, breaking ties by token index and block or-
+der. Original destinations remain feasible, with no reward
+or penalty for movement. The selected assignment X⋆de-
+fines the regrouped K blocks:
+Bnew
+b
+= Ab ∪{i ∈C : x⋆
+ib = 1},
+|Bnew
+b
+| = G. (13)
+Changed blocks are re-encoded with all G assigned keys,
+while unchanged blocks are reused. Each window receives
+one assignment round without an improvement gate. The
+final quantization grid includes interactions among assigned
+keys, so the actual nonlinear NMSE need not decrease at
+every update.
+4.4. Autoregressive Decoding
+The rightmost stage of Fig. 2 reads regrouped K and fixed
+V, respectively. Keys share per-channel scales across 64
+tokens, while each value token is quantized independently
+over its rotated channels. Packing 64 values together shares
+storage rather than quantization scales. Original token in-
+dices retain key–value correspondence and causal masking
+throughout autoregressive decoding.
+The final prompt token and generated tokens are ap-
+pended to the text pool. Pending KV states are quantized
+in arrival order when their buffers reach 64 tokens, without
+rerunning CATR. For each query, we apply the Jensen off-
+sets to quantized-key logits, then causal softmax, value ag-
+gregation, and the original output projection. BF16 keys re-
+ceive zero correction. The persistent KV footprint, includ-
+ing metadata and BF16 buffers, matches the arrival-order
+codec. Fitting queries and trials require temporary memory
+and conversion work.
+5
+
+
+Table 1. Comparison under method-specific configurations. Best and second-best results among quantized methods are highlighted in bold
+and underlined. BF16 and CATR rows are shaded gray and blue. The effective KV bitwidth of CATR is highlighted in red.
+Model
+Method
+AI2D↑
+DocVQA↑
+MMStar↑
+OCRBench↑
+ScienceQA↑
+Avg↑
+Effective Bitwidth↓
+Qwen3-VL-2B-Instruct
+BF16
+76.52
+91.81
+55.20
+84.60
+87.75
+79.18
+16.00
+KIVI
+70.92
+90.80
+52.67
+81.90
+82.50
+75.76
+4.20
+DKVQ
+74.71
+89.95
+53.40
+82.20
+83.24
+76.70
+3.89
+OScaR
+70.34
+90.38
+53.60
+81.70
+85.47
+76.30
+4.41
+AKVQ-VL
+71.44
+88.91
+52.93
+81.00
+83.79
+75.61
+3.88
+CATR (Ours)
+72.18
+91.00
+55.08
+83.50
+86.42
+77.64
+3.31
+Qwen3-VL-4B-Instruct
+BF16
+82.35
+94.70
+62.40
+87.50
+93.26
+84.04
+16.00
+KIVI
+81.99
+94.12
+60.87
+85.90
+92.46
+83.07
+4.20
+DKVQ
+81.83
+93.45
+61.00
+85.40
+92.22
+82.78
+3.89
+OScaR
+81.87
+94.25
+62.40
+87.00
+92.96
+83.70
+4.41
+AKVQ-VL
+81.70
+93.97
+62.67
+85.50
+92.56
+83.28
+3.85
+CATR (Ours)
+81.77
+94.59
+62.93
+86.10
+93.01
+83.68
+3.31
+InternVL3.5-4B
+BF16
+80.57
+91.48
+64.78
+83.40
+96.48
+83.34
+16.00
+KIVI
+80.08
+90.57
+62.53
+80.50
+97.47
+82.23
+3.52
+DKVQ
+80.12
+90.19
+62.93
+81.40
+97.37
+82.40
+3.40
+OScaR
+80.15
+90.78
+62.93
+81.70
+97.52
+82.62
+3.44
+AKVQ-VL
+80.38
+90.08
+62.13
+80.10
+97.32
+82.00
+3.37
+CATR (Ours)
+80.34
+90.22
+62.60
+80.00
+97.22
+82.08
+2.66
+Table 2. Comparison under a matched 2-bit configuration. BF16 is included as an unconstrained full-precision reference. Best and second-
+best results among quantized methods are highlighted in bold and underlined.
+Model
+Method
+KV Format
+AI2D↑
+DocVQA↑
+MMStar↑
+OCRBench↑
+ScienceQA↑
+Avg↑
+Qwen3-VL-2B-Instruct
+BF16
+BF16
+76.52
+91.81
+55.20
+84.60
+87.75
+79.18
+KIVI
+INT2
+70.08
+90.93
+52.40
+83.80
+81.76
+75.79
+DKVQ
+INT2
+71.92
+89.82
+51.40
+81.60
+80.71
+75.09
+OScaR
+INT2
+67.10
+90.56
+51.53
+78.20
+84.58
+74.39
+AKVQ-VL
+INT2
+70.79
+89.38
+52.20
+75.20
+84.09
+74.33
+CATR (Ours)
+INT2
+74.22
+90.21
+55.00
+82.40
+86.91
+77.75
+Qwen3-VL-4B-Instruct
+BF16
+BF16
+82.35
+94.70
+62.40
+87.50
+93.26
+84.04
+KIVI
+INT2
+81.74
+94.20
+60.60
+86.10
+92.56
+83.04
+DKVQ
+INT2
+80.80
+93.58
+59.00
+85.80
+91.42
+82.12
+OScaR
+INT2
+81.61
+94.33
+61.33
+84.90
+93.01
+83.04
+AKVQ-VL
+INT2
+81.67
+94.12
+61.60
+84.10
+92.86
+82.87
+CATR (Ours)
+INT2
+82.22
+94.37
+62.80
+85.00
+93.26
+83.53
+InternVL3.5-4B
+BF16
+BF16
+80.57
+91.48
+64.78
+83.40
+96.48
+83.34
+KIVI
+INT2
+80.08
+90.85
+64.01
+82.10
+96.53
+82.71
+DKVQ
+INT2
+80.57
+90.27
+63.03
+82.20
+96.28
+82.47
+OScaR
+INT2
+80.57
+90.90
+65.37
+81.70
+96.38
+82.98
+AKVQ-VL
+INT2
+80.38
+90.93
+64.61
+82.00
+96.33
+82.85
+CATR (Ours)
+INT2
+80.51
+91.03
+65.07
+82.20
+96.43
+83.05
+5. Experiments
+5.1. Experimental Setup
+Models and Benchmarks.
+We evaluate CATR on three
+vision-language models from two model families, including
+Qwen3-VL-2B-Instruct and Qwen3-VL-4B-Instruct [2], as
+well as InternVL3.5-4B [23]. These models span differ-
+ent parameter scales and architectural designs, allowing us
+to assess the generality of CATR across different VLM
+families and model sizes. To evaluate the effectiveness of
+CATR for quantized VLM inference, we conduct exper-
+iments on five widely used vision-language benchmarks,
+covering a range of visual understanding and reasoning ca-
+pabilities.
+Specifically, OCRBench [10] evaluates visual
+text recognition across diverse text-centric scenarios, while
+DocVQA [14] assesses document understanding through
+question answering over document images. AI2D [9] eval-
+uates diagram comprehension, while ScienceQA [13] as-
+sesses scientific reasoning involving visual and textual in-
+formation.
+MMStar [3] further evaluates general multi-
+modal understanding across diverse visual perception and
+reasoning tasks. Together, these benchmarks provide com-
+plementary evaluations of specialized visual understanding
+and general multimodal reasoning.
+6
+
+
+Baselines.
+We compare CATR against four representa-
+tive KV-cache quantization methods, including KIVI [11],
+DKVQ [5], OScaR [19], and AKVQ-VL [17], with BF16
+serving as the unquantized reference.
+We consider two
+complementary evaluation settings. First, we retain each
+baseline’s native quantization scheme and report both task
+performance and effective KV bitwidth to characterize the
+trade-off between accuracy and actual KV-cache storage
+overhead. Second, we evaluate all quantized methods un-
+der a matched 2-bit setting, using INT2 quantization and
+matching the number of BF16-retained tokens across meth-
+ods where applicable. The effective bitwidth accounts for
+quantized KV-cache entries, high-precision tokens, quanti-
+zation parameters, and other persistent metadata, providing
+a more comprehensive measure of actual KV-cache stor-
+age cost. Detailed implementation and evaluation config-
+urations are provided in the supplementary material.
+5.2. Main Results
+Accuracy and Storage under Method-Specific Configu-
+rations.
+CATR improves storage efficiency by regroup-
+ing existing K tokens within modality-specific pools, with-
+out increasing the number of KV entries or quantization
+blocks. It reassigns four candidate tokens within each 64-
+token block while keeping the remaining 60 fixed, preserv-
+ing block capacity and introducing no additional KV pay-
+load. The quantization bitwidth remains unchanged. Ta-
+ble 1 reports the results under method-specific configura-
+tions. On Qwen3-VL-2B-Instruct, CATR achieves 77.64%
+average accuracy, outperforming DKVQ by 0.94%. More
+importantly, it achieves the lowest effective KV bitwidth
+of 3.31 bits, reducing storage by 14.7% compared with
+AKVQ-VL at 3.88 bits. Compared with BF16, CATR in-
+curs only a 1.54% accuracy drop while reducing KV-cache
+storage by 79.3%, and achieves the best results among
+quantized methods on four of the five benchmarks.
+Comparison under a Matched 2-bit Configuration.
+Ta-
+ble 2 compares different methods under a matched INT2
+configuration, with the number of BF16 tokens retained at
+full precision aligned where applicable. CATR separates
+visual and textual K tokens and regroups them according
+to the attention output error after Jensen correction, allow-
+ing tokens that share quantization parameters to better pre-
+serve downstream attention outputs. This improves quanti-
+zation quality without increasing the nominal precision. On
+Qwen3-VL-2B-Instruct, CATR achieves an average score
+of 77.75%, outperforming the strongest quantized baseline,
+KIVI, by 1.96%. It achieves the best results among quan-
+tized methods on AI2D, MMStar, and ScienceQA, while
+KIVI performs better on DocVQA and OCRBench. Over-
+all, CATR achieves the highest average score among quan-
+tized methods and trails the BF16 reference by only 1.43%.
+Table 3.
+Comparison of token regrouping strategies.
+Jensen-
+corrected output NMSE is evaluated using diagnostic queries.
+Method
+Corrected Output NMSE↓Benchmark Score↑
+AI2D
+MMStar
+AI2D
+MMStar
+Arrival
+0.2736
+0.3100
+71.66
+54.30
+Random 0.2739
+0.3109
+72.05
+54.27
+K-MSE
+0.2738
+0.3102
+72.09
+54.49
+CATR
+0.2730
+0.3095
+72.18
+55.08
+5.3. Ablation Studies and Analysis
+Comparison of Token Regrouping Strategies.
+We com-
+pare four token regrouping strategies on Qwen3-VL-2B-
+Instruct to more directly examine the effect of different
+grouping criteria. Arrival preserves the original token or-
+der, while Random performs random regrouping over 256
+tokens. K-MSE selects four movable candidates from each
+64-token block and determines their assignments based on
+key reconstruction error. CATR uses the same candidate
+selection and block capacity as K-MSE, but determines
+assignments based on a first-order estimate of the cor-
+rected attention-layer output error. Specifically, its assign-
+ment cost accounts for quantization-induced logit residuals,
+Jensen correction, and the resulting effects on other mem-
+bers sharing the same quantization parameters. All strate-
+gies use the same quantization format and block capacity.
+Table 3 reports the benchmark scores and corrected out-
+put NMSE evaluated using independent diagnostic queries.
+CATR achieves the best benchmark performance and the
+lowest corrected output NMSE on both datasets. In con-
+trast, K-MSE does not reduce the corrected output NMSE
+compared with Arrival, indicating that minimizing key re-
+construction error alone does not necessarily improve the
+corrected attention output. These results support the use of
+correction-aware, output-sensitive regrouping that explic-
+itly accounts for shared-member effects.
+Effect of Modality Separation.
+We compare arrival-
+order grouping and CATR under mixed and modality-
+separated key pools in a 2 × 2 ablation on Qwen3-VL-2B-
+Instruct. All variants share 2-bit K/V quantizers with 64-
+token key blocks and per-token value quantization, identi-
+cal quantized and high-precision token sets, and equal cache
+storage, including metadata. Jensen correction remains en-
+abled during evaluation. Table 4 shows that modality sepa-
+ration improves Avg under both grouping rules, while re-
+grouping improves Avg only with separation.
+The gain
+from modality separation is larger with CATR than with
+arrival-order grouping, suggesting that the two components
+reinforce each other. These results suggest complementary
+roles for modality separation and regrouping.
+7
+
+
+Table 4. Ablation of modality separation and token regrouping.
+CATR combines modality-separated key groups with correction-
+aware regrouping.
+Configuration
+AI2D↑
+MMStar↑
+Avg↑
+Mixed Arrival
+71.02
+54.12
+62.57
+Separated Arrival
+71.66
+54.30
+62.98
+Mixed CATR
+71.21
+53.59
+62.40
+CATR
+72.18
+55.08
+63.63
+Table 5. Effect of correction-aware scoring and shared-member ef-
+fects. Jensen correction remains enabled during evaluation. Met-
+rics follow Table 4, and CATR reuses the configuration and results.
+Configuration
+AI2D↑
+MMStar↑
+Avg↑
+CATR
+72.18
+55.08
+63.63
+w/o Correction-Aware
+71.44
+54.21
+62.83
+w/o Shared-Member
+71.41
+54.44
+62.93
+Effect
+of
+Correction-Aware
+Scoring
+and
+Shared-
+Member Effects.
+We conduct this ablation on Qwen3-
+VL-2B-Instruct by separately removing correction-aware
+scoring and shared-member effects from CATR. The former
+ablation scores proposals using uncorrected logits, while
+the latter omits changes to other members of the destination
+group. Jensen correction remains enabled during the eval-
+uation, with all quantization, storage, and search settings
+fixed. Ablations reduce accuracy on both benchmarks, as
+shown in Table 5, supporting the inclusion of both terms in
+proposal scoring.
+5.4. Efficiency Evaluation
+KV Cache Storage.
+We compare mean KV-cache storage
+on Qwen3-VL-2B-Instruct, Qwen3-VL-4B-Instruct, and
+InternVL3.5-4B at decoding steps from 256 to 1,024. As
+shown in Fig. 4, CATR requires the least storage among all
+compared methods at every measured step across the three
+models. Its absolute storage savings over BF16 increase as
+decoding proceeds, while its advantage over the other low-
+bit quantizers persists throughout the evaluated range.
+Efficiency Analysis.
+We evaluate CATR on Qwen3-VL-
+2B-Instruct and Qwen3-VL-4B-Instruct using a single RTX
+A6000 GPU (48 GB) at batch size one. Baselines include
+BF16 fused SDPA, adapted OScaR CUDA kernels, and an
+optimized DKVQ reproduction. Using two image–text in-
+puts (445/326 tokens), we measure throughput at generated
+prefixes L ∈{16, 32, 64, 128}. We report the best of four
+warmed repetitions, selected at L = 128 and retained across
+prefixes. Timing includes cache maintenance and Jensen
+correction, excluding prefill, initial regrouping, the first-
+token interval, and graph capture.
+256 384 512 640 768 896 1024
+10
+20
+40
+80
+160
+Mean KV storage (MiB)
+Qwen3-VL-2B
+256 384 512 640 768 896 1024
+20
+40
+80
+160
+Qwen3-VL-4B
+256 384 512 640 768 896 1024
+40
+80
+160
+320
+InternVL3.5-4B
+Decoding step
+BF16
+KIVI
+DKVQ
+OScaR
+AKVQ-VL
+CATR (Ours)
+Figure 4.
+KV cache storage during decoding.
+Mean KV-
+cache storage in MiB on Qwen3-VL-2B-Instruct, Qwen3-VL-4B-
+Instruct, and InternVL3.5-4B. CATR requires the least storage
+among the compared methods at every measured decoding step.
+L=16
+L=32
+L=64
+L=128
+Qwen3-VL-2B-Instruct
+0
+20
+40
+60
+80
+Throughput (tokens/s)
+BF16
+OScaR
+DKVQ
+CATR
+55.7
+55.8
+55.9
+55.9
+49.8
+50.0
+39.9
+40.0
+58.3
+60.2
+60.3
+60.3
+1.17×
+1.20×
+1.51×
+1.51×
+L=16
+L=32
+L=64
+L=128
+Qwen3-VL-4B-Instruct
+0
+20
+40
+60
+Throughput (tokens/s)
+BF16
+OScaR
+DKVQ
+CATR
+44.7
+44.7
+44.9
+44.7
+34.2
+34.2
+28.1
+28.1
+45.7
+47.0
+46.9
+46.4
+1.34×
+1.37×
+1.67×
+1.65×
+Figure 5. Decoding throughput across generated prefix lengths. L
+denotes the generated prefix length. Gray backgrounds indicate
+BF16 throughput, and arrows show CATR/DKVQ speedups. Re-
+sults use batch size one and the best of four warmed repetitions.
+As shown in Fig. 5, CATR outperforms the evaluated
+quantized baselines across all prefixes, achieving up to
+1.67× and 1.08× speedups over DKVQ and OScaR, re-
+spectively. At L = 128, it reaches 60.3 tokens/s and 46.4
+tokens/s on the two models, remaining competitive with
+BF16. The throughput gains persist across different prefix
+lengths, indicating that CATR maintains efficient decoding
+as the generated sequence grows. These results demonstrate
+that CATR sustains high decoding throughput while using
+correction-aware token regrouping.
+6. Conclusion
+In this paper, we studied which tokens should share a scale
+in extremely low-bit KV cache quantization for VLMs.
+Since the Jensen bias correction is constant within a block,
+the error that remains after correction depends on block
+membership, which key reconstruction error alone does
+not capture.
+We therefore proposed CATR, which re-
+groups keys through bounded token exchanges among
+fixed-capacity blocks, guided by the attention-layer output
+error after correction. Requiring neither training nor cal-
+ibration data, it attains the lowest effective KV bitwidth
+among the compared methods with comparable or higher
+accuracy on five multimodal benchmarks.
+One limitation of this work is that our evaluation focuses
+on the 2-bit setting, where quantization error is largest and
+scale sharing matters most. The formulation itself does not
+depend on the bitwidth, but its benefit at higher bitwidths
+has yet to be examined. We leave higher-bit and mixed-
+precision settings to future work.
+8
+
+
+7. LLM Usage Statement
+We used OpenAI’s ChatGPT to assist with language polish-
+ing and minor refinements of author-written code. We re-
+viewed and verified AI-assisted modifications and take full
+responsibility for this work.
+References
+[1] Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L.
+Croci, Bo Li, Pashmina Cameron, Martin Jaggi, Dan Alis-
+tarh, Torsten Hoefler, and James Hensman. QuaRot: Outlier-
+Free 4-Bit Inference in Rotated LLMs. In Advances in Neu-
+ral Information Processing Systems, pages 100213–100240.
+Curran Associates, Inc., 2024.
+[2] Shuai Bai, Yuxuan Cai, Ruizhe Chen, Keqin Chen, Xionghui
+Chen, Zesen Cheng, Lianghao Deng, Wei Ding, Chang Gao,
+Chunjiang Ge, Wenbin Ge, Zhifang Guo, Qidong Huang,
+Jie Huang, Fei Huang, Binyuan Hui, Shutong Jiang, Zhao-
+hai Li, Mingsheng Li, Mei Li, Kaixin Li, Zicheng Lin, Jun-
+yang Lin, Xuejing Liu, Jiawei Liu, Chenglong Liu, Yang Liu,
+Dayiheng Liu, Shixuan Liu, Dunjie Lu, Ruilin Luo, Chenxu
+Lv, Rui Men, Lingchen Meng, Xuancheng Ren, Xingzhang
+Ren, Sibo Song, Yuchong Sun, Jun Tang, Jianhong Tu, Jian-
+qiang Wan, Peng Wang, Pengfei Wang, Qiuyue Wang, Yux-
+uan Wang, Tianbao Xie, Yiheng Xu, Haiyang Xu, Jin Xu,
+Zhibo Yang, Mingkun Yang, Jianxin Yang, An Yang, Bowen
+Yu, Fei Zhang, Hang Zhang, Xi Zhang, Bo Zheng, Humen
+Zhong, Jingren Zhou, Fan Zhou, Jing Zhou, Yuanzhi Zhu,
+and Ke Zhu. Qwen3-VL Technical Report. arXiv preprint
+arXiv:2511.21631, 2025.
+[3] Lin Chen, Jinsong Li, Xiaoyi Dong, Pan Zhang, Yuhang
+Zang, Zehui Chen, Haodong Duan, Jiaqi Wang, Yu Qiao,
+Dahua Lin, and Feng Zhao. Are We on the Right Way for
+Evaluating Large Vision-Language Models?
+In Advances
+in Neural Information Processing Systems, pages 27056–
+27087. Curran Associates, Inc., 2024.
+[4] Haojie Duanmu, Zhihang Yuan, Xiuhong Li, Jiangfei Duan,
+Xingcheng Zhang, and Dahua Lin. SKVQ: Sliding-window
+Key and Value Cache Quantization for Large Language
+Models. In Proceedings of the First Conference on Language
+Modeling, 2024.
+[5] Jiahao Fan and Chien-Ming Chen.
+Efficient Multimodal
+Large Language Model via Dynamic KV Cache Quantiza-
+tion. In Proceedings of the AAAI Conference on Artificial
+Intelligence, pages 20994–21001, 2026.
+[6] Insu Han, Zeliang Zhang, Zhiyuan Wang, Yifan Zhu, Su-
+san Liang, Jiani Liu, Haiting Lin, Mingjie Zhao, Chenliang
+Xu, Kun Wan, and Wentian Zhao. CalibQuant: 1-Bit KV
+Cache Quantization for Multimodal LLMs. arXiv preprint
+arXiv:2502.14882, 2025.
+[7] Coleman Hooper, Sehoon Kim, Hiva Mohammadzadeh,
+Michael W. Mahoney, Yakun Sophia Shao, Kurt Keutzer,
+and Amir Gholami. KVQuant: Towards 10 Million Con-
+text Length LLM Inference with KV Cache Quantization. In
+Advances in Neural Information Processing Systems, pages
+1270–1303. Curran Associates, Inc., 2024.
+[8] Zhen Huang, Ruizhe Yao, Danyi Liu, Xinrui Chen, Shuwei
+Li, Siru Zhong, Zijian Cao, Yushan Lai, Mingming Guo,
+Weijie Zheng, and Haohuan Fu. CompKV: Compensation-
+Aware KV Selection for Long-Context LLM Inference.
+arXiv preprint arXiv:2609.26300, 2026.
+[9] Aniruddha Kembhavi, Mike Salvato, Eric Kolve, Minjoon
+Seo, Hannaneh Hajishirzi, and Ali Farhadi. A Diagram Is
+Worth a Dozen Images. In European Conference on Com-
+puter Vision, pages 235–251, 2016.
+[10] Yuliang Liu, Zhang Li, Mingxin Huang, Biao Yang, Wenwen
+Yu, Chunyuan Li, Xu-Cheng Yin, Cheng-Lin Liu, Lianwen
+Jin, and Xiang Bai. OCRBench: on the hidden mystery of
+OCR in large multimodal models. Science China Informa-
+tion Sciences, 67(12):220102, 2024.
+[11] Zirui Liu, Jiayi Yuan, Hongye Jin, Shaochen Zhong,
+Zhaozhuo Xu, Vladimir Braverman, Beidi Chen, and Xia
+Hu. KIVI: A Tuning-Free Asymmetric 2bit Quantization for
+KV Cache. In Proceedings of the 41st International Con-
+ference on Machine Learning, pages 32332–32344. PMLR,
+2024.
+[12] Jiacheng Lu, Haoyi Zhu, Sipei Yi, Enze Xie, Cheng Zhuo,
+and Yu Li.
+NanoKV: High-Ratio KV Cache Compres-
+sion for Autoregressive Video Generation.
+arXiv preprint
+arXiv:2611.06377, 2026.
+[13] Pan Lu, Swaroop Mishra, Tony Xia, Liang Qiu, Kai-Wei
+Chang, Song-Chun Zhu, Oyvind Tafjord, Peter Clark, and
+Ashwin Kalyan. Learn to Explain: Multimodal Reasoning
+via Thought Chains for Science Question Answering.
+In
+Advances in Neural Information Processing Systems, pages
+2507–2521, 2022.
+[14] Minesh Mathew, Dimosthenis Karatzas, and C. V. Jawahar.
+DocVQA: A Dataset for VQA on Document Images. In Pro-
+ceedings of the IEEE/CVF Winter Conference on Applica-
+tions of Computer Vision, pages 2200–2209, 2021.
+[15] Hanzhang Shen, Haoran Wu, Yiren Zhao, and Robert
+Mullins. TriAxialKV: Toward Extreme Low-Precision KV-
+Cache Quantization for Agentic Inference Tasks.
+arXiv
+preprint arXiv:2605.17170, 2026.
+[16] Yi Su, Yuechi Zhou, Quantong Qiu, Juntao Li, Qingrong Xia,
+Ping Li, Xinyu Duan, Zhefeng Wang, and Min Zhang. Ac-
+curate KV Cache Quantization with Outlier Tokens Tracing.
+In Proceedings of the 63rd Annual Meeting of the Associ-
+ation for Computational Linguistics (Volume 1: Long Pa-
+pers), pages 12895–12915. Association for Computational
+Linguistics, 2025.
+[17] Zunhai Su, Wang Shen, Linge Li, Zhe Chen, Hanyu Wei,
+Huangqi Yu, and Kehong Yuan.
+AKVQ-VL: Attention-
+Aware KV Cache Adaptive 2-Bit Quantization for Vision-
+Language Models. In 2025 IEEE International Conference
+on Multimedia and Expo (ICME), pages 1–6, 2025.
+[18] Zunhai Su, Hanyu Wei, Zhe Chen, Wang Shen, Linge Li,
+Huangqi Yu, and Kehong Yuan. RotateKV: Accurate and
+Robust 2-Bit KV Cache Quantization for LLMs via Outlier-
+Aware Adaptive Rotations.
+In Proceedings of the Thirty-
+Fourth International Joint Conference on Artificial Intelli-
+gence, pages 6200–6208, 2025.
+[19] Zunhai Su, Rui Yang, Chao Zhang, Yaxiu Liu, Yifan Zhang,
+Wei Wu, Jing Xiong, Dayou Du, Xialie Zhuang, Yulei
+9
+
+
+Qian, Jianchao Tan, Yuchen Xie, Yik-Chung Wu, Hongxia
+Yang, and Ngai Wong. OScaR: The Occam’s Razor for Ex-
+treme KV Cache Quantization in LLMs and Beyond. arXiv
+preprint arXiv:2605.19660, 2026.
+[20] Keda Tao,
+Haoxuan You,
+Yang Sui,
+Can Qin,
+and
+Huan Wang.
+Plug-and-Play 1.x-Bit KV Cache Quantiza-
+tion for Video Large Language Models.
+arXiv preprint
+arXiv:2503.16257, 2025.
+[21] Wei Tao, Xiaoyang Qu, Peiqiang Wang, Guokuan Li,
+Jiguang Wan, Kai Lu, and Jianzong Wang. WindowQuant:
+Mixed-Precision KV Cache Quantization Based on Window-
+Level Similarity for VLMs Inference Optimization. ACM
+Transactions on Architecture and Code Optimization, 23(3):
+1–26, 2026.
+[22] Tuna Tuncer, Felix Becker, and Thomas Pfeil.
+Quan-
+tized Keys Steal Attention:
+Bias Correction for KV-
+Cache Compression in Video Diffusion.
+arXiv preprint
+arXiv:2605.26266, 2026.
+[23] Weiyun Wang, Zhangwei Gao, Lixin Gu, Hengjun Pu, Long
+Cui, Xingguang Wei, Zhaoyang Liu, Linglin Jing, Sheng-
+long Ye, Jie Shao, Zhaokai Wang, Zhe Chen, Hongjie Zhang,
+Ganlin Yang, Haomin Wang, Qi Wei, Jinhui Yin, Wen-
+hao Li, Erfei Cui, Guanzhou Chen, Zichen Ding, Changyao
+Tian, Zhenyu Wu, Jingjing Xie, Zehao Li, Bowen Yang,
+Yuchen Duan, Xuehui Wang, Zhi Hou, Haoran Hao, Tianyi
+Zhang, Songze Li, Xiangyu Zhao, Haodong Duan, Nianchen
+Deng, Bin Fu, Yinan He, Yi Wang, Conghui He, Botian
+Shi, Junjun He, Yingtong Xiong, Han Lv, Lijun Wu, Wenqi
+Shao, Kaipeng Zhang, Huipeng Deng, Biqing Qi, Jiaye Ge,
+Qipeng Guo, Wenwei Zhang, Songyang Zhang, Maosong
+Cao, Junyao Lin, Kexian Tang, Jianfei Gao, Haian Huang,
+Yuzhe Gu, Chengqi Lyu, Huanze Tang, Rui Wang, Hai-
+jun Lv, Wanli Ouyang, Limin Wang, Min Dou, Xizhou
+Zhu, Tong Lu, Dahua Lin, Jifeng Dai, Weijie Su, Bowen
+Zhou, Kai Chen, Yu Qiao, Wenhai Wang, and Gen Luo.
+InternVL3.5: Advancing Open-Source Multimodal Models
+in Versatility, Reasoning, and Efficiency.
+arXiv preprint
+arXiv:2508.18265, 2025.
+[24] Haocheng Xi, Shuo Yang, Yilong Zhao, Muyang Li, Han
+Cai, Xingyang Li, Yujun Lin, Zhuoyang Zhang, Jintao
+Zhang, Xiuyu Li, Zhiying Xu, Jun Wu, Chenfeng Xu, Ion
+Stoica, Song Han, and Kurt Keutzer. Quant VideoGen: Auto-
+Regressive Long Video Generation via 2-Bit KV-Cache
+Quantization.
+In Proceedings of the 43rd International
+Conference on Machine Learning, pages 138028–138040.
+PMLR, 2026.
+[25] Suho Yoo, Hyunjong Ok, Jongmin Choi, Jihoo Jung, and
+Joon Son Chung. OmniKVQuant: KV Cache Quantization
+for Omni-LLMs. arXiv preprint arXiv:2609.11582, 2026.
+[26] Amir Zandieh, Majid Daliri, Majid Hadian, and Vahab Mir-
+rokni. TurboQuant: Online Vector Quantization with Near-
+optimal Distortion Rate.
+In International Conference on
+Learning Representations, 2026.
+[27] Tianyi Zhang, Jonah Yi, Zhaozhuo Xu, and Anshumali Shri-
+vastava. KV Cache is 1 Bit Per Channel: Efficient Large
+Language Model Inference with Coupled Quantization. In
+Advances in Neural Information Processing Systems, pages
+3304–3331. Curran Associates, Inc., 2024.
+[28] Jiaqi Zhao, Xiaobin Hu, Bo Yin, Junpeng Jiang, Miao Zhang,
+and Shuicheng Yan. QuantWM: Temporally Consistent 2-
+Bit KV Cache Quantization for Video World Models. arXiv
+preprint arXiv:2609.26425, 2026.
+[29] Tianchen Zhao, Ke Hong, Xinhao Yang, Xuefeng Xiao,
+Huixia Li, Feng Ling, Ruiqi Xie, SiQi Chen, Hongyu Zhu,
+Yichong Zhang, and Yu Wang.
+PAROAttention: Pattern-
+Aware ReOrdering for Efficient Sparse and Quantized At-
+tention in Visual Generation Models. In Advances in Neu-
+ral Information Processing Systems, pages 140190–140217.
+Curran Associates, Inc., 2025.
+10
+
+
+Appendix
+A. Experimental Setup and Evaluation Details
+A.1. Rationale for the Two Comparisons
+CATR regroups keys within fixed-capacity blocks in each
+modality pool to reduce attention-layer output distortion af-
+ter Jensen correction. Tables 1 and 2 of the main paper
+evaluate the complete KV-cache methods under two set-
+tings. Table 1 reports benchmark scores and effective KV
+bitwidth under each method’s own configuration to char-
+acterize the trade-off between task performance and per-
+sistent cache storage. Table 2 compares benchmark scores
+at a common nominal INT2 precision, with BF16 retention
+aligned where the methods support comparable policies.
+Section 5.3 examines the effect of regrouping under a
+common quantization format and key-block capacity. Ta-
+ble 3 compares arrival-order grouping, random regrouping,
+K-MSE, and CATR on AI2D and MMStar. It reports task
+scores alongside Jensen-corrected output NMSE measured
+on prefill queries held out from fitting. K-MSE scores can-
+didate placements by key reconstruction error. CATR esti-
+mates how each placement changes the corrected attention-
+layer output, accounting for changes to both the candidate
+and the other keys in its destination block.
+A.2. Method-Specific Configurations
+Table 1 compares CATR, KIVI, DKVQ, OScaR, and
+AKVQ-VL on Qwen3-VL-2B-Instruct, Qwen3-VL-4B-
+Instruct, and InternVL3.5-4B, with BF16 as the unquan-
+tized reference. Each quantized method uses its own quan-
+tization granularity, BF16 retention policy, and cache rep-
+resentation. For example, KIVI uses 2-bit keys and values,
+a group size of 32, and a BF16 residual length of 128 to-
+kens in the Qwen3-VL runs. We report the five benchmark
+scores and their mean alongside the effective KV bitwidth
+for each configuration.
+For the main-paper rows, we account for persistent KV
+cache storage immediately before the first answer token is
+generated. For each example x included in the storage cal-
+culation, Bx denotes the accounted persistent cache size
+in bytes and Nx denotes the number of original key and
+value scalars represented by that cache. The effective KV
+bitwidth, in bits per original KV scalar, is
+beff = 8 P
+x Bx
+P
+x Nx
+.
+This aggregate weights each example by the number of KV
+scalars it represents.
+The byte count includes the quan-
+tized payload, retained BF16 entries, quantization param-
+eters, and persistent metadata.
+Workspaces used during
+cache conversion and decoding are transient.
+For InternVL3.5-4B in Table 1, the DKVQ entry is a
+lower bound derived from the encoded format, and the
+AKVQ-VL entry uses an estimate for packed-value storage.
+Table 6 extends the method-specific comparison to
+Qwen3-VL-8B-Instruct and Molmo-7B-O. The added rows
+use the effective KV bitwidths reported for their respective
+evaluation runs.
+A.3. Matched INT2 Configuration
+All quantized KV entries in Tables 2 and 7 use INT2. We
+align BF16 retention across methods where they support
+comparable retention policies.
+For InternVL3.5-4B, the
+quantized methods share a common budget for the recent
+BF16 buffer. The BF16 row serves as the unquantized ref-
+erence.
+As in Table 1, CATR scores candidate placements by
+their estimated effect on the attention-layer output after
+Jensen correction and solves a capacity-constrained assign-
+ment. On Qwen3-VL-2B-Instruct, CATR achieves a mean
+score of 77.75% across the five benchmarks, compared with
+75.79% for KIVI, the highest-scoring quantized baseline
+on this model. The reported means differ by 1.96 points.
+CATR scores higher on AI2D, MMStar, and ScienceQA,
+and KIVI scores higher on DocVQA and OCRBench.
+A.4. Evaluation Protocol
+Within each model-specific evaluation run, all methods use
+the same question IDs, image preprocessing, chat template,
+task prompts, greedy decoding settings, stopping rules, and
+scorer. CATR uses queries from the BF16 prefill of the cur-
+rent input to regroup cached keys before any answer token
+is generated.
+We evaluate 3,088 AI2D test questions, 5,349 DocVQA
+validation questions, 1,500 MMStar questions, 1,000 OCR-
+Bench questions, and 2,017 ScienceQA test questions with
+images. In the main-paper runs, generation is capped at 16
+new tokens per question for AI2D and ScienceQA, 32 for
+DocVQA, and 128 for MMStar and OCRBench.
+For AI2D and ScienceQA, we extract the predicted op-
+tion and score it by exact match. For OCRBench, we use
+the benchmark’s answer matcher to compute item-level ac-
+curacy. For DocVQA, we report ANLS.
+B. Derivation of CATR
+B.1. Quantization Noise and the Jensen Offset
+Consider a query head of dimension d. For a quantized key
+block B, let q′
+t = Rqt be the rotated query and let ei,c =
+[R(bki(B) −ki)]c be the reconstruction error of key i in
+rotated channel c. The rotation is orthogonal, so it preserves
+11
+
+
+the query–key dot product. Conditional on the query and
+the fitted quantization grid, we model the channel errors as
+independent uniforms on [−e∆B,c/2, e∆B,c/2]. A channel
+with zero effective step contributes zero. The logit error
+and its variance are then
+δti(B) = bsti(B) −sti =
+1
+√
+d
+d
+X
+c=1
+q′
+t,cei,c,
+Var[δti(B)] = 1
+d
+d
+X
+c=1
+(q′
+t,c)2 Var(ei,c)
+=
+1
+12d
+d
+X
+c=1
+(q′
+t,c)2 e∆2
+B,c.
+(B.1)
+Following Tuncer et al. [22], the exact offset under this
+noise model is the log moment-generating function evalu-
+ated at one. Independence factorizes the exponential mo-
+ment over channels. With ac = q′
+t,c e∆B,c/(2
+√
+d), integra-
+tion over the uniform error in channel c gives sinh(ac)/ac,
+whose value at zero is defined by continuity. Keeping the
+quadratic term gives the offset used in Eq. (4) of the main
+paper.
+βexact
+t,B
+= log E[exp(δti(B))] =
+d
+X
+c=1
+log sinh(ac)
+ac
+,
+log sinh(ac)
+ac
+= a2
+c
+6 + O(a4
+c),
+βt,B = 1
+2 Var[δti(B)] =
+1
+24d
+d
+X
+c=1
+(q′
+t,c)2 e∆2
+B,c.
+(B.2)
+Under the assumed model, subtracting the exact off-
+set restores the expected unnormalized attention weight to
+exp(sti). The normalized weights also depend on the ran-
+dom softmax denominator, so unbiased normalized atten-
+tion does not follow from this identity. For a fixed query and
+head, all visible keys in the same block receive the same de-
+ployed offset. The correction therefore preserves their rel-
+ative weights within the block while changing how much
+attention mass the block receives relative to other blocks.
+B.2. From Output NMSE to Logit Sensitivity
+Let z(h)
+ti
+denote the corrected logit for fitting query t, key
+position i, and query head h. The set Vt contains all causally
+visible positions across the text and visual pools, including
+visible BF16 tails. During key regrouping, the cached val-
+ues, the visibility sets, the output projection, and the BF16
+reference output y⋆
+t are fixed. Evaluating softmax, value ag-
+gregation, and the output projection in real arithmetic gives
+the smooth objective below. Here D is the projected output
+dimension, and ε sets a floor on the reference energy.
+p(h)
+ti
+=
+exp z(h)
+ti
+P
+j∈Vt exp z(h)
+tj
+,
+i ∈Vt,
+o(h)
+t
+=
+X
+i∈Vt
+p(h)
+ti bv(h)
+i
+,
+yt =
+X
+h
+W(h)
+O o(h)
+t
++ bO,
+Et = max
+∥y⋆
+t ∥2
+2
+D
+, ε
+
+,
+L(z) =
+1
+|T |
+X
+t∈T
+∥yt −y⋆
+t ∥2
+2
+DEt
+.
+(B.3)
+Write et
+=
+yt −y⋆
+t .
+Since Et is fixed, differ-
+entiation through the output projection yields u(h)
+t
+=
+2(W(h)
+O )⊤et/(|T |DEt). Applying the softmax Jacobian
+then gives the derivative with respect to a visible corrected
+logit.
+∂p(h)
+tj
+∂z(h)
+ti
+= p(h)
+tj
+ 1[j = i] −p(h)
+ti
+
+,
+∂o(h)
+t
+∂z(h)
+ti
+=
+X
+j∈Vt
+bv(h)
+j
+∂p(h)
+tj
+∂z(h)
+ti
+= p(h)
+ti
+ bv(h)
+i
+−o(h)
+t
+
+,
+∂L
+∂z(h)
+ti
+= p(h)
+ti
+
+u(h)
+t
+, bv(h)
+i
+−o(h)
+t
+
+.
+(B.4)
+The centered value bv(h)
+i
+−o(h)
+t
+captures the competition
+induced by softmax. Increasing one logit shifts the head
+output from its current weighted average toward the corre-
+sponding value. The projected residual determines whether
+that shift brings the output closer to the BF16 reference to
+first order.
+The implementation computes the projected residual
+through the BF16 forward path and treats casts as identity
+maps when evaluating the sensitivity. This gives g in Eq. (8)
+of the main paper, with zero sensitivity at masked positions.
+Let z0 denote the current corrected logits on the visible en-
+tries. A Taylor expansion of the smooth objective about z0
+gives
+L(z0 + ∆z) −L(z0)
+=
+
+∇L(z0), ∆z
+
++ O(∥∆z∥2
+2).
+(B.5)
+CATR uses g in place of the analytic gradient and holds
+it fixed across placement trials within a window. For candi-
+date selection, Eq. (9) of the main paper ranks each key by
+P
+t,h |g(h)
+ti (z0,(h)
+ti
+−s(h)
+ti )|, where s(h)
+ti
+is the corresponding
+BF16 logit. Taking the absolute value before summation
+prevents strong effects with opposite signs from canceling
+12
+
+
+across queries or heads. The top m keys in each block be-
+come candidates.
+During placement, the products retain
+their signs so that the cost reflects whether a trial is esti-
+mated to increase or decrease the loss.
+B.3. Anchor Baselines and Insertion Costs
+In a fixed window, let Ab be the anchors of block b, C the
+union of its blocks’ candidate sets, and Ib(X) the candi-
+dates assigned to b by assignment X. For j ∈B, write
+zj(B) for the vector of finite corrected logits obtained by
+fitting the key quantizer on B, before applying the causal
+mask. Let z0
+j be the corresponding vector in the current
+cache. Define Fj(a) = P
+t,h g(h)
+tj a(h)
+tj , so masked entries
+contribute zero. The first-order score of the jointly repacked
+window is
+B′
+b = Ab ∪Ib(X),
+Sg(X) =
+M
+X
+b=1
+X
+j∈B′
+b
+Fj
+ zj(B′
+b) −z0
+j
+
+.
+(B.6)
+The candidate and the anchors have different compari-
+son points. For a candidate, we compare its corrected logit
+after insertion with its corrected logit in the current cache.
+For the destination anchors, we compare the fits with and
+without the inserted candidates. This comparison captures
+the effect of changing the quantization parameters shared by
+the destination block. Adding and subtracting the anchor-
+only logit in each anchor term of (B.6) gives the following
+exact decomposition of Sg.
+Φb(I) =
+X
+i∈I
+Fi
+ zi(Ab ∪I) −z0
+i
+
++
+X
+j∈Ab
+Fj
+ zj(Ab ∪I) −zj(Ab)
+
+,
+Sg(X) = C0 +
+M
+X
+b=1
+Φb(Ib(X)),
+C0 =
+M
+X
+b=1
+X
+j∈Ab
+Fj
+ zj(Ab) −z0
+j
+
+.
+(B.7)
+The anchor sets and their anchor-only fits are fixed dur-
+ing assignment, so C0 is common to every feasible X.
+CATR evaluates each candidate insertion separately and
+sets ci→b = Φb({i}). Both virtual fits use the same quan-
+tization and correction rules as the packed cache. For an
+anchor present in both fits, the corrected-logit change is the
+change in the reconstructed query–key dot product divided
+by
+√
+d, minus the change in the Jensen offset.
+Summing the single-insertion costs yields an additive as-
+signment objective J. When several candidates enter the
+same block, they can jointly change its shared grid and off-
+set. The interaction term Rint measures the difference be-
+tween evaluating those candidates together and summing
+their individual effects.
+J(X) =
+M
+X
+b=1
+X
+i∈Ib(X)
+ci→b,
+Rint(X) =
+M
+X
+b=1
+
+Φb(Ib(X)) −
+X
+i∈Ib(X)
+Φb({i})
+
+,
+Sg(X) = C0 + J(X) + Rint(X).
+(B.8)
+When m = 1, each block receives one candidate and
+Rint vanishes. With multiple candidates per block, CATR
+minimizes J to select the assignment and then refits each
+changed block using all its assigned keys. Equation (B.8)
+makes explicit which part of the joint first-order score is
+omitted during the search.
+B.4. Capacity-Constrained Assignment
+A window contains M blocks of G keys. Each block con-
+tributes m movable candidates and keeps G −m anchors.
+Let xib = 1 indicate that candidate i is assigned to block b.
+Each candidate must be assigned once, and each block must
+receive exactly m candidates. The resulting problem is
+min
+X
+X
+i∈C
+M
+X
+b=1
+ci→bxib
+subject to
+M
+X
+b=1
+xib = 1
+(i ∈C),
+X
+i∈C
+xib = m
+(1 ≤b ≤M),
+xib ∈{0, 1}.
+(B.9)
+This is a minimum-cost flow problem. Each candidate
+supplies one unit of flow, the candidate-to-block edges carry
+costs ci→b, and each block has capacity m. The solver pro-
+cesses candidates in original token order. To add the next
+candidate, it finds a minimum-cost path to a free slot, al-
+lowing previously assigned candidates to move. Moving an
+assigned candidate i from b to b′ incurs an incremental cost
+of ci→b′ −ci→b.
+Suppose that the current assignment is optimal for the
+first k candidates. Any feasible assignment of those candi-
+dates and the next one differs from it by an augmenting path
+and possibly residual cycles. A negative-cost cycle among
+the previously assigned candidates would contradict the op-
+timality of the current assignment. The cheapest augment-
+ing path therefore gives an optimal assignment for the first
+k + 1 candidates. Starting from the empty assignment and
+repeating this step minimizes J over all candidates.
+Returning every candidate to its original block is fea-
+sible. If X0 denotes this assignment, the solver therefore
+guarantees J(X⋆) ≤J(X0). The actual repacked output
+13
+
+
+can also be affected by the interaction term in (B.8), higher-
+order changes in attention, and finite-precision evaluation.
+The implementation records the resulting NMSE for diag-
+nostics and applies the assignment without an NMSE im-
+provement test.
+C. CATR Pseudocode
+C.1. Prefix Cache Conversion
+Algorithm 1 operates independently in each attention layer
+on the N prompt tokens before the final prompt token. Each
+modality pool starts with arrival-order key blocks of G to-
+kens. A search window spans M complete blocks, each of
+which contributes m candidates for reassignment. Within
+each pool, we scan windows in arrival order. Section 4.3 of
+the main paper uses G = 64, M = 4, and m = 4.
+We retain the last n = min(16, N) prefill queries in
+chronological order. At each window, the fitting queries
+attend to the current cache over the full causal context, in-
+cluding visible entries from both modalities, BF16 tails, and
+blocks updated in earlier windows.
+The window sensitivities g and candidate risks r follow
+Eqs. 8 and 9 of the main paper. Every trial in a window
+uses the same sensitivities. The cost weights the candidate’s
+corrected-logit shift relative to the current cache and the an-
+chors’ shifts relative to their anchor-only fit. The assign-
+ment is shared across KV heads. It assigns each candidate
+once, fills m slots per block, and allows candidates to return
+to their original blocks.
+Complete key blocks outside the searched windows re-
+tain their arrival-order membership.
+Incomplete tails re-
+main in BF16. Values are packed in arrival order with fixed
+quantization grids during regrouping. The value channel-
+group size governs scale sharing within a token. The pack-
+ing length specifies how many value tokens are stored to-
+gether. Both caches retain the original token indices for
+causal masking and key–value pairing.
+C.2. Jensen-Corrected Decoding
+Decoding begins with the final prompt token and reuses the
+regrouped prefix. In Algorithm 2, B(i) denotes the physi-
+cal block of the quantized key at original position i. Query
+heads sharing a KV head read the same entries. Each head
+h uses its own query to compute the second-order Jensen
+offset β(h)
+t,B(i) from Eq. 4 of the main paper.
+Algorithm 1. Prefix cache conversion
+Input
+BF16 prefix K, V , the n sampled prefill queries, original
+token indices and modalities, output projection WO,
+and G, M, m
+Output Converted key and value caches
+1. Initialize the text and visual caches in arrival order
+2. Quantize full blocks and keep incomplete tails in BF16
+3. if n < 4 or neither pool has a complete window, return the
+initialized caches
+4. Set u ←⌊n/4⌋and use the first n −2u queries as the fitting
+set T
+5. Reserve the next two groups of u queries for diagnostics
+6. Compute BF16 reference outputs for all n queries from the
+original prefix
+7. for each complete window, text before visual, do
+8.
+Evaluate corrected attention for T on the current cache
+9.
+Compute the sensitivities g and risks r
+10.
+In each current block B0
+b, select the m highest-risk keys
+as Cb, breaking ties by original index
+11.
+Set Ab ←B0
+b \ Cb for each b and C ←S
+b Cb
+12.
+for each destination block b do
+13.
+Fit on Ab and compute the Jensen offsets
+14.
+for each candidate i ∈C do
+15.
+Fit on Ab ∪{i} and recompute the Jensen offsets
+16.
+ci→b ←Φb({i}) via (B.7)
+17.
+end for
+18.
+end for
+19.
+Solve (B.9) for X⋆
+20.
+Apply X⋆and re-encode each changed block in the cache
+by fitting on all G assigned keys
+21.
+Record post-update NMSE on the diagnostic queries
+22. end for
+23. return regrouped K and arrival-order V caches
+Algorithm 2. Jensen-corrected decode step
+Input
+Query, key, and value states qt, kt, vt at original position
+t, the layer cache, and output projection WO
+Output Projected attention output and updated layer cache
+1. Append kt, vt to the text buffers with index t
+2. Quantize newly completed blocks in arrival order
+3. for each query head h do
+4.
+Compute scaled logits at causally visible positions
+5.
+Subtract the offset in (B.2) for quantized keys and use
+zero for BF16 keys
+6.
+Apply one softmax over visible positions in both pools
+7.
+Aggregate values by original token index
+8. end for
+9. Apply WO to the combined head outputs
+10. return the projected output and updated layer cache
+14
+
+
+D. Generalization Across Model Families and
+Scales
+We extend the Qwen3-VL comparison to 8B parameters
+to assess generalization within a model family. We also
+add Molmo-7B-O, extending the evaluation to a third fam-
+ily alongside Qwen3-VL and InternVL3.5. The method-
+specific comparison covers five models from 2B to 8B pa-
+rameters. The matched INT2 comparison covers four mod-
+els from 2B to 7B parameters, including Molmo-7B-O.
+For each Molmo-7B-O comparison, all methods are
+evaluated on the same 12,954 examples, and MMStar scores
+are macro-averaged over 18 categories.
+Avg is the un-
+weighted mean of the five benchmark scores on a 0–100
+scale.
+D.1. Accuracy and Storage under Method-Specific Con-
+figurations
+Table 6 shows that CATR achieves the lowest effective KV
+bitwidth on all five models while achieving average scores
+comparable to or higher than those of the strongest quan-
+tized baselines.
+CATR uses prefill queries to guide key
+regrouping within fixed-capacity visual and textual blocks.
+By choosing which keys share a quantization scale based on
+their effect on the attention output after Jensen correction,
+CATR preserves downstream accuracy with a compact KV
+cache.
+On Qwen3-VL-8B-Instruct, CATR achieves the highest
+average score among the quantized methods at 84.82, com-
+pared with 84.62 for OScaR and 84.59 for KIVI. CATR uses
+3.31 effective KV bits per scalar, reducing KV-cache stor-
+age by 11.5% relative to KIVI at 3.74 bits. On Molmo-
+7B-O, CATR scores 69.09% and uses approximately 39.6%
+fewer effective KV bits per scalar than OScaR, which scores
+68.98%.
+These results validate that CATR’s accuracy–
+storage trade-off generalizes across the evaluated model
+families and parameter scales.
+D.2. Comparison at Nominal INT2 Precision
+Table 7 compares methods using INT2 quantized K/V pay-
+loads. Total persistent cache storage additionally depends
+on quantization metadata, retained high-precision entries,
+and method-specific auxiliary state. This comparison there-
+fore matches nominal payload precision; byte-identical total
+cache footprints have not been verified.
+Under this setting, CATR achieves the highest average
+score among quantized methods for every evaluated model.
+CATR determines which keys share quantization scales by
+estimating the attention-layer output error after Jensen cor-
+rection. Its assignment cost accounts for how changes to
+the shared scales affect both the candidate key and the keys
+already in the destination block.
+CATR improves the average score by up to 2.59% rela-
+tive to the strongest quantized baseline. On Molmo-7B-O,
+CATR achieves 69.30%, compared with 69.26% for KIVI
+and 69.31% for BF16, approaching the unquantized refer-
+ence. These results show favorable benchmark performance
+across the evaluated model families and parameter scales
+under nominal INT2 quantization.
+D.3. Correction-Aware Regrouping
+CATR uses the current input’s prefill queries to score can-
+didate key placements by their estimated effect on the
+attention-layer output error after Jensen correction. Each
+placement can change the scales shared by a block, so the
+score accounts for the resulting effects on the candidate
+and the existing keys in its destination block. CATR uses
+these scores to assign keys to fixed-capacity blocks within
+each modality. On Qwen3-VL-2B-Instruct, the ablations in
+Sec. 5.3 of the main paper show that this design lowers cor-
+rected attention-output error under a common cache layout
+and that both scoring components contribute to benchmark
+accuracy. The expanded comparisons validate CATR’s de-
+sign across three model families and the evaluated parame-
+ter scales, showing that grouping keys according to their ef-
+fect on corrected attention outputs can preserve downstream
+accuracy in low-bit KV caches.
+D.4. Token Regrouping Across Model Sizes
+We extend the token regrouping comparison in the main pa-
+per to Qwen3-VL-4B-Instruct and include the Qwen3-VL-
+2B-Instruct results for comparison. Within each model, all
+four strategies use the same quantization format and block
+capacity. Arrival preserves the original token order, and
+Random regroups keys at random within 256-token win-
+dows. K-MSE and CATR use the same selection of four
+movable keys per 64-token block. K-MSE scores place-
+ments by key reconstruction error. CATR uses a first-order
+estimate of the attention-layer output error after Jensen cor-
+rection and accounts for the effects on existing keys that
+share the destination block’s quantization parameters.
+Table 8 shows that CATR achieves the lowest corrected
+output NMSE on AI2D and MMStar at both model sizes.
+On Qwen3-VL-4B-Instruct, CATR lowers NMSE relative
+to Arrival by 2.0% on AI2D and 2.2% on MMStar. CATR
+also achieves the highest scores on both benchmarks at 2B
+and the highest MMStar score at 4B, improving it from
+62.67 to 62.93 relative to Arrival. The 4B AI2D scores are
+close across the four strategies.
+K-MSE yields higher corrected output NMSE than Ar-
+rival on both benchmarks at both model sizes. The results
+support choosing which keys share quantization parameters
+by their effect on the attention output after Jensen correc-
+tion. The consistent NMSE reductions and MMStar gains
+show that CATR’s correction-aware regrouping remains ef-
+fective from 2B to 4B within the Qwen3-VL family.
+15
+
+
+Table 6. Comparison under method-specific configurations. Bold and underlining mark the best and second-best results among quantized
+methods. BF16 and CATR rows are shaded gray and blue, with CATR’s effective KV bitwidth in red.
+Model
+Method
+AI2D↑
+DocVQA↑
+MMStar↑
+OCRBench↑
+ScienceQA↑
+Avg↑
+Effective Bitwidth↓
+Qwen3-VL-2B-Instruct
+BF16
+76.52
+91.81
+55.20
+84.60
+87.75
+79.18
+16.00
+KIVI
+70.92
+90.80
+52.67
+81.90
+82.50
+75.76
+4.20
+DKVQ
+74.71
+89.95
+53.40
+82.20
+83.24
+76.70
+3.89
+OScaR
+70.34
+90.38
+53.60
+81.70
+85.47
+76.30
+4.41
+AKVQ-VL
+71.44
+88.91
+52.93
+81.00
+83.79
+75.61
+3.88
+CATR (Ours)
+72.18
+91.00
+55.08
+83.50
+86.42
+77.64
+3.31
+Qwen3-VL-4B-Instruct
+BF16
+82.35
+94.70
+62.40
+87.50
+93.26
+84.04
+16.00
+KIVI
+81.99
+94.12
+60.87
+85.90
+92.46
+83.07
+4.20
+DKVQ
+81.83
+93.45
+61.00
+85.40
+92.22
+82.78
+3.89
+OScaR
+81.87
+94.25
+62.40
+87.00
+92.96
+83.70
+4.41
+AKVQ-VL
+81.70
+93.97
+62.67
+85.50
+92.56
+83.28
+3.85
+CATR (Ours)
+81.77
+94.59
+62.93
+86.10
+93.01
+83.68
+3.31
+Qwen3-VL-8B-Instruct
+BF16
+83.97
+95.13
+64.73
+87.70
+94.30
+85.17
+16.00
+KIVI
+83.65
+94.88
+63.20
+86.90
+94.35
+84.59
+3.74
+DKVQ
+83.81
+94.94
+63.73
+86.00
+94.50
+84.60
+3.89
+OScaR
+83.74
+95.36
+63.73
+86.20
+94.05
+84.62
+3.97
+AKVQ-VL
+83.84
+94.87
+64.13
+85.90
+94.15
+84.58
+3.87
+CATR (Ours)
+83.65
+95.09
+64.60
+87.20
+93.55
+84.82
+3.31
+InternVL3.5-4B
+BF16
+80.57
+91.48
+64.78
+83.40
+96.48
+83.34
+16.00
+KIVI
+80.08
+90.57
+62.53
+80.50
+97.47
+82.23
+3.52
+DKVQ
+80.12
+90.19
+62.93
+81.40
+97.37
+82.40
+3.40
+OScaR
+80.15
+90.78
+62.93
+81.70
+97.52
+82.62
+3.44
+AKVQ-VL
+80.38
+90.08
+62.13
+80.10
+97.32
+82.00
+3.37
+CATR (Ours)
+80.34
+90.22
+62.60
+80.00
+97.22
+82.08
+2.66
+Molmo-7B-O
+BF16
+74.68
+66.13
+46.37
+67.00
+92.36
+69.31
+16.00
+KIVI
+74.35
+66.08
+45.78
+67.20
+92.02
+69.09
+3.98
+DKVQ
+74.48
+67.20
+46.06
+65.50
+91.18
+68.88
+5.74
+OScaR
+74.22
+65.69
+46.24
+66.20
+92.56
+68.98
+4.87
+AKVQ-VL
+74.00
+65.28
+47.78
+65.90
+92.81
+69.15
+4.00
+CATR (Ours)
+74.06
+65.66
+47.56
+65.50
+92.66
+69.09
+2.94
+D.5. Number of Movable Keys per Block
+On Qwen3-VL-2B-Instruct, we select 2, 4, or 8 keys per
+64-token block as candidates for regrouping within a fixed
+256-token search window. We evaluate all three settings on
+the same 2,017 ScienceQA image questions and 1,500 MM-
+Star questions, keeping the KV cache format and decoding
+settings fixed within each benchmark (Table 9).
+On ScienceQA, using four movable keys per block yields
+86.42% accuracy, with absolute gains of 0.35% and 0.45%
+over the settings with two and eight keys, respectively. The
+same configuration also leads on MMStar with 55.08%
+macro accuracy, an absolute gain of approximately 0.11%
+over each alternative.
+16
+
+
+Table 7. Comparison under a matched INT2 configuration. BF16 serves as the full-precision reference. Bold and underlining mark the
+best and second-best scores among quantized methods.
+Model
+Method
+KV Format
+AI2D↑
+DocVQA↑
+MMStar↑
+OCRBench↑
+ScienceQA↑
+Avg↑
+Qwen3-VL-2B-Instruct
+BF16
+BF16
+76.52
+91.81
+55.20
+84.60
+87.75
+79.18
+KIVI
+INT2
+70.08
+90.93
+52.40
+83.80
+81.76
+75.79
+DKVQ
+INT2
+71.92
+89.82
+51.40
+81.60
+80.71
+75.09
+OScaR
+INT2
+67.10
+90.56
+51.53
+78.20
+84.58
+74.39
+AKVQ-VL
+INT2
+70.79
+89.38
+52.20
+75.20
+84.09
+74.33
+CATR (Ours)
+INT2
+74.22
+90.21
+55.00
+82.40
+86.91
+77.75
+Qwen3-VL-4B-Instruct
+BF16
+BF16
+82.35
+94.70
+62.40
+87.50
+93.26
+84.04
+KIVI
+INT2
+81.74
+94.20
+60.60
+86.10
+92.56
+83.04
+DKVQ
+INT2
+80.80
+93.58
+59.00
+85.80
+91.42
+82.12
+OScaR
+INT2
+81.61
+94.33
+61.33
+84.90
+93.01
+83.04
+AKVQ-VL
+INT2
+81.67
+94.12
+61.60
+84.10
+92.86
+82.87
+CATR (Ours)
+INT2
+82.22
+94.37
+62.80
+85.00
+93.26
+83.53
+InternVL3.5-4B
+BF16
+BF16
+80.57
+91.48
+64.78
+83.40
+96.48
+83.34
+KIVI
+INT2
+80.08
+90.85
+64.01
+82.10
+96.53
+82.71
+DKVQ
+INT2
+80.57
+90.27
+63.03
+82.20
+96.28
+82.47
+OScaR
+INT2
+80.57
+90.90
+65.37
+81.70
+96.38
+82.98
+AKVQ-VL
+INT2
+80.38
+90.93
+64.61
+82.00
+96.33
+82.85
+CATR (Ours)
+INT2
+80.51
+91.03
+65.07
+82.20
+96.43
+83.05
+Molmo-7B-O
+BF16
+BF16
+74.68
+66.13
+46.37
+67.00
+92.36
+69.31
+KIVI
+INT2
+74.16
+66.17
+47.48
+66.80
+91.67
+69.26
+DKVQ
+INT2
+73.83
+66.94
+46.44
+65.70
+90.18
+68.62
+OScaR
+INT2
+74.61
+65.63
+46.44
+66.80
+92.22
+69.14
+AKVQ-VL
+INT2
+73.93
+65.28
+48.30
+66.50
+92.02
+69.21
+CATR (Ours)
+INT2
+74.38
+65.38
+48.21
+65.90
+92.61
+69.30
+Table 8. Comparison of token regrouping strategies at two model sizes. Jensen-corrected output NMSE is evaluated on held-out diagnostic
+queries.
+Method
+Qwen3-VL-2B-Instruct
+Qwen3-VL-4B-Instruct
+Corrected Output NMSE↓
+Benchmark Score↑
+Corrected Output NMSE↓
+Benchmark Score↑
+AI2D
+MMStar
+AI2D
+MMStar
+AI2D
+MMStar
+AI2D
+MMStar
+Arrival
+0.2736
+0.3100
+71.66
+54.30
+0.2213
+0.2396
+81.48
+62.67
+Random
+0.2739
+0.3109
+72.05
+54.27
+0.2258
+0.2450
+81.35
+62.53
+K-MSE
+0.2738
+0.3102
+72.09
+54.49
+0.2228
+0.2420
+81.51
+62.87
+CATR
+0.2730
+0.3095
+72.18
+55.08
+0.2168
+0.2343
+81.77
+62.93
+Table 9. Effect of the number of movable keys per block on ScienceQA accuracy and MMStar macro accuracy. MMStar scores are
+averaged across 18 categories. Bold indicates the highest CATR score in each column.
+Setting
+ScienceQA (%)↑
+MMStar (%)↑
+BF16
+87.75
+55.20
+CATR (2)
+86.07
+54.97
+CATR (4)
+86.42
+55.08
+CATR (8)
+85.97
+54.97
+17
+
+
+E. Visualizing Post-Correction Attention Out-
+put Error
+We compare arrival-order key blocks and CATR using the
+same INT2 format, value cache, and Jensen correction rule.
+In each key block, tokens share a quantization step size for
+each key channel. Changing block membership therefore
+changes the quantization grid used to reconstruct the keys
+in that block. The new step sizes also change the Jensen
+offset, which depends on the query and the squared step
+sizes of the block.
+For a given query head and query position, the same off-
+set is subtracted from all quantized-key logits in a block.
+This subtraction preserves the relative logits of the recon-
+structed keys within the block and can change the attention
+mass assigned to the block. Regrouping can affect both
+quantities.
+It changes the individual reconstructed logits
+through the new quantization grid and changes the block-
+wide offset applied to those logits. After softmax, these
+changes determine how the same cached values contribute
+to the projected attention output. CATR thus scores a can-
+didate placement using its estimated effect on the corrected
+output, accounting for changes to the candidate and to the
+other keys that share its destination grid.
+For query t and output channel c, we visualize the ab-
+solute error normalized by the RMS of the BF16 reference
+output,
+et,c =
+byt,c −y⋆
+t,c
+
+RMS(y⋆
+t ) .
+Here byt is the projected attention-layer output after Jensen
+correction, and y⋆
+t is the corresponding BF16 reference.
+Figure 6 shows where this error concentrates. Vertical
+streaks identify output channels with high error across mul-
+tiple queries, and horizontal bands identify queries whose
+errors extend across many channels. The peak profiles lo-
+calize the largest channel-wise errors, and the per-query
+NMSE bars summarize the residual across all output chan-
+nels. The held-out queries come from the same prefill se-
+quence and are reserved for evaluating the fitted grouping.
+In the examples shown, CATR attenuates prominent streaks
+and bands, with improvements visible on both fitting and
+held-out queries.
+The paired surfaces in Fig. 7 make the height and ex-
+tent of the largest error peaks easier to see. The prominent
+peaks under arrival-order grouping become lower after re-
+grouping, and some query-dependent error remains visible.
+These views complement the aggregate NMSE in Table 3 of
+the main paper by showing which queries and output chan-
+nels contribute to the change.
+0.0
+1.5
+Peak
+Arrival
+0
+512
+1024
+1536
+2048
+Output channel
+0
+4
+8
+12
+15
+Query
+CATR
+0
+512
+1024
+1536
+2048
+Output channel
+0
+0.015
+NMSE
+fit
+held-out
+Arrival
+CATR
+0.0
+0.8
+1.6
+Qwen3-VL-2B, Layer 5
+0.0
+0.6
+Peak
+Arrival
+0
+640
+1280
+1920
+2560
+Output channel
+0
+4
+8
+12
+15
+Query
+CATR
+0
+640
+1280
+1920
+2560
+Output channel
+0
+0.025
+NMSE
+fit
+held-out
+Arrival
+CATR
+0.0
+0.4
+0.8
+Qwen3-VL-4B, Layer 5
+0.0
+0.8
+Peak
+Arrival
+0
+640
+1280
+1920
+2560
+Output channel
+0
+4
+8
+12
+15
+Query
+CATR
+0
+640
+1280
+1920
+2560
+Output channel
+0
+0.02
+NMSE
+fit
+held-out
+Arrival
+CATR
+0.0
+0.5
+1.0
+InternVL3.5-4B, Layer 22
+Figure 6.
+Post-correction output error across channels and
+queries. Each row compares Arrival with CATR for one model
+and layer using a shared color scale.
+The profiles above the
+heatmaps show peak error by output channel, and the bars on
+the right show per-query NMSE. The dashed line separates fitting
+queries from held-out diagnostic queries.
+0
+512
+1024
+1536
+2048
+Channel
+4
+8
+12
+15
+Query
+0
+512
+1024
+1536
+2048
+Channel
+4
+8
+12
+15
+Query
+0.5
+1
+1.5
+2
+Arrival
+CATR
+Qwen3-VL-2B Output Error
+AI2D #1454, Layer 5
+Correction-Aware
+Token Regrouping
+Output Distortion↓
+0
+640
+1280
+1920
+2560
+Channel
+4
+8
+12
+15
+Query
+0
+640
+1280
+1920
+2560
+Channel
+4
+8
+12
+15
+Query
+0.25
+0.5
+0.75
+Arrival
+CATR
+Qwen3-VL-4B Output Error
+AI2D #1460, Layer 5
+Correction-Aware
+Token Regrouping
+Output Distortion↓
+0
+640
+1280
+1920
+2560
+Channel
+4
+8
+12
+15
+Query
+0
+640
+1280
+1920
+2560
+Channel
+4
+8
+12
+15
+Query
+0.4
+0.8
+1.2
+Arrival
+CATR
+InternVL3.5-4B Output Error
+DocVQA #507, Layer 22
+Correction-Aware
+Token Regrouping
+Output Distortion↓
+Figure 7. Surface views of post-correction output error. The
+rows show Qwen3-VL-2B, Qwen3-VL-4B, and InternVL3.5-4B
+from top to bottom. Surface height represents the normalized ab-
+solute error et,c for each query and output channel. Arrival is on
+the left and CATR is on the right, with a common vertical scale
+within each pair.
+18
+
+
+F. Qualitative Examples
+Figures 8–10 show five selected examples from the runs
+summarized in Table 1 of the main paper. All methods re-
+ceive the same image and prompt and use greedy decod-
+ing. We reproduce the evaluation outputs, group identical
+responses where appropriate, and mark omissions with el-
+lipses.
+In Example 1, the answer requires counting six top-level
+entries among subentries and subtotals. The quantized base-
+lines return counts of four or five. Example 2 requires bind-
+ing row 13 to its label. KIVI combines text from rows 13
+and 14, and the other three baselines return the label from
+row 14. CATR matches the correct BF16 answers in both
+cases. The same need to identify the requested relationship
+arises in Example 4. All four baselines choose a decrease in
+snakes, which the diagram links to mice as prey. CATR and
+BF16 choose an increase in plants, following the feeding
+relationship shown for the rabbit.
+In Example 3, DKVQ identifies the denominator of 50%
+and AKVQ-VL identifies the numerator of 16%. All four
+baselines reach the 128-token limit while explaining their
+reasoning, before giving the ratio. CATR returns the exact
+ratio of 0.32 directly, as requested. BF16 gives the numer-
+ically inexact value of 0.325. Example 5 requires selecting
+the bars for grades 8 through 10 before taking their mean.
+CATR explicitly uses 26%, 31%, and 34% and reports the
+rounded mean of 30.33%. BF16 and the four quantized
+baselines report 28.33%.
+The table, chart, and diagram examples depend on se-
+lecting specific evidence from the cached prompt. Chang-
+ing which keys share a block can change both their recon-
+struction and the block’s Jensen offset. These changes af-
+fect how attention weights the cached values for a given
+query. CATR therefore uses prefill queries from the cur-
+rent input to score candidate key exchanges by the estimated
+change in projected attention-output error relative to BF16
+after Jensen correction. Each score accounts for how refit-
+ting the destination block affects both the moved key and
+the keys already in that block. Reducing this distortion can
+help preserve distinctions among nearby rows, bars, and di-
+agram links.
+Table 3 tests this explanation with the quantization for-
+mat and block capacity held fixed. CATR achieves lower
+corrected-output NMSE on held-out queries than arrival-
+order and K-MSE grouping on both benchmarks. Table 5
+shows that using uncorrected logits for scoring or omitting
+the effects on existing block members lowers both bench-
+mark scores, with Jensen correction applied during evalua-
+tion in all variants.
+19
+
+
+Example 1. Qwen3-VL-2B-Instruct, DocVQA (table counting)
+Question: How many points are there in section II of the
+second table?
+(Ground truth: 6)
+BF16 Response: 6 ✓
+KIVI Response: 5 ✗
+DKVQ Response: 5 ✗
+OScaR Response: 4 ✗
+AKVQ-VL Response: 5 ✗
+Error type: Miscount of the numbered items.
+CATR (Ours) Response: 6 ✓
+Example 2. Qwen3-VL-2B-Instruct, DocVQA (table lookup)
+Question: What is the ‘Related Party Transactions Summary’ numbered 13?
+(Ground truth: Donation)
+BF16 Response: Donation ✓
+KIVI Response: Donation to Employees’ Benefit Plans ✗
+Error type: Merges rows 13 and 14.
+DKVQ Response: 14. Contribution to Employees’ Benefit Plans ✗
+OScaR / AKVQ-VL Response: Contribution to Employees’ Benefit Plans ✗
+Error type: Reads row 14 instead of row 13.
+CATR (Ours) Response: Donation ✓
+Figure 8. Qualitative examples on Qwen3-VL-2B, DocVQA. The image (cropped to the region holding the answer) and the question are
+identical for all methods; responses are copied from the Table 1 runs, with identical responses grouped. In both cases, all four quantized
+baselines answer incorrectly while CATR keeps the BF16 answer.
+20
+
+
+Example 3. Qwen3-VL-2B-Instruct, OCRBench (chart question answering)
+Question: What’s the ratio of least value of light brown graph and leftmost value of dark brown
+graph? Answer directly and concisely with only the answer, without any explanation.
+(Ground
+truth: 0.32)
+BF16 Response: 0.325 ✓
+Numerically inexact. The exact ratio is 16/50 = 0.32.
+KIVI Response: To find the ratio of the least value of the light brown graph to the leftmost value of
+the dark brown graph, let’s analyze the data from the chart. 1. Identify the values: The light brown
+graph represents the percentage of registered voters who believe “Things will be pretty much the
+same regardless of who is elected.” . . . 2. Find the values: The leftmost value of the dark brown
+graph (the first data point) is [cut at the 128-token limit] ✗
+DKVQ Response: Of course, let’s break down the information from the chart to find the ratio. 1.
+Identify the values on the chart: . . . 2. Find the values: The leftmost value of the dark brown graph
+is at the year 2000, which is 50% [cut at the 128-token limit] ✗
+OScaR Response: To find the ratio of the least value of the light brown graph to the leftmost value
+of the dark brown graph, we need to identify the values of the two lines on the graph. 1. Identify the
+light brown graph: . . . The values for this line are: 2000: 44, 2004: 29, 2008: 32, 2012: 34, 20 [cut
+at the 128-token limit] ✗
+AKVQ-VL Response: Based on the line chart provided, we can determine the ratio of the least
+value of the light brown graph to the leftmost value of the dark brown graph by following these
+steps: 1. Identify the values: . . . 2. Identify the least value of the light brown graph: The light
+brown graph has a value of 16% at the year 20 [cut at the 128-token limit] ✗
+Error type: Begins an explanation and gives no answer within the token limit.
+CATR (Ours) Response: 0.32 ✓
+Figure 9. Qualitative example on Qwen3-VL-2B, OCRBench. The official OCRBench scorer marks the BF16 response as correct
+because the reference string 0.32 is a substring of 0.325. CATR returns the exact ratio directly, as requested. All four quantized
+baselines start a step-by-step explanation and reach the 128-token limit before giving a ratio.
+21
+
+
+Example 4. Qwen3-VL-4B-Instruct, AI2D (food web)
+Question: From the above food web diagram, which change will increase in rabbit number?
+A. increase in snake
+B. increase in plants
+C. decrease in snakes
+D. decrease in plants
+BF16 Response: B. increase in plants ✓
+KIVI / DKVQ / OScaR / AKVQ-VL Response: C. decrease in snakes ✗
+Error type: Wrong option; in this food web, the snake preys on the mouse, not on the rabbit.
+CATR (Ours) Response: B. increase in plants ✓
+Example 5. InternVL3.5-4B, OCRBench (chart question answering)
+Question: What’s the average percentage of girls through grade 8 to 10
+that report being fat? Answer directly and concisely with only the answer,
+without any explanation.
+(Ground truth: 30.33)
+BF16 / KIVI / DKVQ / OScaR / AKVQ-VL Response: The average per-
+centage of girls through grade 8 to 10 that report being fat is 28.33%. ✗
+Error type: Wrong value; the bars for girls in grades 8, 9 and 10 read 26%,
+31% and 34%.
+CATR (Ours) Response: The average percentage of girls through grade 8
+to 10 that report being fat is (26% + 31% + 34%) / 3 = 30.33%. ✓
+Figure 10. Qualitative examples on Qwen3-VL-4B and InternVL3.5-4B. Same protocol as Fig. 8. In Example 5, the BF16 model also
+answers incorrectly and only CATR reads the three bars correctly. All examples in Figs. 8–10 are selected for illustration.
+22

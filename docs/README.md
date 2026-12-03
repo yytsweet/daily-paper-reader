@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-02</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-03</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 23 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 19 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>11</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-02 19:54:32 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-03 19:00:31 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,9 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今天共筛出23篇论文（精读11篇、速读12篇），重点查看视觉-语言-动作模型在机器人任务中的适配与泛化能力。</p>
-<p>最值得看的是两篇9.0分精读：MIKU用检索增强的流引导实现免训练适配，SpikeFlowVLA把逻辑门控脉冲流匹配引入VLA建模；速读论文则关注VLA向移动机器人导航的泛化，以及用“方向引导”释放通用策略的隐藏技能。</p>
-<p>普通读者可先看这两篇高分精读的图示与实验设置，再结合速读论文中的导航泛化结论，判断这些方法能否用于自己关注的机器人场景。</p>
+<p>2026-12-03 日报共筛选 19 篇论文（精读 7 篇、速读 12 篇），重点聚焦无人机视觉-语言-动作导航与 KV 缓存量化。最值得看的是两项同获 9.0 分的精读工作：AeroVLA+ 以极简端到端框架实现无人机机载部署，Local Affine Quantization 则从共享区间到预测误差优化 KV 缓存量化。普通读者可先读这两篇精读摘要，再按兴趣浏览 KitchenVLM、Sight 等速读论文。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -80,12 +78,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">11 篇</strong>
+    <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="MIKU: Training-Free Adaptation of Vision-Language-Action Models via Retrieval-Augmented Flow Steering">MIKU: Training-Free Adaptation of Vision-Language-Action Models via Retrieval-Augmented Flow Steering</span></li><li><span class="dpr-home-dashboard-paper-title" title="SpikeFlowVLA: Vision-Language-Action Modeling with Logic-Gated Spiking Flow Matching">SpikeFlowVLA: Vision-Language-Action Modeling with Logic-Gated Spiking Flow Matching</span></li><li><span class="dpr-home-dashboard-paper-title" title="AlignVLA: Action and Progress Alignment for Robust Vision-Language-Action Models">AlignVLA: Action and Progress Alignment for Robust Vision-Language-Action Models</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="AeroVLA+: A Minimalist End-to-End Vision-Language-Action Framework for UAV Navigation with Onboard Deployment">AeroVLA+: A Minimalist End-to-End Vision-Language-Action Framework for UAV Navigation with Onboard Deployment</span></li><li><span class="dpr-home-dashboard-paper-title" title="Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error">Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error</span></li><li><span class="dpr-home-dashboard-paper-title" title="AeroChrono: A Geometry-Guided Temporal Vision-Language-Action Model for Fine-Grained UAV Flight">AeroChrono: A Geometry-Guided Temporal Vision-Language-Action Model for Fine-Grained UAV Flight</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>7</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>4</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>4</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>3</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -96,9 +94,9 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Do Vision-Language-Action Foundation Models Generalize to Mobile Robot Navigation?">Do Vision-Language-Action Foundation Models Generalize to Mobile Robot Navigation?</span></li><li><span class="dpr-home-dashboard-paper-title" title="Unlocking Hidden Skills of Generalist Robot Policies by Steering Them in the Right Direction">Unlocking Hidden Skills of Generalist Robot Policies by Steering Them in the Right Direction</span></li><li><span class="dpr-home-dashboard-paper-title" title="GenVLA: Execution-Conditioned Parameter Generation for Vision-Language-Action Policies">GenVLA: Execution-Conditioned Parameter Generation for Vision-Language-Action Policies</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="KitchenVLM: Vision-Language Corrections for Robotic Execution of Human Tasks">KitchenVLM: Vision-Language Corrections for Robotic Execution of Human Tasks</span></li><li><span class="dpr-home-dashboard-paper-title" title="Sight: Anchoring Execution Intent in Robotic Policies">Sight: Anchoring Execution Intent in Robotic Policies</span></li><li><span class="dpr-home-dashboard-paper-title" title="SimVLA 2.0: Instruction-Conditioned Control without Language Pretraining">SimVLA 2.0: Instruction-Conditioned Control without Language Pretraining</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>11</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>12</strong></span></div>
 </section>
 </div>
 

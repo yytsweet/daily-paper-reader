@@ -1,0 +1,999 @@
+Parameter-Efficient Multi-Task Reinforcement Learning
+for Vision-Language-Action Models
+Xueyang Guo1,2, Yihan Zhou1,2, Jiayu Qu2,3, Hongrui Zhu4,
+Mingcong Li3, Xu Yang1, Jiale Chen5, Yilin Mo1,2
+1Tsinghua University
+2Dexteleop
+3Beijing Institute of Technology
+4Zhejiang University
+5The Chinese University of Hong Kong
+Abstract
+Reinforcement learning (RL) post-training improves vision-language-action (VLA) models from
+environment feedback, yet updating the entire multimodal model is costly. Freezing the backbone and
+training compact adapters reduces this overhead, but how adapter design governs VLA post-training
+remains poorly understood. We study parameter-efficient multi-task RL post-training for VLA models
+under matched experimental conditions. Apparent performance gaps across adapter parameterizations
+stem primarily from the per-update policy step size they induce rather than from adapter capacity: a
+fixed learning rate produces markedly different policy steps across structures, and this mapping drifts
+upward during training. Mechanistic analysis shows that sampling noise dominates single-step gradients,
+so parameterization mainly sets how a learning rate maps to a policy step, whereas across steps only a
+small shared signal accumulates, enabling a compact adapter aligned with the principal input directions of
+the pretrained weights to reach comparable success. Building on this diagnosis, we present PE-RL, which
+pairs online closed-loop step-size regulation toward a plateau target with zero-residual principal-direction
+initialization of a single low-rank adapter. Across distinct VLA architectures, RL algorithms, and multi-
+task manipulation benchmarks, PE-RL matches full-parameter RL while updating less than 0.5% of the
+parameters.
+1
+Introduction
+Vision-language-action (VLA) models unify visual observation, language instruction, and action generation
+within a single generalist policy, transferring pretrained vision-language representations to robot control [2,
+3, 16, 35]. Supervised fine-tuning (SFT) provides initial competence across manipulation tasks, yet policy
+performance remains bounded by demonstration coverage. Online reinforcement learning (RL) post-training
+improves pretrained policies further from their own rollouts [4, 7, 23, 29, 31], but updating the full multimodal
+model in every iteration incurs substantial gradient, optimizer-state, and checkpoint overhead. Parameter-
+efficient fine-tuning freezes the backbone and updates compact residuals [8], raising a central question: when
+post-training a VLA policy across dozens of manipulation tasks simultaneously, does restricting updates to a
+tiny adapter limit the performance reachable by multi-task RL?
+Low-rank adaptation, spectral initialization, and conditional multi-expert routing have been studied
+mainly under supervised fine-tuning [5, 11, 20, 34]. In RL, recent work shows that low-rank adapters
+can match full fine-tuning on language reasoning under per-configuration learning-rate sweeps [26] and
+benefit from geometry-preserving orthonormal initialization [32, 33], while in robotics low-rank RL has
+targeted sequential task acquisition [9] or separate single-task policy libraries [18]. Starting from a pretrained
+VLA policy, however, how adapter rank, initialization, multi-expert composition, and routing govern joint
+multi-task RL post-training, and why gaps arise under shared schedules or relative to full-parameter RL,
+remain open.
+1
+arXiv:2611.39685v1  [cs.LG]  29 Nov 2026
+
+
+⋯
+task distribution  T 
+ 
+∼ν
+VLA policy πθ0,ϕ
+Action head
+ϕ
+VLM backbone
+ϕ
+image
+inst. ℓT
+state
+ot, ℓT
+at chunk
+On-policy RL update  →  ϕ only
+reward Rt
+frozen θ0
+trainable ϕ
+(a) Multi-task on-policy RL
+Zero-residual spectral initialization
+Weight
+matrix
+Left singular
+vectors
+Singular
+values
+Right singular
+vectors
+W0 = u1 u2
+ud
+⋯
+U
+σ1
+σ2
+σd
+Σ  dropped
+v1
+T
+vr
+T
+vd
+T
+top r
+init
+A0 = V1:r
+T
+orthonormal  ℝr×n
+B0 = 0
+0 0 0 0
+zero start  ℝm×r
+Forward pass
+Closed-loop policy-step control
+W0
+B
+A
+h
+Frozen
+Single LoRA
+s = α/r = 1
++
+y(h) = W0h + sBAh
+Policy step  δt
+E[r − 1 − log r]
+r = πϕ/πold
+Response gain  at
+δt ≈ exp(at) · ηt
+γ
+Target step  δ*
+plateau band
+Adapter LR  ηt+1
+(δ* / exp at)1/γ
+scale ηt+1
+(b) PE-RL: SVD-Zero adapter & closed-loop step control
+1
+2
+5
+10
+20
+50
+Number of tail tasks
+0
+20
+40
+60
+80
+Mean success (%)
+76.0
+74.0
+PE-RL
+Full RL
+(c) MetaWorld MT50 tail-task performance
+1
+2
+5
+10
+20
+50
+90
+Number of tail tasks
+50
+60
+70
+80
+90
+100
+Mean success (%)
+96.4
+96.0
+PE-RL
+Full RL
+(d) LIBERO-90 tail-task performance
+Full RL
+PE-RL
+LIBERO-90
+0
+2
+4
+6
+8
+Parameters (B)
+7,541 M
+13.8 M (0.18%)
+(e) Trainable parameters
+Figure 1: Overview of PE-RL. (a) Joint multi-task on-policy RL freezes the SFT backbone θ0 and updates only
+compact adapter parameters ϕ across tasks T ∼ν. (b) At each adapted projection W0, SVD-Zero sets A0 = V ⊤
+1:r from
+the leading right singular vectors of W0 and B0 = 0 to preserve the initial SFT policy, while a closed-loop controller
+tracks step sensitivity at online to hold the realized KL step δt at a plateau target δ∗. (c), (d) Mean success over the n
+weakest tasks up to the full suite on MetaWorld MT50 and LIBERO-90. (e) Trainable parameter count on LIBERO-90.
+We compare adapter parameterizations against full-parameter updates in multi-task RL post-training
+of VLA policies under matched conditions, as summarized in Figure 1. Performance differences across
+adapter structures come primarily from the per-update policy step size they induce rather than from structural
+capacity: a shared learning rate yields markedly different policy steps across parameterizations, and the
+learning-rate-to-step sensitivity drifts upward throughout training. Probing the optimization dynamics
+reveals a noise-dominated, signal-limited regime. Within each iteration, sampling noise dominates policy
+gradients and coordinate-wise optimizer normalization equalizes step magnitudes across coordinates, turning
+parameterization into an exchange rate between learning rate and policy step size while penalizing oversized
+steps via diffusive drift. Across iterations, zero-mean sampling noise cancels while a small task-shared signal
+accumulates; once mixed-precision rounding truncation in full-parameter RL is removed, behavioral gains
+likewise reside in the linear projections, and a compact adapter aligned with their principal input directions
+co-adapts across layers to comparable success.
+Guided by this diagnosis, we consolidate a minimalist recipe, PE-RL, which regulates the learning rate
+online to hold the per-update KL step within a stable plateau band and pairs it with principal-orthonormal
+zero-residual initialization [33] of a single compact adapter, as shown in Figure 1. Selecting one target
+step from SFT per benchmark replaces separate searches over adapter structures, ranks, or learning rates,
+allowing PE-RL to match full-parameter RL across distinct VLA architectures, RL algorithms, and multi-task
+manipulation benchmarks while updating a tiny fraction of the parameters. Our contributions are threefold:
+• We show that in joint multi-task RL post-training of VLA policies, apparent performance gaps across
+adapter ranks, multi-expert routers, and full-parameter updates stem primarily from the per-update KL
+2
+
+
+shift of the policy rather than adapter capacity: a shared learning rate induces disparate, upward-drifting
+KL steps across structures, and all parameterizations collapse onto a shared performance plateau once
+KL steps are matched.
+• We explain why a compact principal-direction adapter on linear projections matches full-parameter
+RL: within each update, optimizer normalization of noise-dominated gradients equalizes per-parameter
+steps so adapter structure mainly rescales how learning rate maps to policy shift, whereas across
+updates noise cancels and task-shared signal accumulates. Moreover, once mixed-precision rounding
+no longer truncates small weight updates, full-parameter RL likewise concentrates its behavioral gains
+in the linear projections rather than modulation layers.
+• We distill this diagnosis into PE-RL, a minimalist recipe pairing online closed-loop KL step regulation
+with principal-orthonormal zero-residual initialization of a single low-rank adapter to match full-
+parameter RL across distinct policy architectures, RL algorithms, and multi-task benchmarks while
+updating under 0.5% of the parameters and transferring a single target step across parameterizations.
+2
+Related Work
+Vision-language-action models and RL post-training.
+Pretrained VLA models such as RT-2, OpenVLA,
+OpenVLA-OFT, π0, and π0.5 transfer vision-language representations to robot control through SFT [2, 3,
+15, 16, 35], with multi-expert supervised adaptation explored in VLA-GSE [11]. Online RL post-training
+frameworks including iRe-VLA, πRL, RLinf-VLA, π∗
+0.6, and Qwen-VLA improve manipulation policies
+further through environment interaction [4, 7, 23, 29, 31], typically updating full backbones or action
+experts, whereas prior low-rank robot RL studies focus on continual task sequences [9] or per-task policy
+libraries [18]. We examine joint multi-task RL post-training of a single generalist VLA policy and show that
+adapter parameterizations govern performance primarily through the per-update policy step size.
+Low-rank parameterization, initialization, and expert routing.
+Supervised adaptation has motivated low-
+rank residuals [8], principal-component initialization in PiSSA [20], rank-stabilized scaling in rsLoRA [14],
+and shared-plus-routed expert architectures [5, 6, 21, 34]. Under RL, Schulman and Thinking Machines Lab
+[26] attribute low-rank sufficiency under tuned static learning rates to sparse O(1)-bit episodic feedback,
+RLPO and GeoRA preserve initial policy geometry via orthonormal low-rank initialization for language-
+model reasoning [32, 33], and Oh et al. [22] audit singular spectra of full-parameter VLA RL checkpoints
+post hoc. Our analysis shows that in multi-task VLA RL, apparent multi-expert routing gains at fixed
+learning rates come from implicit step-size damping, upward curvature drift breaks static rate calibration, and
+mixed-precision storage rounding dictates where full-parameter RL concentrates its updates.
+Trust-region methods and step-size regulation.
+Natural policy gradients define parameterization-invariant
+steps in distribution space [1, 12, 13], TRPO and PPO constrain per-update divergence via trust regions,
+clipped ratios, or KL penalties [27, 28], and robot RL frameworks such as RSL-RL [25] adapt the learning
+rate of a fixed Gaussian policy toward a target KL. In parameter-efficient multi-task RL, we show that the
+learning-rate-to-step mapping spans orders of magnitude across adapter structures and drifts upward over
+training; regulating the realized KL step online aligns disparate parameterizations on a shared plateau without
+per-structure hyperparameter tuning.
+3
+
+
+10−6
+10−5
+10−4
+Learning rate η at δ=δ *
+Full RL
+LoRA (r=64, SVD)
+GSE (r=64)
+PE-RL adapter
+1×
+11×
+29×
+65×
+0.5×
+1×
+1.5×
+2.5×
+Normalized policy step δ/δ *
+−9
+−6
+−3
+0
+3
+Late Mean vs. Full RL (pp)
+plateau
+excessive step
+open-loop
+0
+50
+100
+150
+Training step
+1×
+2×
+3×
+Gain exp(at −a0)
+1.2×
+3.1×
+3.2×
+2.6×
+(a) Learning rate for the same step
+(b) Success against normalized step
+(c) Open-loop sensitivity drift
+Full RL
+LoRA (r=64)
+GSE (r=64)
+PE-RL adapter
+Paired SFT sweep
+Figure 2: Shared step-size scale and open-loop sensitivity drift on MetaWorld MT50. (a) Applied learning rate η
+needed to induce δ∗= 0.0028 under SVD-Zero adapters, spanning 65× relative to Full RL. (b) Late Mean difference
+relative to Full RL across normalized step size δ/δ∗, with open diamonds showing the 30-step paired SFT sweep relative
+to 1 × δ∗and 95% confidence intervals: all four parameterizations collapse onto one curve with a flat plateau over
+0.5–1.5 × δ∗. (c) Under open-loop cosine schedules, unit-rate sensitivity gain exp(at −a0) drifts upward by 1.2–3.2×,
+pushing the one-shot calibrated PE-RL adapter past the plateau.
+3
+Step-Size Diagnosis in Multi-Task RL
+Before introducing our method, we formalize multi-task RL post-training of VLA policies and examine why
+adapter ranks and multi-expert routers behave so differently under standard fixed learning-rate schedules.
+3.1
+Problem Setup and Per-Update Policy Step
+Consider a task set T with sampling distribution ν, where each task T ∈T provides a language instruction
+ℓT . At decision step t, a VLA policy πθ0,ϕ(at | ot, ℓT ) maps visual observation ot and instruction ℓT to
+an action chunk at and receives task reward. Starting from SFT weights θ0, parameter-efficient multi-task
+on-policy RL freezes θ0 and updates only adapter parameters ϕ inserted into the set P of linear projections
+across attention query, key, value, and output layers and MLP gate, up, and down layers, maximizing expected
+return across T ∼ν via PPO or GRPO.
+At iteration t, let πold denote the behavior policy before the update and πϕ the updated policy, with
+probability ratio r = πϕ(a | o)/πold(a | o). We quantify the per-update policy step size δt using the standard
+low-variance estimator of KL(πold ∥πϕ) adopted in PPO implementations [10, 24]:
+δt = E(o,a)∼πold[ r −1 −log r ] ,
+(1)
+averaged across all micro-batches of iteration t. For nearby policies, this non-negative estimator has O(δt)
+per-sample standard deviation, well below the O(√δt) standard deviation of −log r. Unlike PPO clip
+fraction, which depends on the clipping threshold ϵ, advantage sign, and epoch count and vanishes when
+updates stay well inside the trust region (for example single-epoch GRPO), δt measures action-distribution
+shift consistently across parameterizations and RL algorithms. In the local update regime, δt follows a
+power-law response to the policy learning rate ηt:
+δt ≈exp(at) ηγ
+t ,
+(2)
+where γ > 0 captures local curvature order and at is the log step sensitivity at unit learning rate.
+3.2
+Policy Step Size Is the Common Scale
+Varying adapter rank, initialization, or expert routing ostensibly alters model capacity, yet the quantity that
+directly governs each RL iteration is how far the update moves the action distribution, measured by δt. To
+4
+
+
+separate capacity from update scale on MetaWorld MT50, we compare full-parameter updates, denoted Full
+RL, a single rank-64 LoRA adapter, a rank-64 routed 1 + 7 multi-expert GSE adapter [11], and a single rank-4
+principal-direction adapter, denoted PE-RL adapter and detailed in Section 4. Under a shared learning rate,
+these parameterizations induce markedly different policy steps; once compared at equal realized step size,
+inter-parameterization gaps disappear.
+Figures 2a–b illustrate this collapse. Inducing the same moderate step δ∗= 0.0028 under shared SVD-
+Zero initialization requires applied learning rates spanning 65× in Figure 2a: relative to Full RL, rank-64
+SVD-Zero LoRA requires 11×, rank-64 GSE requires 29×, and rank-4 PE-RL requires 65×. Conversely, at
+the same nominal learning rate, single LoRA takes a step 2.5× larger than GSE because averaging one shared
+branch with renormalized top-2 routed branches implicitly damps the update by roughly 3×, explaining
+GSE’s advantage over open-loop LoRA. Plotted against normalized step size δ/δ∗in Figure 2b, Full RL,
+single LoRA, GSE, and the rank-4 adapter collapse onto a single response curve: Late Mean success and the
+paired SFT sweep remain flat across 0.5–1.5 × δ∗and degrade broadly above 1.5 × δ∗. Across all 50 tasks,
+per-task success vectors among step-matched parameterizations correlate at ρ = 0.93–0.98, with residual
+differences matching the split-half noise floor of repeated runs within one parameterization.
+3.3
+Step Sensitivity Drifts Under Open-Loop Schedules
+Because at in Equation 2 varies across parameterizations, a fixed learning rate confounds structural com-
+parisons; while static scaling rules such as s ∝1/√r [14] or 1/r [8, 26] adjust initial cross-rank scale, they
+address neither the adapter-to-Full-RL offset nor router branch damping. Even calibrating the initial learning
+rate once per structure is unreliable, because at drifts upward throughout post-training. Under open-loop
+schedules in Figure 2c, unit-rate sensitivity gain exp(at −a0) climbs to 1.2× for rank-64 SVD-Zero LoRA,
+2.6× for the one-shot calibrated PE-RL adapter, 3.1× for Full RL, and 3.2× for GSE on MetaWorld. A
+pre-specified cosine decay happens to offset the mild 1.2× drift of rank-64 LoRA, keeping it on the plateau,
+but under-compensates the 2.6× drift of the rank-4 adapter and pushes it into the excessive-step regime of
+Figure 2b.
+This upward drift persists well after optimizer moments equilibrate. Weight-perturbation probes show that
+the parameter update norm per unit learning rate stays constant from step 20 to step 200; instead, local KL
+curvature of the policy along active AdamW update directions is 20–240× higher than along norm-matched
+random directions and grows by another 2–7× as the policy evolves.
+4
+PE-RL: Step-Regulated Principal-Direction Adaptation
+The diagnosis in Section 3 implies that no complex adapter architecture is needed once policy step size and
+read-subspace conditioning are controlled: PE-RL pairs online KL step regulation against sensitivity drift
+with policy-preserving principal-orthonormal initialization [33] on a single compact adapter.
+4.1
+Closed-Loop Step-Size Regulation
+To decouple update magnitude from parameterization scale and curvature drift, we estimate at online and
+regulate ηt toward a constant target δ∗inside the plateau band. After initializing at as the sample mean over
+the first K iterations, each iteration t ≥K updates at via an exponential moving average with weight λ:
+at ←(1 −λ)at−1 + λ(log δt −γ log ηt),
+(3)
+and inverts Equation 2 to set the learning rate for iteration t + 1:
+ηt+1 =
+
+δ∗
+exp(at)
+1/γ
+,
+(4)
+5
+
+
+with bounded per-step multiplicative changes for smooth transitions. At the fixed point of Equations 3–4,
+δt = δ∗regardless of γ, which affects only the convergence rate following a transient deviation. Because
+multi-task RL for VLA policies exhibits a wide plateau over 0.5–1.5 × δ∗, δ∗only needs to sit inside this
+band: a short 30-step paired sweep from SFT on the adapter selects δ∗via the one-standard-error (1-SE)
+rule once per benchmark, and the same δ∗transfers directly across ranks, initializations, and full-parameter
+updates without retuning learning rates.
+4.2
+Policy-Preserving Principal-Direction Adapter
+With δt stabilized online, adaptation requires neither multi-expert compositions nor learned routers. Each
+frozen linear layer W0 ∈Rm×n in P receives a single low-rank residual with scale s = α/r and A ∈Rr×n,
+B ∈Rm×r:
+y(h) = W0h + b0 + s BAh.
+(5)
+Absorbing singular values into nonzero factors, as in supervised spectral initialization [20], amplifies early RL
+updates and degrades stability [33]. Following principal orthonormal initialization [33]—denoted SVD-Zero
+below to contrast with random row-orthonormal Ortho-Zero and Kaiming-Zero—given W0 = UΣV ⊤ordered
+by descending singular values, we discard Σ, set the row-orthonormal read matrix A0 to the leading r right
+singular vectors, and initialize the write matrix B0 to zero:
+A0 = [ v1, . . . , vr ]⊤∈Rr×n,
+B0 = 0 ∈Rm×r.
+(6)
+Initializing B0 = 0 guarantees πθ0,ϕ0 = πθ0, so rollouts start from the exact SFT policy. Under closed-
+loop step control, comparing SVD-Zero against Ortho-Zero and Kaiming-Zero separates row-orthonormal
+anchoring from principal-direction gradient capture, as analyzed in Section 6.1. Both A and B update freely
+during training.
+5
+Experiments
+5.1
+Experimental Setup
+We evaluate joint multi-task RL post-training across two distinct VLA paradigms. On MetaWorld MT50 [30],
+we train the flow-matching policy π0.5 across all 50 tasks using Flow-SDE PPO, adapting all 126 linear
+projections of the action expert while keeping the vision-language prefix frozen; because evaluation accuracy
+plateaus by iteration 120 and continuation runs through 300 iterations remain flat within run-to-run noise,
+controlled comparisons standardize on a 200-iteration window. On LIBERO-90 [17], we train the autoregres-
+sive policy OpenVLA-OFT across all 90 tasks for 300 iterations using critic-free GRPO, adapting the 437
+linear projections across the full model in PE-RL and GSE. Every run starts from the shared SFT checkpoint
+of its benchmark and evaluates on 512 fixed-reset episodes spanning all tasks; we report peak checkpoint
+success over this window, denoted Peak, which carries ∼3 pp max-selection variance across checkpoints,
+alongside Late Mean, the final five-checkpoint mean over steps 119–199 on MetaWorld and 220–300 on
+LIBERO-90 with a ∼1.5–2 pp run-to-run band.
+Tables 1–2 compare five representative methods under matched rollout budgets, distilled from over
+20 controlled multi-task RL configurations across adapter ranks, initializations, three multi-expert routing
+schemes, open- and closed-loop step schedules, and mixed- versus master-precision updates, alongside
+module-grafting probes and spectral audits across four manipulation suites in Sections 5.4–6. SFT is the
+initial supervised policy. Full RL updates all parameters in the adaptation scope; on MetaWorld, projections
+maintain FP32 master weights at matched step size to avoid the BF16 rounding truncation analyzed in
+Section 6.2. LoRA-RL (r = 64) trains a single rank-64 Kaiming-Zero adapter at the default open-loop
+6
+
+
+Table 1: Joint post-training of π0.5 across all 50 MetaWorld MT50 tasks. Peak is the best evaluation checkpoint over
+the 200-iteration window, and Late Mean averages the final five checkpoints over steps 119–199. Trainable counts
+updated policy parameters, and Mem. reports analytic FP32 gradient plus AdamW-state memory. *Default open-loop
+learning rate 5 × 10−5.
+Method
+Peak
+Late Mean
+W-10
+Trainable
+Ratio
+FLOPs
+Mem.
+(%)
+(%)
+(%)
+(M)
+(%)
+(rel.)
+(GB)
+SFT
+50.0
+—
+1.0
+0
+0
+—
+—
+Full RL
+74.0
+70.5
+15.7
+430.10
+100
+1.00
+5.16
+LoRA-RL (r = 64)*
+63.2*
+61.3*
+4.5*
+27.72
+6.45
+0.77
+0.333
+GSE (1 + 7, r = 64)
+74.9
+68.7
+23.0
+29.14
+6.78
+0.78
+0.350
+PE-RL (Ours)
+76.0
+70.6
+19.5
+1.73
+0.40
+0.71
+0.021
+learning rate. GSE (1+7, r = 64) [11] combines one shared and seven routed SVD-Zero experts under top-2
+hidden-state routing at total rank 64. PE-RL trains a single rank-4 SVD-Zero adapter under closed-loop
+KL tracking at δ∗= 0.0028 per chunk on MetaWorld and 0.00128 per token on LIBERO-90. In addition to
+overall accuracy and mean success on the ten weakest tasks, denoted Worst-10, we report updated policy
+parameters, relative training FLOPs in the adapted modules, and analytic FP32 memory for gradients and
+AdamW states, denoted Mem.
+5.2
+Main Results: MetaWorld MT50
+Table 1 highlights three findings on MetaWorld MT50.
+A single rank-4 adapter matches full-parameter RL.
+PE-RL raises peak success from 50.0% to 76.0%
+and Worst-10 success to 19.5%, matching Full RL in both Peak at 74.0% and Late Mean at 70.6% versus
+70.5%, where both methods reach the same asymptotic ceiling imposed by binary sparse rewards on near-zero
+SFT tail tasks. It achieves this while updating 0.40% of the active parameters, cutting adapted-module
+training FLOPs by 29.2%, and reducing gradient and optimizer-state memory from 5.16 GB to 0.021 GB.
+Standard LoRA-RL stalls from excessive step size, not low capacity.
+Rank-64 LoRA-RL has 16× the
+trainable parameters of PE-RL yet stalls at 63.2% Peak, 61.3% Late Mean, and 4.5% on Worst-10 because
+the nominal learning rate of 5×10−5 drives realized policy steps to 2.75×δ∗, far past the plateau in Figure 2b.
+Holding the Kaiming-Zero initialization fixed and adding closed-loop step control at rank 4, without retuning
+the learning rate, recovers Peak to 71.7%, Late Mean to 66.1%, and Worst-10 to 18.1% in Group C of Table 3:
+step regulation thus closes 4.8 of the 9.3 pp Late-Mean gap to PE-RL, with the remaining 4.5 pp attributable
+to initialization, while the concurrent rank reduction is separately controlled in Group B, where Late Mean
+varies by under 0.8 pp across a 64× rank range at matched step.
+Multi-expert routing adds no capacity once step size is aligned.
+GSE updates 17× more parameters
+than PE-RL yet reaches lower Peak at 74.9% versus 76.0% and lower Late Mean at 68.7% versus 70.6%.
+Consistent with Section 3.2, GSE outperforms open-loop single LoRA early in training because expert
+averaging implicitly damps the initial policy step, before learned router updates push realized steps to
+2.47 × δ∗and lower Late Mean; regulating step size directly makes multi-expert routing unnecessary.
+7
+
+
+Table 2: Joint post-training of OpenVLA-OFT across all 90 LIBERO-90 tasks with critic-free GRPO. Peak is the best
+checkpoint over the 300-iteration window and Late Mean averages the final five over steps 220–300; other columns
+follow Table 1.
+Method
+Peak
+Late Mean
+W-10
+Trainable
+Ratio
+FLOPs
+Mem.
+(%)
+(%)
+(%)
+(M)
+(%)
+(rel.)
+(GB)
+SFT
+80.1
+—
+33.0
+0
+0
+—
+—
+Full RL
+96.0
+95.3
+75.7
+7541.24
+100
+1.00
+90.5
+LoRA-RL (r = 64)*
+92.1*
+91.2*
+61.3*
+221.66
+2.94
+0.78
+2.66
+GSE (1 + 7, r = 64)
+95.4
+94.6
+69.0
+232.28
+3.08
+0.78
+2.79
+PE-RL (Ours)
+96.4
+95.8
+78.0
+13.84
+0.18
+0.75
+0.166
+Table 3: MetaWorld MT50 ablations under the shared 200-step protocol. Peak reports the best evaluation checkpoint
+over the 200-iteration window, and Late Mean averages the final five checkpoints over steps 119–199.
+Ablation dimension
+Configuration
+Peak (%)
+Late Mean (%)
+A. Step-size control
+One-shot clip calibration over 10 steps, then open-loop cosine
+70.5
+67.3
+One-shot KL calibration to δ∗over 10 steps, then open-loop cosine
+69.7
+67.1
+Closed-loop clip-fraction tracking
+72.1
+70.8
+RSL-RL adaptive learning rate [25] at KL target δ∗
+72.4
+69.4
+Closed-loop KL tracking at constant δ∗(PE-RL)
+76.0
+70.6
+B. Adapter rank
+Rank r = 1 (0.43M parameters)
+72.7
+70.3
+Rank r = 4 (1.73M parameters, PE-RL)
+76.0
+70.6
+Rank r = 64, SVD-Zero, 3-probe tuned open loop (27.72M parameters)
+74.3
+71.1
+C. Subspace initialization
+SVD-Zero: leading right singular vectors of W0 (PE-RL)
+76.0
+70.6
+Ortho-Zero: random row-orthonormal read subspace
+74.2
+69.3
+Kaiming-Zero: random Kaiming read subspace
+71.7
+66.1
+D. Target schedule
+Constant 1.0 × δ∗: KL target 0.0028 (PE-RL)
+76.0
+70.6
+Cosine-decaying KL target (0.7–1.6 × δ∗)
+70.1
+68.1
+Open-loop drift after 10-step calibration (1.5–1.8 × δ∗)
+70.5
+67.3
+E. Adapter structure
+Single rank-64 SVD-Zero LoRA, 3-probe step-matched
+74.3
+71.1
+1 + 7 GSE (r = 64) across frozen and learned hidden-state routers
+72.7–74.9
+68.7–71.2
+5.3
+Cross-Architecture and Cross-Algorithm Transfer: LIBERO-90
+We transfer PE-RL unchanged to OpenVLA-OFT, which decodes discrete action tokens, under critic-free
+GRPO on LIBERO-90. A 30-step paired adapter sweep from SFT selects δ∗= 0.00128 per token without
+architecture or learning-rate tuning. In Table 2, PE-RL reaches 96.4% Peak, 95.8% Late Mean, and 78.0%
+Worst-10, matching Full RL at 96.0% and 95.3% and GSE at 95.4% and 94.6% while updating 0.18% of the
+7.54B parameters and cutting gradient and optimizer-state memory from 90.5 GB to 0.17 GB. Closed-loop
+step regulation with a single principal-direction adapter thus transfers cleanly across continuous flow-matching
+and discrete token policies as well as actor-critic and critic-free RL.
+5.4
+Ablation Studies
+Table 3 isolates each design dimension of PE-RL on MetaWorld MT50:
+1. Closed-loop regulation and step metric. Fitting the learning rate over the first 10 iterations and
+running open loop thereafter lets realized steps drift past 1.5 × δ∗, dropping Late Mean to 67.3%
+under clip calibration and 67.1% under direct KL calibration to δ∗, more than 3 pp below closed-
+8
+
+
+loop tracking at 70.6%–70.8%. Confirming that realized step size rather than controller complexity
+governs convergence, the per-minibatch adaptive learning-rate rule of RSL-RL [25] at δ∗also recovers
+69.4% Late Mean against 67.1% under open-loop drift, though multi-epoch updates induce an 11×
+within-iteration learning-rate sawtooth with 51% of iterations exceeding 1.5 × δ∗versus 4% under
+iteration-level tracking; clip tracking likewise reaches 70.8% under PPO but cannot transfer to single-
+epoch GRPO where clip fractions vanish.
+2. Minimal rank sufficiency. At matched policy steps, single adapters spanning a 64× range in rank
+at r = 64, r = 4, and r = 1 achieve Late Mean within 0.8 pp of one another at 71.1%, 70.6%, and
+70.3%.
+3. Orthonormal and principal-direction initialization. At matched step size, row-orthonormal zero-
+residual initialization improves Late Mean substantially over Kaiming-Zero at 66.1%, reaching 69.3%
+for Ortho-Zero and 70.6% for SVD-Zero, a +3.2 to +4.5 pp gain exceeding run-to-run variation.
+Between the two orthonormal bases, SVD-Zero edges Ortho-Zero by 1.3 pp in Late Mean within
+the single-run band, so we adopt deterministic V ⊤
+1:r for its higher gradient capture without claiming a
+separate jump over random orthonormal directions.
+4. Target schedule and plateau width. Holding a constant target at 1.0 × δ∗reaches 70.6% Late
+Mean in Group D, whereas a cosine-decaying target that overshoots early to 1.6 × δ∗drops to 68.1%
+and open-loop drift drops to 67.3%. Across step-aligned 200-step runs, Late Mean stays flat over
+1.0–1.5 × δ∗at 69.4%–71.2%, while the 30-step paired sweeps from SFT confirm flat bands down to
+0.5 × δ∗across 0.5×, 1×, and 2× targets on MetaWorld at 53.7%, 55.1%, and 53.8% and across 1×,
+2×, and 4× targets on LIBERO-90 at 81.0%, 83.2%, and 82.3%, with the 1-SE rule selecting δ∗on
+both benchmarks.
+5. Single adapter versus routed experts. Aligning the step size of a single rank-64 LoRA with 1 + 7
+GSE brings the single adapter to 74.3% Peak and 71.1% Late Mean, matching frozen and learned
+hidden-state GSE variants at 72.7%–74.9% Peak and 68.7%–71.2% Late Mean and confirming that
+fixed-rate structural gaps are step-size confounds.
+Tuned standard LoRA versus PE-RL.
+Aligning step size alone on a rank-4 Kaiming-Zero LoRA reaches
+only 66.1% Late Mean in Group C, 4.5 pp below PE-RL; reaching 71.1% open loop at rank 64 in Group B
+requires SVD-Zero initialization, three learning-rate probes, and a mild 1.2× sensitivity drift that happens to
+match the pre-set cosine decay. At rank r = 4 with 16× fewer parameters, 2.6× drift outpaces that same
+cosine schedule even after 10-step calibration and drops Late Mean to 67.1%–67.3% in Group A, whereas
+closed-loop tracking holds δ∗across parameterizations without per-structure learning-rate search.
+6
+Optimization Mechanism and Update Localization
+Sections 3–5 establish that matching per-update policy step size collapses structural gaps and allows a rank-4
+adapter to match Full RL. We now examine the optimization mechanism behind single-step exchange rates
+and low-rank sufficiency, and resolve where full-parameter VLA RL writes its updates.
+6.1
+Single-Step Noise Equalization and Cross-Step Accumulation
+Figure 3 separates single-iteration gradient statistics from cross-iteration signal accumulation to explain both
+the step-size exchange rate and the effectiveness of a compact principal-direction adapter.
+9
+
+
+Rollout batch
+5,120 chunks
+Policy gradient
+G0
+Gt = G0 + ξt
+Bsimple 
+ 3×10
+≳
+4 
+ 5,120
+≫
+Per-coordinate update
+AdamW
+÷ v̂
+entries of Gt
+|m̂|/ v̂ ≈ 0.26
+−
++
+(a) Single update: equalized coordinates
+Success over weight space
+50%
+75%
+success
+cos ≈ 0
+SFT  50.0
+Full RL  74.0
+PE-RL  76.0
+ΔWT
+BT A0
+75%
+updates: noise ∝
+T
+net drift: signal 
+ 
+∝T
+(b) Across T updates: different realizations
+Full RL
+LoRA (r=64)
+GSE (r=64)
+PE-RL (r=4)
+PE-RL (r=1)
+own batch
+shuffled Â
+held-out
+0
+0.1
+0.2
+0.3
+corr(Â, r − 1)
+(c) One update: own batch vs. held-out
+0.15
+0.183
+0.25
+0.30
+Full RL
+LoRA (r=64)
+GSE (r=64)
+PE-RL (r=4)
+Gaussian
+noise floor
+0.26
+0.27
+0.26
+0.27
+AdamW step |m̂|/ v̂ per coordinate (126 projections; median, IQR)
+(d) AdamW step per coordinate
+Figure 3: Single-step noise equalization and cross-step signal accumulation on MetaWorld MT50. (a), (d) Within
+a single update, sampling noise dominates policy gradients, ∥ξt∥≫∥G0∥, and AdamW normalizes median coordinate
+steps | ˆm|/
+√
+ˆv across all 126 projections to 0.25–0.27 near the Gaussian floor 0.183, so parameterization only sets how
+many coordinates sum into δt. (c) Correlation between advantage ˆA and policy shift r −1 after one PPO update at step
+100: own-batch correlation matches shuffled advantages, whereas held-out correlation vanishes. (b) Across T updates,
+noise cancels as
+√
+T while coherent shared signal accumulates as T, and PE-RL reaches a low-rank realization BT A0
+distinct from Full RL’s ∆WT with comparable success.
+Sampling noise equalizes single-step coordinate updates.
+Sparse episodic rewards carry only O(1) bits
+per episode [26], and each single-iteration policy gradient Gt = G0 + ξt is dominated by sampling noise: on
+MetaWorld, the split-half gradient noise scale Bsimple ≳3×104 chunks [19] exceeds the 5,120-chunk rollout
+batch by nearly an order of magnitude, as sketched in Figure 3a. The step-100 held-out probe in Figure 3c
+shows the behavioral consequence directly: a single PPO update reaches 0.24–0.28 correlation between
+advantage ˆA and probability-ratio shift r −1 on its own batch, identical to sham updates trained on randomly
+shuffled advantages, while correlation on held-out rollouts vanishes at −0.004–0.003. Starting from zero
+residual with an anchored read subspace A ≈A0 whose row-space retention is 0.993, the write-factor gradient
+is the orthogonal projection GtA⊤
+0 [33]. Because projected gradients remain noise-dominated, AdamW
+normalizes every trainable coordinate across Full RL, rank-64 LoRA, GSE, and PE-RL to a median | ˆm|/
+√
+ˆv
+of 0.25–0.27, just above the Gaussian white-noise floor 0.183 in Figure 3d. Per-coordinate signal-to-noise
+ratio is thus largely invariant to parameterization: under unit adapter scale s = 1, changing rank sums r
+equalized coordinates so initial update norms grow as √r [14], expert averaging damps them, and oversized
+steps accelerate diffusive random walks in policy space.
+Coherent shared signal and cross-layer co-adaptation.
+Across T updates, independent sampling noise
+cancels as
+√
+T whereas coherent task-shared signal accumulates as T, as illustrated in Figure 3b. In
+unconstrained FP32 Full RL on MetaWorld, this shared signal skews the leading singular values of ∆WT =
+WT −W0 to a median stable rank ∥∆WT ∥2
+F /σ2
+1 of 3.4, while residual diffusion leaves a broad high-rank tail
+with 95%-energy rank r95 of 43–138 on MetaWorld and 2,364–3,311 on LIBERO-90. A low-rank adapter
+therefore does not win by approximating ∆WT layer by layer: on LIBERO-90, truncating Full RL projections
+to rank 64 post hoc lowers grafted success from 94.1% to 87.0% as approximation errors compound across
+depth. Trained end to end, low-rank adapters exhibit near-zero weight cosine with Full RL and reproduce
+little to none of its fixed-state action shift, yet reach comparable success by co-adapting across frozen layers.
+10
+
+
+Orthonormal conditioning and principal input directions.
+Read-subspace conditioning still governs
+adaptation efficiency at matched step size. Enforcing A0A⊤
+0 = Ir in Ortho-Zero and SVD-Zero anchors
+the read subspace with 0.993 row-space retention and accounts for +3.2 to +4.5 pp in Late Mean over
+Kaiming-Zero in Group C of Table 3. Among orthonormal bases, V ⊤
+1:4 holds 9.1× the Full RL update energy
+density of a random four-dimensional subspace and captures 13× more per-step gradient energy, consistent
+with SVD-Zero performing on par with or slightly above Ortho-Zero at 70.6% versus 69.3% Late Mean
+while providing a deterministic initialization.
+6.2
+Mixed-Precision Rounding Gating in Full-Parameter RL
+Recent spectral audits [22] report that full-parameter RL in π0.5 concentrates updates almost entirely in
+AdaRMS timestep-modulation layers while leaving attention and MLP projections nearly unchanged and
+high-rank. We find that this concentration is not an algorithmic preference of RL, but a rounding-gate
+artifact of default mixed-precision training, which updates projections in place in BF16 while keeping
+timestep modules in FP32. Because per-step RL coordinate updates fall below the BF16 rounding unit,
+91%–97% of projection entries remain bitwise identical to SFT across default MetaWorld, ManiSkill, and
+CALVIN checkpoints, erasing over 97% of intended projection update energy, while 75%–77% remain
+bitwise unchanged in all-BF16 OpenVLA-OFT on LIBERO-90. Maintaining FP32 master weights for the
+MetaWorld projections restores update density to 93% and projection energy share to 71.3%, matching their
+72.4% parameter share with the median stable rank of 3.4.
+Module-grafting evaluations across 512 episodes confirm that functional attribution reverses once round-
+ing truncation is removed. In default BF16 Full RL, which reaches 71.2% against 50.0% for SFT, grafting
+only timestep modules onto SFT recovers 71.1% whereas projections alone reach 57.4%, reproducing Oh
+et al. [22]. In step-matched FP32-master Full RL at 74.0%, however, grafting only attention and MLP
+projections reaches 67.9%, retaining 75% of the RL gain, while timestep modules alone drop to 49.6%,
+matching SFT. Without mixed-precision rounding truncation, full-parameter RL carries its behavioral gains
+in the attention and MLP projections rather than the timestep modules, consistent with adapting only those
+linear projections in PE-RL.
+7
+Conclusion
+We studied parameter-efficient multi-task RL post-training for VLA models under matched conditions.
+Performance gaps across adapter ranks, multi-expert compositions, and routers stem primarily from the
+per-update policy step sizes they induce rather than from capacity, as the learning-rate-to-step mapping varies
+markedly across parameterizations and drifts upward during training. Optimizer normalization of noisy single-
+step gradients makes parameterization a step-size exchange rate, while across steps coherent shared signal
+accumulates in the linear projections, where full-parameter RL likewise carries its gains once mixed-precision
+rounding truncation is removed. Pairing online KL step regulation with policy-preserving principal-direction
+initialization in PE-RL matches full-parameter RL across VLA architectures, RL algorithms, and multi-task
+benchmarks while updating under 0.5% of the parameters. Two online-RL constraints remain: environment
+interaction is sample-intensive for physical robots, and rollouts still execute the full frozen policy. Extending
+this framework to sample-efficient learning and sim-to-real transfer is a promising future direction.
+11
+
+
+References
+[1] Shun-ichi Amari. Natural gradient works efficiently in learning. Neural Computation, 10(2):251–276, 1998.
+[2] Kevin Black, Noah Brown, James Darpinian, Karan Dhabalia, Danny Driess, Adnan Esmail, Michael Robert
+Equi, Chelsea Finn, Niccolo Fusai, Manuel Y. Galliker, Dibya Ghosh, Lachy Groom, Karol Hausman, Brian
+Ichter, Szymon Jakubczak, Tim Jones, Liyiming Ke, Devin LeBlanc, Sergey Levine, Adrian Li-Bell, Mohith
+Mothukuri, Suraj Nair, Karl Pertsch, Allen Z. Ren, Lucy Xiaoyang Shi, Laura Smith, Jost Tobias Springenberg,
+Kyle Stachowicz, James Tanner, Quan Vuong, Homer Walke, Anna Walling, Haohuan Wang, Lili Yu, and Ury
+Zhilinsky. π0.5: a vision-language-action model with open-world generalization. In Proceedings of the 9th
+Conference on Robot Learning, pages 17–40. PMLR, 2025.
+[3] Kevin Black, Noah Brown, Danny Driess, Adnan Esmail, Michael Robert Equi, Chelsea Finn, Niccolo Fusai,
+Lachy Groom, Karol Hausman, Brian Ichter, Szymon Jakubczak, Tim Jones, Liyiming Ke, Sergey Levine, Adrian
+Li-Bell, Mohith Mothukuri, Suraj Nair, Karl Pertsch, Lucy Xiaoyang Shi, Laura Smith, James Tanner, Quan
+Vuong, Anna Walling, Haohuan Wang, and Ury Zhilinsky. π0: A vision-language-action flow model for general
+robot control. In Proceedings of Robotics: Science and Systems, 2025.
+[4] Kang Chen, Zhihao Liu, Tonghe Zhang, Zhen Guo, Si Xu, Hao Lin, Hongzhi Zang, Xiang Li, Quanlu Zhang,
+Zhaofei Yu, Guoliang Fan, Tiejun Huang, Yu Wang, and Chao Yu. πRL: Online RL fine-tuning for flow-based
+vision-language-action models. arXiv preprint arXiv:2510.25889, 2025.
+[5] Damai Dai, Chengqi Deng, Chenggang Zhao, R. X. Xu, Huazuo Gao, Deli Chen, Jiashi Li, Wangding Zeng,
+Xingkai Yu, Y. Wu, Zhenda Xie, Y. K. Li, Panpan Huang, Fuli Luo, Chong Ruan, Zhifang Sui, and Wenfeng Liang.
+DeepSeekMoE: Towards ultimate expert specialization in mixture-of-experts language models. In Proceedings
+of the 62nd Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers), pages
+1280–1297. Association for Computational Linguistics, 2024.
+[6] Nishanth Dikkala, Nikhil Ghosh, Raghu Meka, Rina Panigrahy, Nikhil Vyas, and Xin Wang. On the benefits of
+learning to route in mixture-of-experts models. In Proceedings of the 2023 Conference on Empirical Methods in
+Natural Language Processing, pages 9376–9396. Association for Computational Linguistics, 2023.
+[7] Yanjiang Guo, Jianke Zhang, Xiaoyu Chen, Xiang Ji, Yen-Jen Wang, Yucheng Hu, and Jianyu Chen. Improving
+vision-language-action model with online reinforcement learning. In Proceedings of the IEEE International
+Conference on Robotics and Automation, pages 15665–15672. IEEE, 2025.
+[8] Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu
+Chen. LoRA: Low-rank adaptation of large language models. In International Conference on Learning Represen-
+tations, 2022.
+[9] Jiaheng Hu, Jay Shim, Chen Tang, Yoonchang Sung, Bo Liu, Peter Stone, and Roberto Mart´ın-Mart´ın. Sim-
+ple recipe works: Vision-language-action models are natural continual learners with reinforcement learning.
+Reinforcement Learning Journal, 7, 2026.
+[10] Shengyi Huang, Rousslan Fernand Julien Dossa, Chang Ye, Jeff Braga, Dipam Chakraborty, Kinal Mehta, and
+Jo˜ao G. M. Ara´ujo. CleanRL: High-quality single-file implementations of deep reinforcement learning algorithms.
+Journal of Machine Learning Research, 23(274):1–18, 2022.
+[11] Yuhua Jiang, Junjie Lu, Xinyao Qin, Xiaoyu Chen, Kaixin Wang, Feifei Gao, and Li Zhao. VLA-GSE: Boosting
+parameter-efficient fine-tuning in VLA with generalized and specialized experts. arXiv preprint arXiv:2605.06175,
+2026.
+[12] Sham M. Kakade. A natural policy gradient. In Advances in Neural Information Processing Systems, pages
+1531–1538, 2001.
+[13] Sham M. Kakade and John Langford. Approximately optimal approximate reinforcement learning. In Proceedings
+of the 19th International Conference on Machine Learning, pages 267–274, 2002.
+12
+
+
+[14] Damjan Kalajdzievski.
+A rank stabilization scaling factor for fine-tuning with LoRA.
+arXiv preprint
+arXiv:2312.03732, 2023.
+[15] Moo Jin Kim, Chelsea Finn, and Percy Liang. Fine-tuning vision-language-action models: Optimizing speed and
+success. In Proceedings of Robotics: Science and Systems, 2025.
+[16] Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, Ted Xiao, Ashwin Balakrishna, Suraj Nair, Rafael Rafailov,
+Ethan P. Foster, Pannag R. Sanketi, Quan Vuong, Thomas Kollar, Benjamin Burchfiel, Russ Tedrake, Dorsa
+Sadigh, Sergey Levine, Percy Liang, and Chelsea Finn. OpenVLA: An open-source vision-language-action model.
+In Proceedings of the 8th Conference on Robot Learning, pages 2679–2713. PMLR, 2025.
+[17] Bo Liu, Yifeng Zhu, Chongkai Gao, Yihao Feng, Qiang Liu, Yuke Zhu, and Peter Stone. LIBERO: Benchmarking
+knowledge transfer for lifelong robot learning. In Advances in Neural Information Processing Systems, pages
+44776–44791, 2023.
+[18] Samuel Valland Lyngset, Tor Viljen Raanaas, Gard Sveipe, Eirik Møller Nilsen, Jim Torresen, Kai Olav Ellefsen,
+and Tobias Lømo. Memory-efficient policy libraries with low-rank adaptation in reinforcement learning. arXiv
+preprint arXiv:2606.25700, 2026.
+[19] Sam McCandlish, Jared Kaplan, Dario Amodei, and OpenAI Dota Team. An empirical model of large-batch
+training. arXiv preprint arXiv:1812.06162, 2018.
+[20] Fanxu Meng, Zhaohui Wang, and Muhan Zhang. PiSSA: Principal singular values and singular vectors adaptation
+of large language models. In Advances in Neural Information Processing Systems, pages 121038–121072, 2024.
+[21] Johan Samir Obando Ceron, Ghada Sokar, Timon Willi, Clare Lyle, Jesse Farebrother, Jakob Nicolaus Foerster,
+Gintare Karolina Dziugaite, Doina Precup, and Pablo Samuel Castro. Mixtures of experts unlock parameter scaling
+for deep RL. In Proceedings of the 41st International Conference on Machine Learning, pages 38520–38540.
+PMLR, 2024.
+[22] Minjae Oh, Yoonah Park, Jongwon Lim, and Yohan Jo. The low-rank structure of VLA reinforcement learning.
+arXiv preprint arXiv:2609.34599, 2026.
+[23] Physical Intelligence, Ali Amin, Raichelle Aniceto, Ashwin Balakrishna, Kevin Black, Ken Conley, Grace
+Connors, James Darpinian, Karan Dhabalia, Jared DiCarlo, Danny Driess, Michael Equi, Adnan Esmail, Yunhao
+Fang, Chelsea Finn, Catherine Glossop, Thomas Godden, Ivan Goryachev, Lachy Groom, Hunter Hancock, Karol
+Hausman, Gashon Hussein, Brian Ichter, Szymon Jakubczak, Rowan Jen, Tim Jones, Ben Katz, Liyiming Ke,
+Chandra Kuchi, Marinda Lamb, Devin LeBlanc, Sergey Levine, Adrian Li-Bell, Yao Lu, Vishnu Mano, Mohith
+Mothukuri, Suraj Nair, Karl Pertsch, Allen Z. Ren, Charvi Sharma, Lucy Xiaoyang Shi, Laura Smith, Jost Tobias
+Springenberg, Kyle Stachowicz, Will Stoeckle, Alex Swerdlow, James Tanner, Marcel Torne, Quan Vuong, Anna
+Walling, Haohuan Wang, Blake Williams, Sukwon Yoo, Lili Yu, Ury Zhilinsky, and Zhiyuan Zhou. π∗
+0.6: a VLA
+that learns from experience. arXiv preprint arXiv:2511.14759, 2025.
+[24] Antonin Raffin, Ashley Hill, Adam Gleave, Anssi Kanervisto, Maximilian Ernestus, and Noah Dormann. Stable-
+Baselines3: Reliable reinforcement learning implementations. Journal of Machine Learning Research, 22(268):
+1–8, 2021.
+[25] Nikita Rudin, David Hoeller, Philipp Reist, and Marco Hutter. Learning to walk in minutes using massively
+parallel deep reinforcement learning. In Proceedings of the 5th Conference on Robot Learning, pages 91–100.
+PMLR, 2022.
+[26] John Schulman and Thinking Machines Lab. LoRA without regret. Thinking Machines Lab: Connectionism,
+2025.
+[27] John Schulman, Sergey Levine, Pieter Abbeel, Michael Jordan, and Philipp Moritz. Trust region policy opti-
+mization. In Proceedings of the 32nd International Conference on Machine Learning, pages 1889–1897. PMLR,
+2015.
+13
+
+
+[28] John Schulman, Filip Wolski, Prafulla Dhariwal, Alec Radford, and Oleg Klimov. Proximal policy optimization
+algorithms. arXiv preprint arXiv:1707.06347, 2017.
+[29] Qiuyue Wang, Mingsheng Li, Jian Guan, Jinhui Ye, Sicheng Xie, Yitao Liu, Junhao Chen, Zhixuan Liang, Jie
+Zhang, Xintong Hu, Xuhong Huang, Pei Lin, Junyang Lin, Dayiheng Liu, Shuai Bai, Jingren Zhou, Jiazhao
+Zhang, Haoqi Yuan, Gengze Zhou, Hang Yin, Ye Wang, Yiyang Huang, Zixing Lei, Wujian Peng, Delin Chen,
+Yingming Zheng, Jingyang Fan, Xianwei Zhuang, Xin Zhou, Haoyang Li, Anzhe Chen, Tong Zhang, Xuejing
+Liu, Yuchong Sun, Ruizhe Chen, Zhaohai Li, Chenxu L¨u, Zhibo Yang, Tao Yu, and Xionghui Chen. Qwen-VLA:
+Unifying vision-language-action modeling across tasks, environments, and robot embodiments. arXiv preprint
+arXiv:2605.30280, 2026.
+[30] Tianhe Yu, Deirdre Quillen, Zhanpeng He, Ryan Julian, Karol Hausman, Chelsea Finn, and Sergey Levine.
+Meta-World: A benchmark and evaluation for multi-task and meta reinforcement learning. In Proceedings of the
+3rd Conference on Robot Learning, pages 1094–1100. PMLR, 2020.
+[31] Hongzhi Zang, Mingjie Wei, Si Xu, Yongji Wu, Zhen Guo, Yuanqing Wang, Hao Lin, Peihong Wang, Hua Yuan,
+Yixian Zhang, Liangzhi Shi, Yuqing Xie, Zhexuan Xu, Zhihao Liu, Kang Chen, Wenhao Tang, Quanlu Zhang,
+Weinan Zhang, Chao Yu, and Yu Wang. RLinf-VLA: A unified and efficient framework for reinforcement learning
+of vision-language-action models. In Proceedings of Robotics: Science and Systems, 2026.
+[32] Jiaying Zhang, Lei Shi, Jiguo Li, Jun Xu, Jiuchong Gao, Jinghua Hao, and Renqing He. GeoRA: Geometry-aware
+low-rank adaptation for RLVR. In Proceedings of the 64th Annual Meeting of the Association for Computational
+Linguistics (Volume 1: Long Papers), pages 24207–24221. Association for Computational Linguistics, 2026.
+[33] Ruijia Zhang, Jiacheng Zhu, Hanqing Zhu, and Laixi Shi. Geometry-preserving orthonormal initialization for
+low-rank adaptation in RLVR. In Proceedings of the 43rd International Conference on Machine Learning. PMLR,
+2026.
+[34] Yuan Zhuang, Yi Shen, Yuexin Bian, Qing Su, Shihao Ji, Yuanyuan Shi, and Fei Miao. LD-MoLE: Learnable
+dynamic routing for mixture of LoRA experts. In International Conference on Learning Representations, 2026.
+[35] Brianna Zitkovich, Tianhe Yu, Sichun Xu, Peng Xu, Ted Xiao, Fei Xia, Jialin Wu, Paul Wohlhart, Stefan Welker,
+Ayzaan Wahid, Quan Vuong, Vincent Vanhoucke, Huong Tran, Radu Soricut, Anikait Singh, Jaspiar Singh, Pierre
+Sermanet, Pannag R. Sanketi, Grecia Salazar, Michael S. Ryoo, Krista Reymann, Kanishka Rao, Karl Pertsch, Igor
+Mordatch, Henryk Michalewski, Yao Lu, Sergey Levine, Lisa Lee, Tsang-Wei Edward Lee, Isabel Leal, Yuheng
+Kuang, Dmitry Kalashnikov, Ryan Julian, Nikhil J. Joshi, Alex Irpan, Brian Ichter, Jasmine Hsu, Alexander
+Herzog, Karol Hausman, Keerthana Gopalakrishnan, Chuyuan Fu, Pete Florence, Chelsea Finn, Kumar Avinava
+Dubey, Danny Driess, Tianli Ding, Krzysztof Marcin Choromanski, Xi Chen, Yevgen Chebotar, Justice Carbajal,
+Noah Brown, Anthony Brohan, Montserrat Gonzalez Arenas, and Kehang Han. RT-2: Vision-language-action
+models transfer web knowledge to robotic control. In Proceedings of the 7th Conference on Robot Learning,
+pages 2165–2183. PMLR, 2023.
+14

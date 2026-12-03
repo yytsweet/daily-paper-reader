@@ -1,0 +1,5950 @@
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Shrey Shah and Rohith Kukkala
+Local four-bit KV-cache quantization preserves language-model quality on some models and fails severely on others.
+Across eight models, we find small value penalties but widely varying key sensitivity. We investigate a source of this
+variation: persistent channel offsets that consume a shared key range. A fixed offset cancels in exact softmax attention,
+yet rounding can turn it into position-varying error that changes relative logits. Native-key measurements show that
+rare rounding-code changes account for substantial temporal-error energy. In two biased architectures, the rotated
+key-projection bias accounts for nearly all measured first-layer key energy. Subtracting it before quantization and
+restoring it afterward repairs severe four-bit degradation; StableLM also benefits from tracking its positional trajectory
+rather than removing only its fixed mean. To locate the prediction effects, we fit complete baseline and centred
+grids before substituting reconstructed outputs on shifted coordinates or their block neighbours. Shifted-coordinate
+outputs suffice for almost all four-bit recovery in Qwen2.5. At two bits, neighbouring outputs become consequential,
+with the attribution depending on the selected coordinates. Local reconstruction error and attention divergence can
+improve while prediction loss worsens. Whole-model comparisons establish a practical limit: centring repairs a retained
+channel-grouped layout, while token grouping gives lower loss at two-bit keys across the tested panel. The study
+connects shared ranges to prediction error and separates fixed-offset removal from reconstruction of a positional
+component.
+1. Introduction
+The KV cache grows with context length and is a major memory cost in transformer inference [Liu et al., 2024b,
+Hooper et al., 2024]. Four-bit quantization reduces that cost, but its quality depends on more than bit width.
+The coordinates that share a range and the grid used to represent them can separate an accurate cache from a
+failed model. Across eight models, we find that four-bit value quantization incurs at most 0.19 perplexity under
+the tested grids and group sizes, while key penalties vary by orders of magnitude. Smaller channel groups and
+affine grids suffice for several LLaMA and Mistral checkpoints, yet leave severe degradation in Qwen2.5-1.5B.
+This variation raises a question about the key representation: what does a shared range spend its levels on, and
+which resulting errors affect predictions? Persistent channel offsets provide a concrete case. An offset shared by
+every visible key cancels from ordinary softmax attention. If channels with different offsets share a quantization
+range, however, that range must cover the separation of their means as well as their variation across tokens.
+Rounding can then turn a nearly constant coordinate into a position-varying error. The error changes relative
+attention logits even though the original fixed offset does not. It can affect the large coordinate itself as well as
+its block neighbours.
+Channel shifting is an established response to separated activation ranges [Wei et al., 2023, Zhang et al., 2025,
+Yue et al., 2024]. We study the connection between that range problem and prediction loss. The first result
+identifies a source and a reconstruction. In eligible biased architectures, the rotated key-projection bias accounts
+for nearly all first-layer key energy. Subtracting and restoring this known component repairs severe four-bit
+degradation without fitting an activation mean. Comparing its fixed mean with its positional trajectory separates
+ordinary centring from reconstruction of a component that varies with position. StableLM benefits from the
+1
+arXiv:2612.03029v1  [cs.LG]  2 Dec 2026
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+latter even when the fixed offset has already been removed.
+The second result locates the prediction effects of centring. A shift changes both the shifted coordinates’
+reconstructed outputs and those of their neighbours. We fit the complete original and centred grids first, then
+substitute either set of outputs while retaining the other. These interventions reveal when changing the shifted
+outputs suffices and when their surrounding reconstruction matters. The four-bit Qwen2.5 failure is largely
+repaired by changing the shifted outputs alone. At lower precision, conditional neighbour effects grow, and
+changing the selected coordinates changes the attribution. Native-output controls also distinguish the benefit
+of restoring native selected outputs from the effect of replacing them with a centred reconstruction.
+Finally, native-key and native-query measurements trace the errors into attention. Rare rounding-code dis-
+agreements carry substantial temporal error, but neither key MSE nor local attention divergence determines the
+direction of a loss change. Whole-model comparisons then test the practical consequence: when does correcting
+a channel-grouped cache remain useful, and when is changing its grouping more effective? With a common
+native-key buffer, token grouping gives lower loss at two-bit keys across all three tested architectures. Positional
+bias reconstruction can improve token grouping as well.
+The contribution is an empirical account linking local ranges, their reconstructed outputs, and prediction.
+The broad survey establishes the variation to be explained; parameter attribution and controlled substitutions
+identify a severe failure and its repair; precision and grouping comparisons establish the explanation’s limits.
+2. Local Ranges and the Choice of Representation
+2.1. Grouping and grid origin are separate choices
+A local quantizer fits one range to a set of cached scalars. Channel grouping collects neighbouring coordinates
+within a head at each token; token grouping collects positions within one head and channel. The former adapts
+immediately to each incoming token. The latter separates channels with different offsets, while requiring a
+policy for closing groups and retaining recent native keys. These policies also have different metadata costs.
+Per-channel scales can be amortized over positions; small per-token channel groups pay for metadata at every
+insertion.
+The grid origin is a second choice. A min-offset grid retains the real group minimum; a zero-preserving affine
+grid rounds an integer zero point; a symmetric grid fixes the origin at zero. For 𝑎< 0 < 𝑏and inactive scale
+floors, the four-bit symmetric and min-offset steps on [𝑎, 𝑏] satisfy
+Δsym
+Δmin
+= 15
+7
+max(|𝑎|, |𝑏|)
+𝑏−𝑎
+∈
+[︂15
+14, 15
+7
+]︂
+.
+(1)
+This follows directly from their step definitions. It bounds neither realized MSE nor model loss. Equal step sizes
+also need not imply equal reconstructions: integer zero-point rounding changes the grid origin. For a one-sided
+narrow channel, forcing zero into the range can instead increase the step without this bound. Grouping and
+origin must therefore be specified separately, even when both schemes are called affine.
+2.2. A broad four-bit comparison motivates the key-side study
+Table 1 quantizes keys and values separately across eight models. It reports descriptive extrema over symmetric,
+min-offset, and zero-preserving grids at channel group sizes 16 and 64. Value penalties remain small throughout
+2
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 1 | Four-bit key/value sensitivity on WikiText-103: 30 windows of 2048 tokens, with each row’s own
+FP16 control. Value-penalty maxima and key-penalty ranges span three per-block grids and 𝑔∈{16, 64} and
+may use different arms. These whole-window surveys are separate from causal continuation. Appendix J gives
+protocols and sources; † marks the two small-model diagnostics.
+worst 𝑉-only
+𝐾-only Δ range
+Model
+FP16
+ΔPPL
+min
+max
+LLaMA-2-7B
+5.829
++0.017
++0.021
++0.089
+LLaMA-3.1-8B
+6.546
++0.034
++0.039
++0.261
+Mistral-7B-v0.1
+5.669
++0.011
++0.010
++0.060
+Qwen3-4B
+13.842
++0.101
++0.123
++19.9
+Qwen3-8B
+10.083
++0.019
+−0.041
++35.4
+Qwen3-14B
+8.918
++0.052
+−0.090
++0.581
+Qwen3-1.7B†
+17.098
++0.185
++1.032
++3889
+Qwen2.5-1.5B†
+9.417
++0.078
++60.4
++46347
+Table 2 | Whole-window survey PPL with four-bit keys and values. Sym: symmetric; Aff: min-offset affine.
+Both tensors use the stated channel group size, unlike KV4-MIX’s mixed grouping. These within-model
+configurations neither isolate channel centring nor establish cross-model causal attribution.
+𝑔=16
+𝑔=32
+𝑔=64
+𝑔=128
+Model
+FP16
+Sym
+Aff
+Sym
+Aff
+Sym
+Aff
+Sym
+Aff
+LLaMA-2-7B
+5.83
+5.881 5.859
+5.905 5.865 5.932 5.875 6.068 5.932
+LLaMA-3.1-8B
+6.55
+6.681 6.600
+6.752 6.636 6.848 6.696 7.089 6.793
+Mistral-7B-v0.1
+5.67
+5.705 5.685
+5.720 5.695 5.741 5.706 5.785 5.729
+Qwen2.5-1.5B
+9.42
+78.9
+965
+152
+1969
+4.4e4 1.2e4
+3.8e4 2.2e4
+Qwen3-1.7B
+17.10
+19.6
+21.6
+58.2
+79.7
+4031
+1015
+1.3e4
+2739
+this four-bit panel. Key penalties vary widely, including large failures in the smaller Qwen models. The result
+concerns these grids and bit width; it does not imply that values remain inexpensive at two bits.
+The grouping sweep in Table 2 holds four-bit precision fixed and varies channel group size under symmetric
+and min-offset affine quantization of both keys and values. Smaller groups give accurate reconstruction on the
+LLaMA and Mistral checkpoints. They do not repair Qwen2.5-1.5B: at 𝑔= 16, PPL is 78.9 under symmetric and
+965 under min-offset quantization, against 9.42 for FP16. Grid choice changes the failure’s magnitude without
+resolving it. Thus a successful local range on one model does not establish that the same representation is
+suitable on another.
+Changing the grouping axis can remove the same range pressure. With per-channel keys, min-offset calibration
+at head-wise scale scope reduces Qwen2.5-1.5B’s key-only penalty to 0.152 PPL. The zero-preserving alternative
+at that scope leaves 13.95 PPL. Sharing the min-offset scale across heads raises its penalty to 3.719 PPL
+(Appendix J.1). These comparisons show that origin and scale scope remain consequential after selecting an
+axis. They do not establish that per-channel keys are necessary: centring offers a different way to reduce the
+range pressure while retaining channel groups. The following experiments test that alternative directly.
+The survey evaluates whole windows in FP16 on an H100 NVL. Its per-channel ranges can see the complete
+window, so those results are descriptive layout comparisons rather than causal decoding estimates. The
+mechanism experiments instead select coordinates on independent calibration books and score one-token
+continuation after a common native prefix. We retain each protocol’s own controls and do not pool their
+3
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+absolute losses. Full protocol details are in Appendices J and A.
+3. Separating Reconstruction Effects
+3.1. Attention invariance and shared quantization ranges
+Write a key coordinate as 𝑘𝑡,𝑐= 𝜇𝑐+ 𝑢𝑡,𝑐, where 𝜇𝑐is fixed across positions. For a fixed query 𝑞, a common
+visible set 𝒥, and additive attention biases 𝛽𝑡, ordinary softmax satisfies in exact arithmetic [Namazifar et al.,
+2023]
+softmax𝑡∈𝒥
+(︁
+𝑞⊤(𝑘𝑡−𝜇)/
+√
+𝑑+ 𝛽𝑡
+)︁
+= softmax𝑡∈𝒥
+(︁
+𝑞⊤𝑘𝑡/
+√
+𝑑+ 𝛽𝑡
+)︁
+.
+(2)
+A channel block ℬ, however, has range
+𝑤𝑡= max
+𝑐∈ℬ(𝜇𝑐+ 𝑢𝑡,𝑐) −min
+𝑐∈ℬ(𝜇𝑐+ 𝑢𝑡,𝑐).
+Subtracting each channel’s mean can shrink this range even though the common vector shift does not affect
+exact attention. A single scalar origin for the block cannot remove the separation between its channel means.
+This is the range problem addressed by channel-wise shifting.
+The relevant attention error is the variation of 𝑞⊤(̂︀𝑘𝑡−𝑘𝑡)/
+√
+𝑑across visible positions. Its constant component
+cancels by Eq. (2). Unweighted key MSE retains that component and also ignores the query direction. Local
+attention divergence further depends on the native attention distribution; its consequences for model loss
+depend on values and later computation. These quantities describe different parts of the computation. To assess
+predictions, we intervene on the reconstructed keys and measure the resulting loss.
+3.2. Complete grids before output substitutions
+Our reference layout, KV4-MIX, uses zero-preserving four-bit keys in contiguous groups of 𝑔= 16 channels
+and zero-preserving four-bit values in one group per head and token. Keys enter the quantizer after key
+normalization, when present, and rotary position embeddings (RoPE) [Su et al., 2024]. The native grouped-
+query head mapping is retained [Ainslie et al., 2023]. Alongside the reference key grid, we test min-offset and
+symmetric grids with the same channel grouping. They differ in their origins and endpoint representation:
+min-offset uses the real group minimum, while the other grids represent zero explicitly. Appendix A.3 gives the
+exact grids and casts.
+Let 𝑆be a fixed set of persistent coordinates, 𝑁their unselected neighbours in touched blocks, and 𝑈all
+coordinates in untouched blocks. With 𝜇𝑆equal to the prefix mean on 𝑆and zero elsewhere, form the complete
+reconstructions
+𝐵= 𝑄(𝐾),
+𝐶= 𝑄(𝐾−1𝜇⊤
+𝑆) + 1𝜇⊤
+𝑆,
+𝐹= 𝐾.
+(3)
+The factorial selects 𝐵𝑆𝐵𝑁, 𝐶𝑆𝐵𝑁, 𝐵𝑆𝐶𝑁, or 𝐶𝑆𝐶𝑁, always retaining 𝐵𝑈. Native selected-coordinate controls
+use 𝐹𝑆𝐵𝑁and 𝐹𝑆𝐶𝑁. Full centring subtracts every channel’s mean and is a separate comparison; it is not the
+factorial’s joint substitution. The neighbours’ inputs are unchanged in 𝐶: their new outputs arise entirely from
+fitting a grid after shifting 𝑆.
+The native-selected control 𝐹𝑆𝐵𝑁retains native selected outputs while 𝐵𝑁still comes from the complete
+original grid (Figure 1). Comparing it with 𝐵𝑆𝐵𝑁changes the selected reconstruction while preserving the
+selected inputs’ influence on the neighbours’ grid.
+4
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+(a) Coordinate shifts with a shared block grid
+Native key
+𝑘𝑡
+Residual
+𝑘𝑡−𝑎𝑡
+Fit and apply 𝑄𝑔
+Range of all 16 channels
+One scale; one offset
+Reconstruction̂︀
+𝑘𝑡
+−𝑎𝑡
++𝑎𝑡
+Each coordinate has its own shift:̂︀𝑘𝑡= 𝑄𝑔(𝑘𝑡−𝑎𝑡) + 𝑎𝑡.
+The fitted grid is shared by selected coordinates and their block neighbours.
+(b) Output choices after fitting complete grids
+𝐵
+=
+𝑄𝑔(𝑘𝑡)
+𝐶
+= 𝑄𝑔(𝑘𝑡−𝜇𝑆) + 𝜇𝑆
+Copy
+outputs
+No refit
+Baseline
+𝐵𝑆𝐵𝑁
+Selected
+𝐶𝑆𝐵𝑁
+Neighbours
+𝐵𝑆𝐶𝑁
+Joint
+𝐶𝑆𝐶𝑁
+𝜇𝑆: fixed prefix mean on 𝑆; zero elsewhere.
+𝑆: selected coordinates. 𝑁: neighbours in touched blocks. Retain 𝐵𝑈elsewhere.
+Figure 1 | Coordinate shifts and output substitutions. (a) Subtract and restore the same coordinate-specific shift
+𝑎𝑡around quantization; each block fits one uniform grid to all 𝑔= 16 channels, sharing its scale and offset. (b)
+The fixed prefix mean 𝜇𝑆shifts only selected coordinates. Fit both complete grids before choosing baseline
+(𝐵) or centred (𝐶) outputs on selected coordinates 𝑆, neighbours 𝑁, or both; retain 𝐵𝑈in untouched blocks.
+Output choice neither removes coordinates from a grid nor refits it.
+Let 𝐿𝑋𝑌denote mean token negative log-likelihood (NLL) under selected source 𝑋and neighbour source 𝑌.
+Selected-only, neighbour-only, and joint gains are 𝐿𝐵𝐵−𝐿𝐶𝐵, 𝐿𝐵𝐵−𝐿𝐵𝐶, and 𝐿𝐵𝐵−𝐿𝐶𝐶. We also measure
+the neighbour gain after selected outputs are centred or native. These are conditional intervention effects for
+the specified coordinates, grids, and model computation. They can be negative, and interactions prevent a
+unique additive allocation of loss. Selected-only recovery close to the joint recovery establishes sufficiency
+under that hybrid; it does not assign a fixed fraction of total quantization loss to the selected coordinates.
+3.3. Calibration and causal continuation
+Controlled experiments use Qwen2.5-1.5B, StableLM-2-1.6B, Qwen3-1.7B, and a Qwen2.5-7B replication. Eight
+PG19 calibration books select persistent coordinates independently of evaluation loss: the maximum across
+books of absolute temporal mean divided by sample standard deviation must exceed 5. First-layer masks contain
+44/256 coordinates in Qwen2.5-1.5B, 686/2048 in StableLM, and 34/1024 in Qwen3. Selector comparisons
+vary this threshold, the calibration books, and coordinate identity (Appendix C.1).
+Evaluation uses eight disjoint PG19 books and thirty nonoverlapping 2048-token WikiText-103 test windows.
+A native FP16 prefix of 128 tokens supplies each window’s fixed centring mean. We score 1920 labels under
+a common schedule: one native-prefix prediction and 1919 one-token continuation predictions. First-layer
+interventions retain native values and all other layers’ keys, so incoming keys and queries at the intervened layer
+agree across arms. Whole-model experiments instead quantize keys and values in every layer; later inputs then
+respond to earlier quantization. All arms have contemporaneous FP16 controls. Appendix A gives checkpoints,
+5
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+masks, and execution details.
+Loss is negative log-likelihood (NLL) in nats per token. Unless stated otherwise, intervals are paired, point-
+wise 95% intervals from 20,000 text-bootstrap resamples. Selector and whole-model comparisons also use
+approximate simultaneous intervals for declared contrast families. A WikiText sensitivity analysis resamples
+six consecutive blocks of five windows. These intervals condition on the calibration books and masks; the
+blocks need not be independent (Appendix C.3). Quality experiments reconstruct FP16 tensors before ordinary
+attention, with FP32 range and mean arithmetic and FP64 loss accumulation. Packed execution is measured
+separately in Section 7.4.
+4. Projection Bias as a Source of Persistent Offsets
+4.1. The rotated key-projection bias
+Let ℎ𝑡be the input to a head’s key projection, after input normalization. If no nonlinear key normalization
+intervenes between a biased linear projection and RoPE, then in exact arithmetic
+𝑘𝑡= 𝑅𝑡(𝑊𝐾ℎ𝑡+ 𝑏𝐾) = 𝑅𝑡𝑊𝐾ℎ𝑡+ 𝑅𝑡𝑏𝐾.
+(4)
+The Qwen2.5 and StableLM checkpoints satisfy this architectural condition. The magnitude of the parameter
+component relative to the input-dependent component is an empirical property of each layer.
+Figure 2 compares first-layer temporal means with the means predicted from 𝑅𝑡𝑏𝐾, without fitting a coefficient.
+The correspondence holds on calibration text and all 38 evaluation texts. Subtracting the analytic rotated
+bias from captured native keys leaves only 0.0254% of their squared energy in Qwen2.5-1.5B and 0.503% in
+StableLM-2-1.6B. These tokenwise residual fractions are distinct from the figure’s temporal-mean residuals. The
+attribution uses ideal FP64 rotary arithmetic against native FP16 keys. The 44 selected Qwen2.5-1.5B coordinates
+contain 99.96% of first-layer key-bias energy, linking this parameter source to the selected coordinates in our
+factorial.
+The largest first-layer bias coordinates rotate slowly in Qwen2.5-1.5B and are mostly unrotated in StableLM.
+This accounts for their large means and small temporal variation, without implying that a slowly rotating
+component cancels from attention. Qwen3 has persistent coordinates despite having no query/key projection
+bias and applying Q/K RMSNorm before RoPE. Appendix A.2 gives the rotary calculation and the different
+bias-energy profiles across model depth.
+4.2. Reconstructing the parameter component
+The known component supplies a reconstruction intervention separate from the empirical-mean factorial. Let 𝜇
+be a layer’s fixed mean over its first 128 native keys. Prefix-mean and parameter reconstruction respectively usê︀
+𝑘mean
+𝑡
+= 𝑄(𝑘𝑡−𝜇) + 𝜇,̂︀
+𝑘bias
+𝑡
+= 𝑄(𝑘𝑡−𝑅𝑡𝑏𝐾) + 𝑅𝑡𝑏𝐾.
+(5)
+Restoration retains the original component; the position-dependent 𝑅𝑡𝑏𝐾generally cannot be omitted by fixed-
+shift invariance. The parameter representation requires no activation-mean calibration, while the quantizer still
+fits a range to each residual group.
+Under the same first-layer protocol, parameter reconstruction brings NLL within 0.0004 nats of FP16 in both
+biased architectures, under every grid and corpus. With keys and values quantized throughout Qwen2.5-1.5B,
+6
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+(a) Qwen2.5-1.5B
+-200
+0
+200
+Mean of rotated key bias, RtbK
+-300
+-200
+-100
+0
+100
+200
+300
+Measured mean key
+Residual RMS: 0.250
+Mean-key RMS: 68.92
+(b) StableLM-2-1.6B
+-50
+-25
+0
+25
+50
+Mean of rotated key bias, RtbK
+-40
+-20
+0
+20
+40
+Measured mean key
+Residual RMS: 0.194
+Mean-key RMS: 6.76
+Identity
+Other coordinates
+Selected coordinates
+Figure 2 | Key-projection bias predicts large first-layer key means without a fitted coefficient. Each KV-
+head/channel point compares native temporal means with means of 𝑅𝑡𝑏𝐾over eight 2048-token PG19 calibration
+books. Analytic FP64 RoPE is compared with native FP16 keys. Residual root-mean-square (RMS) error measures
+temporal-mean vector differences, not tokenwise residuals.
+zero-preserving WikiText NLL falls from 9.1162 to 2.2135, against 2.1986 for FP16. The 7B all-layer penalties
+fall to 0.0090 nats on PG19 and 0.0098 on WikiText. This is a whole-model result and does not localize the
+remaining error by depth.
+Parameter reconstruction also has lower NLL than prefix centring in every StableLM grid, corpus, and scope
+comparison, with all twelve paired intervals excluding zero. Qwen’s differences are smaller and can favour
+prefix centring, as in the first-layer PG19 min-offset comparison. These shifts differ in both their source and
+their positional variation; the next controls separate the two choices.
+Appendices F.1 and B specify the arithmetic and report absolute losses and matched subtract/add controls that
+omit quantization.
+4.3. Mean removal and positional tracking
+Write 𝑠𝑡= 𝑅𝑡𝑏𝐾and let its fixed prefix mean be
+𝑐=
+1
+128
+∑︁
+𝑢<128
+𝑠𝑢.
+Comparing 𝑄(𝑘𝑡−𝑐)+𝑐with 𝑄(𝑘𝑡−𝑠𝑡)+𝑠𝑡holds the parameter source fixed and tests the benefit of following
+its trajectory. The tests quantize every layer in both smaller biased models under all three grids and both
+corpora.
+StableLM benefits from following the trajectory: replacing 𝑐by 𝑠𝑡lowers NLL on every evaluation text under
+every grid. Aggregate reductions are 0.100–0.176 nats on PG19 and 0.0247–0.0539 on WikiText, with all
+six paired intervals excluding zero. The mean of the parameter component alone does not account for this
+improvement; its positional trajectory also matters.
+7
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 3 | Positional tracking versus the fixed parameter-prefix shift at matched endpoints: 𝐺(𝑇) is fixed-minus-
+positional NLL (nats/token) at 𝑇. Paired-increase intervals use a three-comparison Bonferroni adjustment for
+nominal 95% family coverage. Appendix F.3 gives protocols, absolute losses, per-book changes and arithmetic
+controls.
+Model
+Books
+𝑇
+𝐺(2K)
+𝐺(𝑇)
+Increase [adjusted interval]
+StableLM
+7
+4K
+0.1366
+0.2606
++0.1239 [+0.0615, +0.1958]
+Qwen2.5
+7 16K
+0.0010
+0.0123
++0.0113 [+0.0008, +0.0234]
+In Qwen2.5-1.5B, the fixed parameter mean captures most of the severe failure’s recovery. Tracking adds smaller
+gains, and three of six paired intervals include zero. Appendix F.2 reports the complete shift comparisons,
+including a hybrid that also removes the residual prefix mean, cast-only controls, and interventions retaining
+native values or first-layer keys.
+Positional tracking also remains effective farther into the continuation. On seven held-out PG19 books, Sta-
+bleLM’s NLL advantage over the fixed parameter-prefix shift nearly doubles, from 0.1366 nats/token at 2048
+tokens to 0.2606 at 4096 tokens, with an increase on every book. In Qwen2.5, the corresponding advantage
+increases from 0.0010 at 2048 tokens to 0.0123 at 16384 tokens on seven matched books. Table 3 gives the
+paired increases and their adjusted intervals. Each endpoint scores the final 512 labels of the same book
+continuations under min-offset K4/V4. The fixed shift remains the mean of the parameter trajectory over the
+native prefix.
+5. Which Reconstructed Outputs Affect Prediction?
+5.1. Shifted outputs suffice for the severe four-bit repair
+In Qwen2.5-1.5B, changing selected outputs alone lowers first-layer zero-preserving NLL from 9.037 to 2.205,
+close to the FP16 loss of 2.199. Selected-only recovery is nearly as large as joint recovery across all three grids
+and both corpora. The same ordering holds in Qwen2.5-7B, where selected-only loss is within 0.0124 nats of
+joint repair on both corpora. Thus the severe four-bit failure cannot be attributed solely to the reconstruction of
+the selected coordinates’ neighbours. Min-offset endpoint representation also leaves errors on interior selected
+coordinates (Appendix B).
+The neighbours still matter conditionally. On Qwen2.5-1.5B WikiText, their substitution alone hurts under
+zero-preserving and symmetric quantization. Once selected outputs are centred or native, the same substitution
+helps under all three grids, by 0.0062–0.0194 nats, with all paired intervals above zero. Selected-only recovery
+therefore coexists with a smaller useful change to the surrounding outputs.
+5.2. Lower precision exposes the surrounding reconstruction
+Holding the masks, texts, and groups fixed while reducing key precision changes this balance (Table 4; Figure 3).
+At two bits on Qwen2.5-1.5B WikiText, selected-only NLL is 4.5744, compared with 2.2028 after joint repair
+and 2.1986 for FP16. The conditional neighbour gain grows from 0.0194 nats at four bits to 2.3716 at two bits.
+Its paired increase is 2.35 nats [2.03, 2.70] on WikiText and 3.04 [2.78, 3.27] on PG19. Native-selected controls
+retain substantial two-bit neighbour gains as well. StableLM also has a larger conditional neighbour gain at two
+than at four bits, with both paired intervals excluding zero.
+8
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 4 | First-layer WikiText NLL and conditional neighbour gain (nats/token). Layer-0 min-offset keys use
+𝑔= 16; values and other keys remain FP16. 𝐵𝐵: uncentred; 𝐶𝐵: selected outputs changed; 𝐵𝐶: neighbours
+changed; 𝐶𝐶: both; 𝐹𝐵: native selected outputs with baseline neighbours; Full: all coordinates centred. The
+last column gives neighbour gain after changing selected outputs. Appendix B.1 covers both corpora and all
+paired intervals.
+Bits Baseline Selected Neighbours
+Both
+Native 𝑆
+Full
+Neighbour gain
+𝐵𝐵
+𝐶𝐵
+𝐵𝐶
+𝐶𝐶
+𝐹𝐵
+centring
+𝐿𝐶𝐵−𝐿𝐶𝐶
+Qwen2.5-1.5B (FP16: 2.1986)
+4
+6.9397
+2.2181
+6.7683
+2.1987
+2.2180
+2.1986
++0.0194
+3
+9.0312
+2.4001
+9.0270
+2.1992
+2.3809
+2.1996
++0.2008
+2
+9.0292
+4.5744
+8.9178
+2.2028
+4.3818
+2.2026
++2.3716
+StableLM-2-1.6B (FP16: 2.1852)
+4
+2.2137
+2.1923
+2.2084
+2.1874
+2.1921
+2.1886
++0.0050
+3
+2.2542
+2.2226
+2.2507
+2.2019
+2.2216
+2.2036
++0.0206
+2
+2.3471
+2.3118
+2.3243
+2.2748
+2.3192
+2.2817
++0.0370
+Qwen3-1.7B (FP16: 2.7972)
+4
+2.9901
+2.9651
+2.9183
+2.8976
+2.9199
+2.7993
++0.0675
+3
+3.2047
+3.2908
+3.1940
+3.2432
+2.8616
+2.8189
++0.0476
+2
+5.8490
+4.5696
+5.6101
+4.6653
+3.2064
+3.0935
+−0.0957
+Persistence alone does not specify a beneficial reconstruction. At three bits on Qwen3 WikiText, native selected
+outputs lower NLL from 3.2047 to 2.8616, whereas their centred reconstruction raises it to 3.2908, with identical
+neighbours. PG19 has the same ordering. Native restoration helps, whereas the centred reconstruction hurts.
+Full centring improves loss at all three precisions, including this case. Appendix B.1 reports the complete
+precision comparison and its uncertainty.
+5.3. The selected set bounds the attribution
+Lowering Qwen2.5’s persistence threshold from 5 to 2 expands the first-layer mask from 44 to 54 coordinates.
+At two bits on WikiText, selected-only NLL falls from 4.5744 to 2.6253, while joint NLL changes little (2.2028
+to 2.2017). The approximately 1.95-nat transfer remains resolved under the simultaneous and blocked analyses
+and on PG19. In Qwen3, thresholds 2 and 3 reverse the harmful three-bit selected effect seen at threshold 5,
+while replacement calibration books do not. Changing the mask changes both the centring intervention and the
+partition used for attribution. The effects belong to that specified intervention; neither group has an intrinsic
+share of loss. Appendix I gives selector, random-mask, group-size, and depth comparisons.
+6. From Persistent Inputs to Varying Quantization Error
+A constant key shift cancels from attention, but its quantization error need not be constant. Figure 4 removes
+each error’s within-text constant component and compares the remaining temporal variability with that of the
+native key. For most selected Qwen2.5-1.5B coordinates, baseline error varies more than the original signal
+does. Centring sharply reduces it under all three grids, although some exactly represented endpoints acquire a
+small error. The coordinates associated with the large offsets can themselves suffer from the coarse range they
+help create.
+9
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Selected only
+Neighbours only
+Joint repair
+(a) Qwen2.5-1.5B, PG19
+2
+3
+4
+Key bits
+0
+2
+4
+6
+NLL gain (nats/token)
+(b) StableLM-2-1.6B, PG19
+2
+3
+4
+Key bits
+0.00
+0.05
+0.10
+0.15
+0.20
+(c) Qwen3-1.7B, PG19
+2
+3
+4
+Key bits
+-0.25
+0.00
+0.25
+0.50
+0.75
+1.00
+(d) Qwen2.5-1.5B, WikiText
+2
+3
+4
+Key bits
+0
+2
+4
+6
+NLL gain (nats/token)
+(e) StableLM-2-1.6B, WikiText
+2
+3
+4
+Key bits
+0.00
+0.02
+0.04
+0.06
+0.08
+(f) Qwen3-1.7B, WikiText
+2
+3
+4
+Key bits
+0.0
+0.5
+1.0
+1.5
+Figure 3 | Selected-only, neighbour-only and joint NLL gains relative to each precision’s uncentred baseline.
+Positive gains lower loss; bars are paired pointwise 95% text-bootstrap intervals. Panels use separate linear
+vertical scales. First-layer min-offset keys use 𝑔= 16; values and other keys remain FP16. Masks and texts
+are fixed across precisions. Selected and joint gains separate at two bits in Qwen2.5; Qwen3’s selected effect
+changes sign.
+Two rounding effects make such variation possible. Changing block extrema move the fitted grid, so even a
+constant maximum can reconstruct differently across positions under the zero-preserving rule. Small native
+fluctuations can also change the quantization code. Write a position’s affine grid as 𝑄𝑡(𝑥) = Δ𝑡𝑐𝑡(𝑥) + 𝑜𝑡,
+where 𝑐𝑡(𝑥) is its integer code. For a fixed reference ¯𝑘, let 𝑢𝑡= 𝑘𝑡−¯𝑘, 𝑒𝑡= 𝑄𝑡(𝑘𝑡) −𝑘𝑡, and 𝑝𝑡= 𝑄𝑡(¯𝑘) −¯𝑘.
+Before the final dtype cast,
+𝑒𝑡−𝑝𝑡= Δ𝑡[𝑐𝑡(𝑘𝑡) −𝑐𝑡(¯𝑘)] −𝑢𝑡.
+(6)
+Equal codes leave only −𝑢𝑡; a one-code disagreement introduces a full grid step. Min-offset quantization
+represents endpoints exactly in real arithmetic when the scale floor is inactive; interior coordinates still
+round on the shared grid. The step and code boundaries change with precision, so an interior coordinate’s
+reconstruction error need not decrease monotonically with the number of bits.
+The native-key measurements distinguish these effects. Applying each native grid to the constant full-window
+channel mean accounts for little of Qwen2.5-1.5B’s temporal error. Among its 33 selected coordinates that
+10
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+(a) Zero-preserving
+0.6
+1
+2
+Native temporal
+standard deviation
+0
+10−2
+10−1
+100
+101
+Temporal error
+standard deviation
+(b) Min-offset
+0.6
+1
+2
+Native temporal
+standard deviation
+(c) Symmetric
+0.6
+1
+2
+Native temporal
+standard deviation
+Neighbours: uncentred
+Selected: uncentred
+Selected: centred
+Figure 4 | First-layer temporal key error in Qwen2.5-1.5B. Each head/channel point pools within-text variances
+over all 30 WikiText windows before taking the square root; errors are demeaned within each text. All 44
+independently selected coordinates and 36 unselected block neighbours are shown. Vertical lines join baseline
+and centred selected outputs. Above the dashed identity line, error exceeds native variability: 34, 34, and 35
+selected coordinates under the respective baseline grids, versus none after centring. The linear vertical segment
+below 0.01 retains zero-error endpoints.
+never reach a native block endpoint, the key and its mean receive different min-offset codes in only 2.91% of
+WikiText events, yet those events carry 60.00% of temporal-error squared energy. Every disagreement is one
+code. The corresponding PG19 fraction is 61.19%. These errors arise before the final FP16 cast. Appendix D
+gives the fixed-input probes, other grids, endpoint example, and casting controls.
+Native-query measurements connect the reconstruction errors to attention. We project key error onto the
+native query, remove its constant component across visible keys, and measure projected MSE and attention
+KL. The min-offset diagnostic evaluates the same reconstructions and precisions as Section 5.2. At two bits on
+Qwen2.5-1.5B WikiText, the conditional neighbour substitution reduces projected MSE from 445.7 to 16.06 and
+KL from 19.00 to 0.390, alongside the NLL reduction from 4.5744 to 2.2028. Both local metrics and NLL show
+larger conditional improvements at two and three bits than at four bits under pointwise paired comparisons.
+Improving the local metrics does not guarantee an improvement in prediction. At three bits on Qwen3 WikiText,
+selected substitution reduces projected MSE by 1.22 and KL by 0.127, yet increases NLL by 0.0861 nats.
+StableLM at two bits gives the reverse ordering: both local errors increase while NLL falls by 0.0353 nats. Both
+patterns hold on PG19, with all corresponding pointwise intervals excluding zero. Local errors describe the
+attention distribution on native inputs; values and later computation determine its consequences for prediction.
+Appendix E.4 gives both corpora, and Appendix E.3 derives the projected-error interaction between coordinate
+groups.
+7. Representation Choices in the Whole Model
+11
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 5 | Whole-model WikiText NLL (nats/token) across key/value precisions. Every layer uses min-
+offset channel-16 keys and its original threshold-5 mask; values use zero-preserving per-head/token grids.
+𝐵𝐵, 𝐶𝐵, 𝐵𝐶, 𝐶𝐶, 𝐹𝐵: Table 4’s output sources; Full: all coordinates centred. All rows include later-layer
+feedback. Appendix C.2 gives PG19 losses and paired uncertainty.
+K/V
+BB
+CB
+BC
+CC
+FB
+Full
+Qwen2.5-1.5B; FP16 = 2.1986
+4/4
+6.9991
+2.2433
+6.8003
+2.2141
+2.2416
+2.2122
+2/4
+9.2057
+5.9500
+9.1272
+2.5192
+5.6666
+2.4941
+3/4
+9.0524
+2.5100
+9.0895
+2.2435
+2.4721
+2.2426
+2/2
+9.8291
+7.7236
+9.2916
+4.0335
+7.5175
+4.1008
+3/3
+9.2506
+2.6076
+9.2903
+2.2771
+2.5874
+2.2741
+StableLM-2-1.6B; FP16 = 2.1852
+4/4
+2.2566
+2.2294
+2.2440
+2.2164
+2.2275
+2.2305
+2/4
+5.1982
+5.2186
+4.9295
+4.8693
+5.0858
+4.7434
+3/4
+2.5993
+2.5285
+2.5103
+2.4075
+2.5157
+2.4680
+2/2
+5.5242
+5.5556
+5.3378
+5.2770
+5.4299
+5.0967
+3/3
+2.6207
+2.5460
+2.5341
+2.4303
+2.5272
+2.4891
+Qwen3-1.7B; FP16 = 2.7972
+4/4
+3.0573
+3.0441
+2.9838
+2.9633
+3.0054
+2.8020
+2/4
+10.2127
+9.9372
+8.0119
+7.6437
+7.7756
+5.0265
+3/4
+4.2776
+4.5236
+3.5270
+3.6471
+3.3808
+3.1149
+2/2
+10.2431
+9.7545
+8.7004
+8.4504
+8.5265
+5.6733
+3/3
+4.4205
+4.7011
+3.6011
+3.7519
+3.4551
+3.1085
+7.1. Repair across layers
+Whole-model interventions apply each output policy in every layer, using its calibrated mask and quantizing
+values as well. Complete grids are fitted before choosing outputs within an arm; later-layer inputs respond
+to earlier quantization. These are therefore policy comparisons rather than isolated first-layer effects. Table 5
+reports all five key/value precision pairs. Primary effects and paired precision changes use the 30-contrast
+simultaneous family in Appendix C.3.
+The large two-bit conditional neighbour effect persists in Qwen2.5. At K2/V4 on WikiText, selected-only NLL is
+5.9500, compared with 2.5192 after joint reconstruction and 2.1986 for FP16. The conditional neighbour gain
+exceeds its K4/V4 counterpart by 3.402 nats [2.955, 3.848], also resolved on PG19 and under WikiText blocking.
+Joint reconstruction nevertheless leaves a substantial native loss gap, which grows further when values also use
+two bits.
+First-layer findings need not carry over unchanged. Qwen3’s selected reconstruction remains harmful at
+three-bit keys on both corpora, while its K2/V4 conditional neighbour substitution helps, reversing the isolated
+first-layer WikiText direction. StableLM’s two-bit selected effects also fail to retain their positive first-layer
+estimates. Appendix C.2 gives all arms, value-precision comparisons, native-selected controls, and uncertainty.
+12
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+7.2. Representation choices
+Token grouping fits each channel’s range across positions. A fixed channel offset then translates the min-offset
+grid without changing its reconstruction error in exact arithmetic. Each range contains one channel, so offsets
+of different channels no longer compete for its quantization levels. We compare channel groups of 16 with
+token groups of 32, holding the 𝑅= 128 native-key buffering schedule fixed. The closing query reads native
+keys; later queries read the sealed reconstruction. Grouping axis, group size, and storage cost still differ.
+At K2/V4, token grouping has lower NLL than fully centred channel grouping in all three models on both
+corpora, with simultaneous representation-family intervals excluding zero, including WikiText blocking. On
+WikiText, the losses are 2.2636 versus 2.3241 in Qwen2.5, 2.2356 versus 3.5697 in StableLM, and 2.8583 versus
+3.4177 in Qwen3. Matching the native buffer therefore does not remove these differences. This ordering is not
+universal: at K4/V4, fully centred buffered channels outperform token grouping on Qwen3 WikiText by 0.0262
+nats [0.0096, 0.0429], also resolved under blocking.
+Positional bias reconstruction can improve token grouping too. At K2/V4 and K2/V2 it lowers loss in both
+eligible models on both corpora, with all simultaneous intervals excluding zero under both text and WikiText
+block analyses. At K2/V4 on WikiText, NLL falls from 2.2636 to 2.2509 in Qwen2.5 and from 2.2356 to 2.2220
+in StableLM. Four-bit token-bias differences are unresolved throughout. These controls distinguish removal of
+fixed channel offsets from reconstruction of a position-dependent component.
+Appendix C.2 gives every common-buffer representation and its absolute loss. Separate pre-RoPE tests retain
+uncentred degradation in both biased models; subtracting the static projection bias repairs it (Appendix F.4).
+7.3. Generation
+Generation after native prefill evaluates 150 LongBench examples per Qwen checkpoint, with 30 examples from
+each of five tasks and prompts of 1192–17,929 tokens [Bai et al., 2024]. Parameter reconstruction improves
+the uncentred cache’s aggregate score by 19.52 points [15.06, 24.25] at 1.5B and 16.21 [9.97, 22.34] at 7B.
+Comparisons with prefix centring, token grouping, and FP16 remain unresolved at both sizes. These intervals
+do not establish equivalence among the corrected representations. Appendix G reports all task outcomes and
+the native-prefill protocol.
+7.4. Packed storage and execution
+The packed reference matches its unpacked counterparts bitwise on all 2304 tested prediction logits and reduces
+retained cache storage by 64.43% at 1.5B and 65.32% at 7B, including metadata and rotary state. It reconstructs
+tensors before ordinary attention; decode takes 2.70–9.21 times as long as FP16 across the tested contexts.
+Appendix H gives the equivalence checks, storage accounting, temporary allocations, and complete timings.
+A separate fused implementation of the uncentred reference layout achieves 3.30× cache compression and
+supports a larger decode batch on LLaMA-3.1-8B. Its peak throughput is 0.94× FP16, and its full attention path
+remains slower than decode-specialized cuDNN. Appendix K gives the measured region and both baselines.
+These measurements establish an implementation of the local layout; they do not measure a fused implementation
+of either correction.
+13
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+8. Related Work
+Channel offsets and affine shifts are established quantization tools. OS+ identifies separated activation intervals
+as a cause of inflated shared ranges [Wei et al., 2023]. SageAttention describes keys as a large shared bias
+plus a small token-dependent signal and subtracts their empirical mean [Zhang et al., 2025]. WKVQuant
+learns KV-channel shifts and scales and absorbs them into projection weights and biases [Yue et al., 2024]; its
+affine transformation includes choosing the projection bias as the shift. OptR and NOVA-KV use data-derived
+post-RoPE key means in cache compression [Yun et al., 2026, Fernández-Menduiña et al., 2026]. We study which
+reconstructed outputs account for the loss changes produced by centring. Measured projection-bias attribution
+supplies one concrete source and a shift whose positional effects can be tested separately.
+KIVI and KVQuant use per-channel key representations to limit shared range distortion [Liu et al., 2024b, Hooper
+et al., 2024]; KVQuant also quantizes keys before RoPE. QuaRot and SpinQuant redistribute outliers through
+fixed or learned rotations [Ashkboos et al., 2024, Liu et al., 2024a]. These methods motivate the representation
+comparisons, while the complete-grid interventions hold a specified quantizer fixed and separate changes in its
+reconstructed outputs.
+Large activation phenomena have other sources and roles. Massive Activations studies extreme hidden ac-
+tivations at particular tokens [Sun et al., 2024]; StreamingLLM studies attention to initial sink tokens [Xiao
+et al., 2024]. InsertQuant removes spike states and restores calibrated key/value templates at selected sink
+tokens [Chen et al., 2026]. These token-associated states differ from a projection parameter added at every
+position. Cerebras-GPT reports growth of key-projection biases under FP16 training arithmetic [Dey et al.,
+2023], offering a possible explanation for their origin but no determination of how the present checkpoints
+acquired them.
+9. Limitations
+The broad four-bit survey and the continuation experiments use different protocols and environments. Their
+absolute losses are not pooled, and the survey’s aggregate records do not support paired intervals for every
+layout contrast. The uncentred fused-kernel measurements do not measure the parameter-shifted correction.
+The interventions estimate conditional effects for specified masks, grids, and schedules. They provide neither a
+unique additive loss decomposition nor a universal selector. Uncertainty conditions on the calibration books
+and masks; PG19 has eight evaluation books, and the WikiText block check does not establish independent
+sampling units. Whole-model sensitivity to recalibrating per-layer masks is untested. Isolated depth tests cover
+two additional Qwen2.5-1.5B layers. The parameter decomposition applies to biased linear projections without
+intervening nonlinear key normalization; Qwen3 has persistent offsets outside this architectural case.
+Native-input diagnostics omit quantized upstream feedback. Whole-model and generation tests incorporate it
+during continuation after native prefill. Generation covers five tasks and 150 examples per Qwen checkpoint.
+The layout comparisons match the value rule and scoring schedule, and the common-buffer tests match key
+sealing; grouping size and storage cost still differ. These are not complete reproductions of KIVI, KVQuant,
+SageAttention, or WKVQuant at equal realized cost. Packed corrected-cache timings use a batch-one reference
+that reconstructs tensors before ordinary attention.
+14
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+10. Conclusion
+Local KV-cache quantization depends on which coordinates share a range and how that range is represented. A
+broad survey finds small four-bit value penalties but substantial key sensitivity. Persistent key offsets explain a
+severe failure: an offset that cancels in exact attention can become position-varying rounding error. In eligible
+biased projections, the known parameter component supplies a measured source and an effective reconstruction.
+Fixed mean removal captures most of Qwen2.5’s recovery; StableLM also benefits from following the positional
+trajectory.
+Complete-grid substitutions identify which changed outputs affect prediction. In Qwen2.5, selected outputs
+suffice for almost all four-bit recovery, while lower precision exposes conditional neighbour effects whose
+attribution depends on the selected set. Local error improvements alone do not determine the loss change.
+Whole-model tests establish both the repair and its boundary: centring can retain an accurate four-bit channel
+layout, while token grouping gives lower loss at two-bit keys across the tested panel.
+References
+Joshua Ainslie, James Lee-Thorp, Michiel de Jong, Yury Zemlyanskiy, Federico Lebrón, and Sumit Sanghai.
+Gqa: Training generalized multi-query transformer models from multi-head checkpoints. arXiv preprint
+arXiv:2305.13245, 2023.
+Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L. Croci, Bo Li, Martin Jaggi, Dan Alistarh, Torsten Hoefler,
+and James Hensman. Quarot: Outlier-free 4-bit inference in rotated LLMs. arXiv preprint arXiv:2404.00456,
+2024.
+Yushi Bai, Xin Lv, Jiajie Zhang, Hongchang Lyu, Jiankai Tang, Zhidian Huang, Zhengxiao Du, Xiao Liu, Aohan
+Zeng, Lei Hou, Yuxiao Dong, Jie Tang, and Juanzi Li. LongBench: A bilingual, multitask benchmark for
+long context understanding. In Proceedings of the 62nd Annual Meeting of the Association for Computational
+Linguistics (ACL 2024), 2024.
+Yung-Chin Chen, Chung Peng Lee, Ze-Wei Liou, and Naveen Verma. Massive spikes in LLMs are bias vectors:
+Mechanistic uncovering and spike-free quantization. arXiv preprint arXiv:2606.02288, 2026. URL https:
+//arxiv.org/abs/2606.02288.
+Nolan Dey, Gurpreet Gosal, Zhiming (Charles) Chen, Hemant Khachane, William Marshall, Ribhu Pathria,
+Marvin Tom, and Joel Hestness. Cerebras-GPT: Open compute-optimal language models trained on the
+Cerebras wafer-scale cluster. arXiv preprint arXiv:2304.03208, 2023. URL https://arxiv.org/abs/
+2304.03208.
+Samuel Fernández-Menduiña, Amir Ziashahabi, Eduardo Pavez, Antonio Ortega, and Salman Avestimehr. Spend
+bits where queries look: KV cache vector quantization with attention-preserving transforms. arXiv preprint
+arXiv:2608.04074, 2026.
+Coleman Hooper, Sehoon Kim, Hiva Mohammadzadeh, Michael W. Mahoney, Yakun Sophia Shao, Kurt Keutzer,
+and Amir Gholami. Kvquant: Towards 10 million context length llm inference with kv cache quantization.
+arXiv preprint arXiv:2401.18079, 2024.
+15
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Zechun Liu, Changsheng Zhao, Igor Fedorov, Bilge Soran, Dhruv Choudhary, Raghuraman Krishnamoorthi,
+Vikas Chandra, Yuandong Tian, and Tijmen Blankevoort. Spinquant: LLM quantization with learned rotations.
+arXiv preprint arXiv:2405.16406, 2024a.
+Zirui Liu, Jiayi Yuan, Hongye Jin, Shaochen Zhong, Zhaozhuo Xu, Vladimir Braverman, Beidi Chen, and Xia Hu.
+Kivi: A tuning-free asymmetric 2bit quantization for kv cache. arXiv preprint arXiv:2402.02750, 2024b.
+Mahdi Namazifar, Devamanyu Hazarika, and Dilek Hakkani-Tür. Role of bias terms in dot-product attention.
+arXiv preprint arXiv:2302.08626, 2023. URL https://arxiv.org/abs/2302.08626.
+Jianlin Su, Murtadha Ahmed, Yu Lu, Shengfeng Pan, Wen Bo, and Yunfeng Liu. RoFormer: Enhanced transformer
+with rotary position embedding. Neurocomputing, 568:127063, 2024. doi: 10.1016/j.neucom.2023.127063. URL
+https://doi.org/10.1016/j.neucom.2023.127063.
+Mingjie Sun, Xinlei Chen, J. Zico Kolter, and Zhuang Liu. Massive activations in large language models. In First
+Conference on Language Modeling (COLM), 2024. URL https://arxiv.org/abs/2402.17762.
+Xiuying Wei, Yunchen Zhang, Yuhang Li, Xiangguo Zhang, Ruihao Gong, Jinyang Guo, and Xianglong Liu.
+Outlier Suppression+: Accurate quantization of large language models by equivalent and effective shifting
+and scaling. In Proceedings of the 2023 Conference on Empirical Methods in Natural Language Processing, pages
+1648–1665. Association for Computational Linguistics, 2023. doi: 10.18653/v1/2023.emnlp-main.102. URL
+https://aclanthology.org/2023.emnlp-main.102/.
+Guangxuan Xiao, Yuandong Tian, Beidi Chen, Song Han, and Mike Lewis. Efficient streaming language
+models with attention sinks. In International Conference on Learning Representations (ICLR), 2024. URL
+https://arxiv.org/abs/2309.17453.
+Yuxuan Yue, Zhihang Yuan, Haojie Duanmu, Sifan Zhou, Jianlong Wu, and Liqiang Nie. WKVQuant: Quantizing
+weight and key/value cache for large language models gains more. arXiv preprint arXiv:2402.12065, 2024.
+Vincent-Daniel Yun, Woosang Lim, Minsoo Cheong, Sunwoo Lee, Murali Annavaram, Sai Praneeth Karimireddy,
+and Sungjoo Yoo. Output-aware rotation for INT2 KV-cache quantization. arXiv preprint arXiv:2608.02691,
+2026.
+Jintao Zhang, Jia Wei, Haofeng Huang, Pengle Zhang, Jun Zhu, and Jianfei Chen. SageAttention: Accurate 8-bit
+attention for plug-and-play inference acceleration. In International Conference on Learning Representations
+(ICLR), 2025.
+16
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+A. Continuation protocol
+A.1. Text, calibration, and scored labels
+The controlled continuation experiments use the PG19 test split: the first 2048 tokens of eight books for mask
+calibration and eight disjoint books for evaluation. Cross-corpus evaluation uses the first 30 nonoverlapping
+2048-token windows of the WikiText-103 raw test split. Empty WikiText entries are removed and the retained
+entries are joined by two newlines, without stripping their contents. Each checkpoint uses its own tokenizer
+with special tokens enabled. If a tokenizer declares a beginning-of-sequence token but does not emit it at the
+start of the stream, the first token of each window is replaced by that token. All window lengths remain 2048.
+The two Qwen2.5 checkpoints use identical token streams and windows for these texts.
+Each evaluation window has a fresh cache and positions 0–2047. A clean FP16 pass over positions 0–127
+supplies prefix keys and values in every layer. Prefix-centring arms fit an FP32 mean separately for each window,
+layer, KV head, and channel. All arms start from the same clean prefix tensors; each reconstructs its own cache
+before continuation. The fitted means remain fixed during later updates. Selecting a mask on independent books
+and fitting a mean from the current request’s prefix are separate operations. Parameter-bias reconstruction uses
+checkpoint parameters in place of that request-specific mean.
+The scored targets are positions 128–2047: 1920 labels per window. The clean-prefix state at position 127
+predicts label 128 identically for every arm. Inputs 128–2046 produce the remaining 1919 predictions using the
+reconstructed cache. Reported NLL is the sum of these token losses divided by 1920; perplexity is its exponential.
+No earlier prefix label enters this endpoint.
+A.2. Model architectures and positional transformations
+Both Qwen2.5 checkpoints have 28 layers and head dimension 128, with two KV heads in the 1.5B model and
+four in the 7B model. Their rotary transformation pairs coordinates (𝑗, 𝑗+ 64) and uses base 106. StableLM has
+24 layers, 32 KV heads, and head dimension 64. Its rotary transformation acts on the first 16 coordinates, pairing
+(𝑗, 𝑗+ 8) with base 104; the remaining 48 coordinates are unrotated. These models have learned key-projection
+biases and no normalization between key projection and rotary transformation. Qwen3-1.7B has 28 layers,
+eight KV heads, and head dimension 128. It has no query/key projection biases and applies learned query/key
+RMS normalization after projection. Thus the additive-bias reconstruction applies to Qwen2.5 and StableLM;
+Qwen3 tests the broader reconstruction argument under a different source of key structure. The two Qwen2.5
+sizes provide a within-family replication.
+The parameter-to-activation comparison uses analytic FP64 𝑅𝑡𝑏𝐾and 𝑅𝑡𝑏𝑄, without fitted coefficients, on all
+38 native captures per smaller model. Keys use positions 0–2046 and queries their captured positions 128–2046.
+Native and residual squared energies are pooled across positions, coordinates, and texts before computing RMS
+values or their ratio. Mean-vector comparisons first average over positions within each text; dot products and
+squared norms are then summed across texts before computing cosine similarity. Their residual includes input-
+dependent projection and finite-precision differences. Bias-energy comparisons across layers use checkpoint
+parameters; they are distinct from layer-0 activation measurements. The reconstruction interventions below
+instead use the model’s FP16 rotary operation order.
+Across the evaluation captures, subtracting the analytic rotated bias reduces Qwen2.5-1.5B key RMS from
+68.94 to 1.10, retaining 0.0254% of native squared energy. StableLM RMS falls from 6.93 to 0.49, retaining
+0.503%. The cosine similarities of predicted and observed temporal-mean vectors are 0.999992 and 0.999650.
+17
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Qwen2.5-1.5B’s first key bias has RMS 68.92 and maximum magnitude 316. Its 44 selected coordinates contain
+99.96% of first-layer bias squared norm; 42 rotate by at most 0.1 radians over the captured positions. The
+first layer holds 96.86% of key-bias squared norm across all 28 layers. StableLM’s first layer instead holds
+30.13% of the total, and 661 of its 686 selected coordinates are unrotated. These first-layer coordinate counts
+do not identify the layers responsible for the all-layer positional-tracking result. In Qwen2.5-7B, layers 0 and
+27 contain 28.75% and 66.62% of the total squared key-bias norm, respectively. These are parameter energy
+fractions, distinct from the first-layer loss intervention.
+For ideal two-dimensional rotary pairs 𝑗with fixed frequencies 𝜔𝑗and bias subvectors 𝑏𝑗,
+‖(𝑅𝑡−𝑅𝑢)𝑏𝐾‖2 = 4
+∑︁
+𝑗
+sin2
+(︂(𝑡−𝑢)𝜔𝑗
+2
+)︂
+‖𝑏𝑗‖2.
+(7)
+Unrotated coordinates contribute zero. Bias energy in pairs with |𝑡−𝑢|𝜔𝑗≪1 changes little over that positional
+separation. This explains how a large bias can appear nearly constant over a window, without implying exact
+common-shift attention invariance.
+A.3. Quantization grids and reconstruction arithmetic
+For each token and KV head, key calibration groups 𝑔consecutive channels. Let 𝑚and 𝑀be a group’s minimum
+and maximum, let 𝑅denote round-to-nearest-even, and set 𝜖= 10−8. The zero-preserving affine grid expands
+the interval to include zero:
+𝑚0 = min(𝑚, 0),
+𝑀0 = max(𝑀, 0),
+𝑠= max((𝑀0 −𝑚0)/15, 𝜖),
+𝑧= clip[0,15](𝑅(−𝑚0/𝑠)),
+𝑄zp(𝑥) = 𝑠
+[︁
+clip[0,15](𝑅(𝑥/𝑠) + 𝑧) −𝑧
+]︁
+.
+The min-offset and symmetric grids are
+𝑠min = max((𝑀−𝑚)/15, 𝜖),
+𝑄min(𝑥) = 𝑠min clip[0,15](𝑅((𝑥−𝑚)/𝑠min)) + 𝑚,
+𝑠sym = max(max |𝑥|, 𝜖)/7,
+𝑄sym(𝑥) = 𝑠sym clip[−8,7](𝑅(𝑥/𝑠sym)) .
+Ranges and divisions use FP32; reconstructed cache tensors use FP16. Per-token value quantization applies the
+zero-preserving formula across the full head dimension, separately for each token and head.
+For an FP32 shift 𝜇, prefix centring computes
+𝑢𝑡= FP16(𝐾𝑡−𝜇),̂︀
+𝐾𝑡= FP16(𝑄(𝑢𝑡) + 𝜇) ,
+with subtraction and addition in FP32 and the quantizer returning FP16. Full centring uses every coordinate’s
+first-128 mean. Selective centring uses that mean only on the selected set 𝑆and zero elsewhere. Baseline 𝐵and
+selectively centred 𝐶are fitted on complete incoming blocks. The hybrid reconstructions choose their outputs
+only after both quantizations and mean restoration. Replacing an output by native FP16 therefore leaves that
+coordinate’s input in the grid-fitting operation.
+18
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+A.4. Selected coordinates and intervention scope
+The selection statistic for each layer’s (head, channel) pair is the maximum over the eight calibration books of
+the absolute temporal mean divided by the sample standard deviation. The strict threshold is > 5. A nonzero
+constant coordinate has infinite ratio; an identically zero coordinate has ratio zero. The layer-0 selections
+contain 44 pairs on Qwen2.5-1.5B, 686 on StableLM, and 34 on Qwen3. The sets 𝑆, their unselected block
+neighbours 𝑁, and coordinates in untouched blocks 𝑈are disjoint and exhaustive. With 𝑔= 16, their sizes
+are 44/36/176, 686/1042/320, and 34/126/864, respectively. The 𝑈outputs retain baseline reconstruction in
+every hybrid.
+For each key grid at layer 0 and 𝑔= 16, we evaluate 𝐵𝐵, 𝐶𝐵, 𝐵𝐶, 𝐶𝐶, 𝐹𝐵, 𝐹𝐶, and full centring. The
+first letter specifies 𝑆and the second 𝑁; 𝐹denotes native FP16. Every value and all untargeted keys remain
+FP16. Qwen2.5-1.5B additionally uses zero-preserving groups of 8 and 32 channels at layer 0, keeping 𝑆fixed
+and recomputing 𝑁. Its depth comparisons target layers 1 and 14 with 𝑔= 16 and select each layer’s own
+mask from that layer’s calibration profiles. This gives 50 arms including FP16 on Qwen2.5-1.5B and 22 each on
+StableLM and Qwen3. Each single-layer comparison shares native incoming keys and queries at the targeted
+layer; later computation can respond to its reconstructed attention.
+A.5. Execution and uncertainty
+The grid, group-size, depth, and parameter-bias experiments use 1919 one-token continuation calls. The eight
+PG19 evaluation books form one batch and the 30 WikiText windows another. Models run in FP16 with
+PyTorch scaled dot-product attention on an NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition.
+Cross-entropy uses FP32 batch-by-vocabulary logits at each step and FP64 loss accumulation. Each arm retains
+its own reconstructed cache and unchanged prefix means.
+For each corpus and model, 20,000 paired bootstrap resamples reuse the same sampled texts across arms.
+PG19 units are books; WikiText units are windows. Marginal percentile 95% intervals are conditional on the
+calibration texts, masks, and numerical execution, without a multiplicity adjustment. They exclude uncertainty
+from selecting a new calibration sample; adjacent WikiText windows can also remain dependent. Gains
+and interactions are computed from paired NLL differences and can be negative. Appendix C.3 specifies the
+simultaneous families and blocked sensitivity analysis for the selector and whole-model precision comparisons.
+All quality experiments reconstruct model-dtype tensors before ordinary attention; no serving throughput or
+packed-cache allocation is inferred from them.
+B. Complete intervention comparisons
+The complete grid, group-size, depth, and bias comparisons use the scopes in Appendix A. For the factorial, let
+𝐿𝑋𝑌denote mean token NLL under reconstruction 𝑋𝑆𝑌𝑁, retaining 𝐵𝑈. The conditional selected gains are
+𝐿𝐵𝐵−𝐿𝐶𝐵and 𝐿𝐵𝐶−𝐿𝐶𝐶; neighbour gains are 𝐿𝐵𝐵−𝐿𝐵𝐶, 𝐿𝐶𝐵−𝐿𝐶𝐶, and 𝐿𝐹𝐵−𝐿𝐹𝐶. The joint gain
+is 𝐿𝐵𝐵−𝐿𝐶𝐶and the interaction is
+𝐼= 𝐿𝐶𝐵+ 𝐿𝐵𝐶−𝐿𝐵𝐵−𝐿𝐶𝐶.
+(8)
+Full-prefix centring remains a separate reference. Bias comparisons report baseline-minus-repaired NLL for
+both repairs, bias-minus-prefix NLL, and each casting control minus FP16.
+The layer-0 min-offset results are reported in the four-bit rows of Tables 15–17. The tables below give the other
+grids, group sizes, and layers.
+19
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Selected coordinates
+Neighbours
+Joint
+(a) Qwen2.5-1.5B
+0
+2
+4
+6
+NLL gain (nats/token)
+Zero-preserving
+Min-offset
+Symmetric
+-0.109
++0.171
+-0.197
+(b) StableLM-2-1.6B
+0.00
+0.01
+0.02
+0.03
+NLL gain (nats/token)
+(c) Qwen3-1.7B
+0.00
+0.05
+0.10
+0.15
+NLL gain (nats/token)
+Figure 5 | First-layer WikiText NLL gains from substituting centred-grid outputs on selected coordinates,
+neighbours, or both, relative to each grid’s uncentred baseline. Negative gains indicate harm; bars are paired
+text-bootstrap 95% intervals over all 30 windows. Keys use 𝑔= 16; values and other layers remain FP16. Panels
+use different linear scales. Selected-only repair captures nearly all joint gain in Qwen2.5; StableLM also benefits
+from neighbour repair, while Qwen3 depends on the grid. Appendix B gives absolute losses and all contrasts.
+Table 6 | Absolute NLL for zero-preserving/symmetric grids, group-size changes and depth interventions; case
+gives key grid and layer/𝑔. Layer-0 min-offset results are Table 15’s four-bit rows. 𝐵𝐵, 𝐶𝐵, 𝐵𝐶, 𝐶𝐶, 𝐹𝐵, 𝐹𝐶:
+Section 3’s selected/neighbour output sources; Full centres all keys in the targeted layer. Other keys and all
+values stay native.
+Grid, layer/𝑔
+FP16
+𝐵𝐵
+𝐶𝐵
+𝐵𝐶
+𝐶𝐶
+𝐹𝐵
+𝐹𝐶
+Full
+Qwen2.5-1.5B, PG19
+Zero-preserving, 0/16
+2.5630 8.7000 2.5659 8.7416 2.5631 2.5660 2.5632 2.5634
+Symmetric, 0/16
+2.5630 4.2837 2.5663 4.2653 2.5636 2.5664 2.5637 2.5639
+Zero-preserving, 0/8
+2.5630 8.5049 2.5641 8.5468 2.5630 2.5642 2.5631 2.5628
+Zero-preserving, 0/32
+2.5630 8.7003 2.5766 8.7361 2.5638 2.5767 2.5637 2.5630
+Zero-preserving, 1/16
+2.5630 2.5845 2.5667 2.5850 2.5654 2.5667 2.5651 2.5684
+Zero-preserving, 14/16 2.5630 2.5635 2.5635 2.5634 2.5635 2.5635 2.5635 2.5638
+Qwen2.5-1.5B, WikiText
+Zero-preserving, 0/16
+2.1986 9.0370 2.2051 9.1463 2.1988 2.2051 2.1988 2.1990
+Symmetric, 0/16
+2.1986 4.0486 2.2052 4.2460 2.1987 2.2052 2.1987 2.1990
+Zero-preserving, 0/8
+2.1986 9.1697 2.2000 9.1461 2.1987 2.2000 2.1988 2.1987
+Zero-preserving, 0/32
+2.1986 9.0996 2.2180 9.1166 2.1988 2.2179 2.1987 2.1988
+Zero-preserving, 1/16
+2.1986 2.2002 2.1994 2.2001 2.1988 2.1993 2.1988 2.1989
+Zero-preserving, 14/16 2.1986 2.1994 2.1994 2.1994 2.1995 2.1993 2.1994 2.1991
+StableLM-2-1.6B, PG19
+Zero-preserving, 0/16
+2.5021 2.5354 2.5178 2.5253 2.5107 2.5181 2.5109 2.5139
+Symmetric, 0/16
+2.5021 2.5378 2.5243 2.5355 2.5158 2.5238 2.5156 2.5170
+StableLM-2-1.6B, WikiText
+Zero-preserving, 0/16
+2.1852 2.2057 2.1936 2.1982 2.1877 2.1932 2.1876 2.1902
+Symmetric, 0/16
+2.1852 2.2154 2.1991 2.2080 2.1916 2.1987 2.1913 2.1920
+Continued on next page
+20
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 6 (continued)
+Grid, layer/𝑔
+FP16
+𝐵𝐵
+𝐶𝐵
+𝐵𝐶
+𝐶𝐶
+𝐹𝐵
+𝐹𝐶
+Full
+Qwen3-1.7B, PG19
+Zero-preserving, 0/16
+3.0038 3.0122 3.0055 3.0139 3.0071 3.0056 3.0071 3.0081
+Symmetric, 0/16
+3.0038 3.0422 3.0127 3.0393 3.0104 3.0112 3.0096 3.0117
+Qwen3-1.7B, WikiText
+Zero-preserving, 0/16
+2.7972 2.8000 2.8069 2.8010 2.8062 2.8039 2.8039 2.8099
+Symmetric, 0/16
+2.7972 2.8138 2.8272 2.8116 2.8242 2.8206 2.8185 2.8236
+Table 7 | Primary factorial NLL contrasts for Table 6; layer-0 min-offset contrasts are Table 16’s four-bit rows.
+Positive gain lowers loss. Brackets: paired percentile 95% intervals from 20,000 resamples of eight PG19 texts
+or thirty WikiText windows, conditional on fixed calibration. Interaction: 𝐿𝐶𝐵+ 𝐿𝐵𝐶−𝐿𝐵𝐵−𝐿𝐶𝐶.
+Grid, layer/𝑔
+𝑆gain
+𝑁gain
+Joint gain
+Interaction
+Qwen2.5-1.5B, PG19
+Zero-preserving, 0/16
++6.1341
+[+5.9225, +6.4227]
+−0.0416
+[−0.1616, +0.0734]
++6.1369
+[+5.9246, +6.4268]
++0.0444
+[−0.0693, +0.1639]
+Symmetric, 0/16
++1.7173
+[+1.4589, +1.9632]
++0.0183
+[−0.0145, +0.0509]
++1.7201
+[+1.4605, +1.9665]
+−0.0156
+[−0.0472, +0.0168]
+Zero-preserving, 0/8
++5.9409
+[+5.6653, +6.2005]
+−0.0419
+[−0.0852, −0.0087]
++5.9419
+[+5.6658, +6.2023]
++0.0429
+[+0.0095, +0.0868]
+Zero-preserving, 0/32
++6.1237
+[+5.9410, +6.3057]
+−0.0358
+[−0.1394, +0.0538]
++6.1365
+[+5.9528, +6.3213]
++0.0486
+[−0.0408, +0.1549]
+Zero-preserving, 1/16
++0.0179
+[+0.0134, +0.0235]
+−0.0005
+[−0.0016, +0.0005]
++0.0191
+[+0.0145, +0.0249]
++0.0017
+[+0.0006, +0.0027]
+Zero-preserving, 14/16
+0.0000
+[−0.0004, +0.0004]
++0.0001
+[−0.0001, +0.0004]
+0.0000
+[−0.0006, +0.0007]
+−0.0001
+[−0.0003, 0.0000]
+Qwen2.5-1.5B, WikiText
+Zero-preserving, 0/16
++6.8319
+[+6.7103, +6.9543]
+−0.1093
+[−0.1845, −0.0362]
++6.8382
+[+6.7168, +6.9603]
++0.1156
+[+0.0421, +0.1910]
+Symmetric, 0/16
++1.8434
+[+1.7065, +1.9769]
+−0.1974
+[−0.3382, −0.0756]
++1.8499
+[+1.7132, +1.9835]
++0.2039
+[+0.0821, +0.3442]
+Zero-preserving, 0/8
++6.9697
+[+6.8470, +7.0854]
++0.0236
+[−0.0101, +0.0562]
++6.9710
+[+6.8481, +7.0868]
+−0.0223
+[−0.0549, +0.0113]
+Zero-preserving, 0/32
++6.8816
+[+6.7587, +7.0077]
+−0.0169
+[−0.0825, +0.0488]
++6.9008
+[+6.7781, +7.0269]
++0.0361
+[−0.0296, +0.1018]
+Zero-preserving, 1/16
++0.0008
+[−0.0002, +0.0019]
++0.0001
+[−0.0002, +0.0004]
++0.0014
+[+0.0004, +0.0023]
++0.0004
+[+0.0002, +0.0007]
+Zero-preserving, 14/16
+0.0000
+[−0.0003, +0.0002]
+0.0000
+[−0.0002, +0.0002]
+−0.0001
+[−0.0004, +0.0002]
+−0.0001
+[−0.0001, 0.0000]
+StableLM-2-1.6B, PG19
+Zero-preserving, 0/16
++0.0175
+[+0.0124, +0.0232]
++0.0101
+[+0.0042, +0.0155]
++0.0246
+[+0.0192, +0.0303]
+−0.0030
+[−0.0069, +0.0008]
+Symmetric, 0/16
++0.0134
+[+0.0084, +0.0198]
++0.0023
+[−0.0019, +0.0059]
++0.0220
+[+0.0170, +0.0263]
++0.0062
+[+0.0031, +0.0095]
+StableLM-2-1.6B, WikiText
+Zero-preserving, 0/16
++0.0121
+[+0.0100, +0.0145]
++0.0074
+[+0.0058, +0.0091]
++0.0179
+[+0.0153, +0.0208]
+−0.0016
+[−0.0033, 0.0000]
+Symmetric, 0/16
++0.0163
+[+0.0140, +0.0185]
++0.0074
+[+0.0055, +0.0093]
++0.0238
+[+0.0209, +0.0266]
++0.0001
+[−0.0021, +0.0023]
+Qwen3-1.7B, PG19
+Zero-preserving, 0/16
++0.0067
+[+0.0015, +0.0116]
+−0.0016
+[−0.0046, +0.0015]
++0.0051
+[−0.0001, +0.0103]
+0.0000
+[−0.0016, +0.0016]
+Symmetric, 0/16
++0.0296
+[+0.0229, +0.0386]
++0.0029
+[−0.0006, +0.0076]
++0.0318
+[+0.0230, +0.0420]
+−0.0007
+[−0.0043, +0.0024]
+Continued on next page
+21
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 7 (continued)
+Grid, layer/𝑔
+𝑆gain
+𝑁gain
+Joint gain
+Interaction
+Qwen3-1.7B, WikiText
+Zero-preserving, 0/16
+−0.0069
+[−0.0097, −0.0042]
+−0.0010
+[−0.0025, +0.0005]
+−0.0062
+[−0.0095, −0.0031]
++0.0017
+[+0.0006, +0.0027]
+Symmetric, 0/16
+−0.0134
+[−0.0185, −0.0084]
++0.0021
+[−0.0004, +0.0047]
+−0.0104
+[−0.0152, −0.0058]
++0.0008
+[−0.0016, +0.0032]
+Table 8 | Conditional factorial NLL contrasts for Table 6; layer-0 min-offset contrasts are Table 17’s four-bit
+rows. Positive gain lowers loss. Brackets: paired percentile 95% intervals from 20,000 resamples of eight
+PG19 texts or thirty WikiText windows, conditional on fixed calibration. Columns: 𝐿𝐶𝐵−𝐿𝐶𝐶, 𝐿𝐵𝐶−𝐿𝐶𝐶,
+𝐿𝐹𝐵−𝐿𝐹𝐶.
+Grid, layer/𝑔
+𝑁gain given 𝐶𝑆
+𝑆gain given 𝐶𝑁
+𝑁gain given 𝐹𝑆
+Qwen2.5-1.5B, PG19
+Zero-preserving, 0/16
++0.0028
+[+0.0012, +0.0046]
++6.1785
+[+5.9547, +6.4188]
++0.0028
+[+0.0012, +0.0045]
+Symmetric, 0/16
++0.0028
+[+0.0011, +0.0047]
++1.7017
+[+1.4320, +1.9645]
++0.0028
+[+0.0011, +0.0047]
+Zero-preserving, 0/8
++0.0011
+[+0.0002, +0.0020]
++5.9838
+[+5.6883, +6.2727]
++0.0011
+[+0.0002, +0.0020]
+Zero-preserving, 0/32
++0.0127
+[+0.0085, +0.0176]
++6.1723
+[+5.9387, +6.4432]
++0.0129
+[+0.0086, +0.0179]
+Zero-preserving, 1/16
++0.0013
+[0.0000, +0.0024]
++0.0196
+[+0.0156, +0.0247]
++0.0016
+[+0.0003, +0.0028]
+Zero-preserving, 14/16
+0.0000
+[−0.0004, +0.0004]
+−0.0001
+[−0.0006, +0.0003]
+0.0000
+[−0.0003, +0.0003]
+Qwen2.5-1.5B, WikiText
+Zero-preserving, 0/16
++0.0062
+[+0.0050, +0.0075]
++6.9475
+[+6.8511, +7.0453]
++0.0063
+[+0.0050, +0.0075]
+Symmetric, 0/16
++0.0065
+[+0.0052, +0.0078]
++2.0473
+[+1.8482, +2.2608]
++0.0065
+[+0.0052, +0.0078]
+Zero-preserving, 0/8
++0.0013
+[+0.0007, +0.0018]
++6.9474
+[+6.8152, +7.0747]
++0.0012
+[+0.0007, +0.0018]
+Zero-preserving, 0/32
++0.0192
+[+0.0168, +0.0216]
++6.9177
+[+6.8182, +7.0143]
++0.0191
+[+0.0168, +0.0215]
+Zero-preserving, 1/16
++0.0005
+[+0.0003, +0.0008]
++0.0013
+[+0.0003, +0.0023]
++0.0005
+[+0.0002, +0.0008]
+Zero-preserving, 14/16
+−0.0001
+[−0.0003, +0.0002]
+−0.0001
+[−0.0004, +0.0002]
+0.0000
+[−0.0003, +0.0002]
+StableLM-2-1.6B, PG19
+Zero-preserving, 0/16
++0.0071
+[+0.0042, +0.0098]
++0.0146
+[+0.0105, +0.0179]
++0.0072
+[+0.0042, +0.0101]
+Symmetric, 0/16
++0.0085
+[+0.0047, +0.0119]
++0.0197
+[+0.0143, +0.0268]
++0.0082
+[+0.0037, +0.0122]
+StableLM-2-1.6B, WikiText
+Zero-preserving, 0/16
++0.0058
+[+0.0046, +0.0071]
++0.0105
+[+0.0084, +0.0127]
++0.0056
+[+0.0045, +0.0067]
+Symmetric, 0/16
++0.0075
+[+0.0057, +0.0095]
++0.0164
+[+0.0140, +0.0189]
++0.0074
+[+0.0055, +0.0094]
+Qwen3-1.7B, PG19
+Zero-preserving, 0/16
+−0.0016
+[−0.0038, +0.0007]
++0.0067
+[+0.0025, +0.0111]
+−0.0015
+[−0.0042, +0.0012]
+Symmetric, 0/16
++0.0023
+[−0.0010, +0.0050]
++0.0289
+[+0.0198, +0.0398]
++0.0016
+[−0.0017, +0.0046]
+Continued on next page
+22
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 8 (continued)
+Grid, layer/𝑔
+𝑁gain given 𝐶𝑆
+𝑆gain given 𝐶𝑁
+𝑁gain given 𝐹𝑆
+Qwen3-1.7B, WikiText
+Zero-preserving, 0/16
++0.0007
+[−0.0008, +0.0022]
+−0.0052
+[−0.0078, −0.0027]
++0.0001
+[−0.0015, +0.0017]
+Symmetric, 0/16
++0.0030
+[+0.0004, +0.0055]
+−0.0126
+[−0.0168, −0.0085]
++0.0021
+[−0.0003, +0.0045]
+Table 9 | First-layer parameter-bias/prefix-mean NLL (nats/token). Only layer-0 keys change; other keys and
+all values stay native. Cast subtracts/restores without quantization. All three grids use four-bit channel groups
+of 16.
+Key grid
+FP16 Baseline
+Prefix
+Bias
+Cast
+Qwen2.5-1.5B, PG19
+Zero-preserving 2.5630
+8.7000 2.5634 2.5633 2.5629
+Min-offset
+2.5630
+7.2013 2.5625 2.5633 2.5629
+Symmetric
+2.5630
+4.2837 2.5639 2.5629 2.5629
+Qwen2.5-1.5B, WikiText
+Zero-preserving 2.1986
+9.0370 2.1990 2.1986 2.1986
+Min-offset
+2.1986
+6.9397 2.1986 2.1987 2.1986
+Symmetric
+2.1986
+4.0486 2.1990 2.1987 2.1986
+StableLM-2-1.6B, PG19
+Zero-preserving 2.5021
+2.5354 2.5139 2.5022 2.5021
+Min-offset
+2.5021
+2.5361 2.5133 2.5020 2.5021
+Symmetric
+2.5021
+2.5378 2.5170 2.5024 2.5021
+StableLM-2-1.6B, WikiText
+Zero-preserving 2.1852
+2.2057 2.1902 2.1854 2.1853
+Min-offset
+2.1852
+2.2137 2.1886 2.1853 2.1853
+Symmetric
+2.1852
+2.2154 2.1920 2.1855 2.1853
+Table 10 | First-layer NLL contrasts: baseline minus reconstruction (first two columns), bias minus prefix (last).
+Brackets: paired text-bootstrap 95% intervals. Values and other layers stay native.
+Key grid
+Prefix gain
+Bias gain
+Bias −prefix
+Qwen2.5-1.5B, PG19
+Zero-preserving
++6.1366
+[+5.9237, +6.4275]
++6.1368
+[+5.9244, +6.4269]
+−0.0001
+[−0.0010, +0.0007]
+Min-offset
++4.6388
+[+4.2733, +5.0027]
++4.6381
+[+4.2727, +5.0020]
++0.0007
+[+0.0005, +0.0010]
+Symmetric
++1.7197
+[+1.4603, +1.9665]
++1.7207
+[+1.4608, +1.9678]
+−0.0010
+[−0.0018, −0.0002]
+Qwen2.5-1.5B, WikiText
+Zero-preserving
++6.8381
+[+6.7168, +6.9604]
++6.8384
+[+6.7171, +6.9607]
+−0.0004
+[−0.0006, −0.0001]
+Min-offset
++4.7412
+[+4.5995, +4.8730]
++4.7411
+[+4.5995, +4.8729]
++0.0001
+[−0.0001, +0.0003]
+Symmetric
++1.8496
+[+1.7129, +1.9832]
++1.8499
+[+1.7135, +1.9834]
+−0.0003
+[−0.0006, −0.0001]
+StableLM-2-1.6B, PG19
+Zero-preserving
++0.0214
+[+0.0142, +0.0285]
++0.0332
+[+0.0267, +0.0398]
+−0.0118
+[−0.0138, −0.0094]
+Continued on next page
+23
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 10 (continued)
+Key grid
+Prefix gain
+Bias gain
+Bias −prefix
+Min-offset
++0.0228
+[+0.0169, +0.0290]
++0.0341
+[+0.0302, +0.0385]
+−0.0113
+[−0.0169, −0.0068]
+Symmetric
++0.0207
+[+0.0167, +0.0255]
++0.0354
+[+0.0307, +0.0404]
+−0.0146
+[−0.0175, −0.0126]
+StableLM-2-1.6B, WikiText
+Zero-preserving
++0.0155
+[+0.0130, +0.0181]
++0.0203
+[+0.0174, +0.0234]
+−0.0048
+[−0.0061, −0.0037]
+Min-offset
++0.0251
+[+0.0216, +0.0286]
++0.0284
+[+0.0247, +0.0322]
+−0.0034
+[−0.0044, −0.0024]
+Symmetric
++0.0234
+[+0.0203, +0.0265]
++0.0299
+[+0.0264, +0.0335]
+−0.0065
+[−0.0081, −0.0050]
+Table 11 | First-layer cast-control NLL and paired difference from FP16, with paired 95% intervals. Each control
+is shared across the three key grids and shown once.
+Model / corpus
+FP16
+Cast
+Cast −FP16
+Qwen2.5-1.5B / PG19
+2.562967 2.562913
+−0.000054
+[−0.000144, +0.000036]
+Qwen2.5-1.5B / WikiText
+2.198611 2.198645
++0.000034
+[−0.000012, +0.000082]
+StableLM-2-1.6B / PG19
+2.502097 2.502069
+−0.000029
+[−0.000089, +0.000028]
+StableLM-2-1.6B / WikiText 2.185245 2.185256
++0.000011
+[−0.000033, +0.000055]
+Table 12 | All fourteen Qwen2.5-7B arms: absolute and paired arm-minus-FP16 NLL, with marginal 95%
+text-bootstrap intervals. Each text scores 1920 labels after 128 native-prefix tokens, including one common
+boundary prediction. Keys are zero-preserving, 𝑔= 16. Layer-0 interventions keep other keys/values native;
+all-layer quantized arms share per-token value quantization. Both bias-cast controls keep values native. 𝐵, 𝐶, 𝐹:
+baseline, selective centring, native; untouched blocks retain 𝐵. Full-prefix centring differs from selective 𝐶.
+Reconstruction
+Absolute NLL
+NLL minus FP16
+PG19, 8 texts
+Native FP16
+2.251028
+[2.014825, 2.461167]
++0.000000
+[+0.000000, +0.000000]
+Layer 0: 𝐵𝑆𝐵𝑁
+5.489516
+[5.144512, 5.887769]
++3.238488
+[+2.974037, +3.522830]
+Layer 0: 𝐶𝑆𝐵𝑁
+2.261642
+[2.024142, 2.472138]
++0.010614
+[+0.007052, +0.014545]
+Layer 0: 𝐵𝑆𝐶𝑁
+5.681604
+[5.308051, 6.131480]
++3.430576
+[+3.148241, +3.764394]
+Layer 0: 𝐶𝑆𝐶𝑁
+2.251056
+[2.014795, 2.461150]
++0.000029
+[−0.000197, +0.000300]
+Layer 0: 𝐹𝑆𝐵𝑁
+2.261652
+[2.024044, 2.472337]
++0.010624
+[+0.007106, +0.014493]
+Layer 0: 𝐹𝑆𝐶𝑁
+2.251012
+[2.014702, 2.461255]
+−0.000016
+[−0.000169, +0.000156]
+Layer 0: prefix mean
+2.251081
+[2.014922, 2.461108]
++0.000053
+[−0.000258, +0.000389]
+Layer 0: parameter bias
+2.251058
+[2.014960, 2.461207]
++0.000030
+[−0.000152, +0.000235]
+Continued on next page
+24
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 12 (continued)
+Reconstruction
+Absolute NLL
+NLL minus FP16
+Layer 0: bias cast
+2.250993
+[2.014751, 2.461215]
+−0.000035
+[−0.000100, +0.000050]
+All layers: baseline
+5.632306
+[5.279578, 6.041592]
++3.381278
+[+3.098230, +3.678992]
+All layers: prefix mean
+2.265672
+[2.029638, 2.475648]
++0.014644
+[+0.012259, +0.017384]
+All layers: parameter bias
+2.260066
+[2.022360, 2.471888]
++0.009039
+[+0.006713, +0.011517]
+All layers: bias cast
+2.251015
+[2.014750, 2.461269]
+−0.000013
+[−0.000085, +0.000083]
+WikiText, 30 texts
+Native FP16
+1.874089
+[1.785005, 1.954627]
++0.000000
+[+0.000000, +0.000000]
+Layer 0: 𝐵𝑆𝐵𝑁
+4.015706
+[3.869048, 4.168666]
++2.141617
+[+2.009124, +2.281212]
+Layer 0: 𝐶𝑆𝐵𝑁
+1.886436
+[1.797314, 1.966607]
++0.012347
+[+0.009396, +0.016208]
+Layer 0: 𝐵𝑆𝐶𝑁
+3.390852
+[3.276175, 3.502352]
++1.516763
+[+1.436671, +1.599200]
+Layer 0: 𝐶𝑆𝐶𝑁
+1.874052
+[1.784944, 1.954618]
+−0.000037
+[−0.000274, +0.000208]
+Layer 0: 𝐹𝑆𝐵𝑁
+1.886381
+[1.797283, 1.966630]
++0.012292
+[+0.009397, +0.016030]
+Layer 0: 𝐹𝑆𝐶𝑁
+1.874097
+[1.784974, 1.954637]
++0.000008
+[−0.000194, +0.000229]
+Layer 0: prefix mean
+1.874174
+[1.785169, 1.954879]
++0.000085
+[−0.000110, +0.000290]
+Layer 0: parameter bias
+1.874054
+[1.784998, 1.954628]
+−0.000035
+[−0.000202, +0.000134]
+Layer 0: bias cast
+1.874080
+[1.785013, 1.954610]
+−0.000009
+[−0.000049, +0.000032]
+All layers: baseline
+4.248398
+[4.076602, 4.432317]
++2.374309
+[+2.217730, +2.545601]
+All layers: prefix mean
+1.885015
+[1.796723, 1.964608]
++0.010926
+[+0.008175, +0.014334]
+All layers: parameter bias
+1.883875
+[1.795537, 1.963683]
++0.009786
+[+0.007067, +0.013175]
+All layers: bias cast
+1.874070
+[1.784988, 1.954654]
+−0.000019
+[−0.000066, +0.000027]
+Table 13 | Complete Qwen2.5-7B layer-0 factorial contrasts. Positive gains lower NLL; interaction may have
+either sign. 𝐵, 𝐶, 𝐹: selected/neighbour output sources in Table 12. Marginal 95% intervals use 20,000 paired
+text-bootstrap resamples per corpus, conditional on the fixed calibration mask.
+Contrast (nats/token)
+PG19
+WikiText
+Selected: 𝐿𝐵𝐵−𝐿𝐶𝐵
++3.227874
+[+2.964890, +3.512141]
++2.129270
+[+1.997566, +2.268512]
+Neighbours: 𝐿𝐵𝐵−𝐿𝐵𝐶
+−0.192088
+[−0.305719, −0.079556]
++0.624855
+[+0.541546, +0.725459]
+Neighbours given 𝐶𝑆: 𝐿𝐶𝐵−𝐿𝐶𝐶
++0.010585
+[+0.007100, +0.014493]
++0.012384
+[+0.009509, +0.016097]
+Selected given 𝐶𝑁: 𝐿𝐵𝐶−𝐿𝐶𝐶
++3.430548
+[+3.148387, +3.764135]
++1.516800
+[+1.436714, +1.599261]
+Joint: 𝐿𝐵𝐵−𝐿𝐶𝐶
++3.238459
+[+2.974263, +3.522573]
++2.141654
+[+2.009223, +2.281175]
+Continued on next page
+25
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 13 (continued)
+Contrast (nats/token)
+PG19
+WikiText
+Interaction: 𝐿𝐶𝐵+ 𝐿𝐵𝐶−𝐿𝐵𝐵−𝐿𝐶𝐶
++0.202674
+[+0.091284, +0.315397]
+−0.612470
+[−0.712623, −0.529267]
+Neighbours given 𝐹𝑆: 𝐿𝐹𝐵−𝐿𝐹𝐶
++0.010640
+[+0.007207, +0.014423]
++0.012284
+[+0.009478, +0.015891]
+Table 14 | Complete Qwen2.5-7B parameter-bias, prefix-mean and casting contrasts: first arm minus second NLL,
+with marginal paired text-bootstrap 95% intervals, separately by corpus. Positive baseline-minus-repair favours
+repair; negative bias-minus-prefix favours the parameter shift. All-layer bias-quantization-minus-bias-cast also
+includes value quantization because the cast control keeps values native.
+Contrast (nats/token)
+PG19
+WikiText
+Layer 0
+Baseline minus prefix mean
++3.238435
+[+2.974272, +3.522394]
++2.141532
+[+2.008910, +2.281133]
+Baseline minus parameter bias
++3.238458
+[+2.973921, +3.522780]
++2.141652
+[+2.009089, +2.281314]
+Parameter bias minus prefix mean
+−0.000023
+[−0.000493, +0.000437]
+−0.000120
+[−0.000371, +0.000128]
+Bias cast minus FP16
+−0.000035
+[−0.000100, +0.000050]
+−0.000009
+[−0.000049, +0.000032]
+Bias quantization minus bias cast
++0.000065
+[−0.000083, +0.000265]
+−0.000026
+[−0.000200, +0.000148]
+All layers
+Baseline minus prefix mean
++3.366634
+[+3.083510, +3.665151]
++2.363383
+[+2.207645, +2.534083]
+Baseline minus parameter bias
++3.372240
+[+3.088677, +3.670471]
++2.364523
+[+2.208300, +2.535198]
+Parameter bias minus prefix mean
+−0.005606
+[−0.009196, −0.003094]
+−0.001140
+[−0.003110, +0.000797]
+Bias cast minus FP16
+−0.000013
+[−0.000085, +0.000083]
+−0.000019
+[−0.000066, +0.000027]
+Bias quantization minus bias cast
++0.009052
+[+0.006707, +0.011503]
++0.009805
+[+0.007084, +0.013186]
+B.1. Precision dependence of the first-layer intervention
+The precision comparison holds the selected mask and channel groups fixed while varying the number of
+quantization levels. For 𝑏∈{2, 3, 4}, the min-offset grid on a group with minimum 𝑚and maximum 𝑀is
+𝑠𝑏= max
+(︂𝑀−𝑚
+2𝑏−1 , 10−8
+)︂
+,
+𝑄𝑏(𝑥) = 𝑠𝑏clip[0,2𝑏−1]
+(︂
+𝑅
+(︂𝑥−𝑚
+𝑠𝑏
+)︂)︂
++ 𝑚.
+The range, division, rounding, and reconstruction use FP32 before the final FP16 cast. Centring retains both
+FP16 casts defined in Appendix A.3.
+Each precision uses the seven reconstruction choices 𝐵𝐵, 𝐶𝐵, 𝐵𝐶, 𝐶𝐶, 𝐹𝐵, 𝐹𝐶, and full-prefix centring,
+with one common FP16 reference. The comparison targets layer 0 in Qwen2.5-1.5B, StableLM-2-1.6B, and
+Qwen3-1.7B, using groups of 16 channels. Every value and all other layers’ keys remain FP16. The independently
+26
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+calibrated masks, the eight PG19 books and thirty WikiText windows, and the complete continuation schedule
+are those of Appendix A. Each arm fits its means from the same native prefix and keeps them fixed. Subsequent
+hidden states can respond to the first-layer intervention.
+The analysis uses the same paired text resamples across all arms and precisions. Alongside the seven factorial
+contrasts defined above, we report the baseline-to-full-centring gain. For every contrast, paired changes compare
+its two- and three-bit values with its four-bit value. These experiments measure how key precision changes the
+conditional first-layer effects; value precision and whole-model quantization are held outside this comparison.
+Table 15 | First-layer absolute NLL (nats/token): min-offset keys, channel groups of 16, at each bit width.
+𝐵𝐵, 𝐶𝐵, 𝐵𝐶, 𝐶𝐶, 𝐹𝐵, 𝐹𝐶use complete-grid substitutions; Full centres every first-layer key coordinate.
+Values and other keys remain FP16. Masks are fixed across precisions; protocol: Appendix B.1.
+Bits
+FP16
+𝐵𝐵
+𝐶𝐵
+𝐵𝐶
+𝐶𝐶
+𝐹𝐵
+𝐹𝐶
+Full
+Qwen2.5-1.5B, PG19
+2
+2.5630 9.6438 5.6308 9.4953 2.5702 5.3681 2.5680 2.5705
+3
+2.5630 9.1910 2.8289 9.2764 2.5643 2.8503 2.5642 2.5646
+4
+2.5630 7.2013 2.5845 6.9460 2.5630 2.5847 2.5629 2.5625
+Qwen2.5-1.5B, WikiText
+2
+2.1986 9.0292 4.5744 8.9178 2.2028 4.3818 2.2012 2.2026
+3
+2.1986 9.0312 2.4001 9.0270 2.1992 2.3809 2.1991 2.1996
+4
+2.1986 6.9397 2.2181 6.7683 2.1987 2.2180 2.1987 2.1986
+StableLM-2-1.6B, PG19
+2
+2.5021 2.8232 2.7606 2.7197 2.6303 2.7756 2.6403 2.6036
+3
+2.5021 2.5976 2.5576 2.5875 2.5289 2.5561 2.5273 2.5326
+4
+2.5021 2.5361 2.5168 2.5316 2.5118 2.5166 2.5117 2.5133
+StableLM-2-1.6B, WikiText
+2
+2.1852 2.3471 2.3118 2.3243 2.2748 2.3192 2.2744 2.2817
+3
+2.1852 2.2542 2.2226 2.2507 2.2019 2.2216 2.2009 2.2036
+4
+2.1852 2.2137 2.1923 2.2084 2.1874 2.1921 2.1873 2.1886
+Qwen3-1.7B, PG19
+2
+3.0038 6.3859 5.5585 6.2404 5.5085 3.6560 3.6527 3.4493
+3
+3.0038 3.6352 3.7876 3.5639 3.7116 3.1012 3.0691 3.0372
+4
+3.0038 3.0488 3.0458 3.0411 3.0413 3.0346 3.0287 3.0086
+Qwen3-1.7B, WikiText
+2
+2.7972 5.8490 4.5696 5.6101 4.6653 3.2064 3.2084 3.0935
+3
+2.7972 3.2047 3.2908 3.1940 3.2432 2.8616 2.8614 2.8189
+4
+2.7972 2.9901 2.9651 2.9183 2.8976 2.9199 2.8628 2.7993
+Table 16 | Precision-dependent factorial gains (nats/token): 𝐿𝐵𝐵−𝐿𝐶𝐵, 𝐿𝐵𝐵−𝐿𝐵𝐶, 𝐿𝐵𝐵−𝐿𝐶𝐶, 𝐿𝐶𝐵+
+𝐿𝐵𝐶−𝐿𝐵𝐵−𝐿𝐶𝐶. Positive gain lowers loss. Brackets: pointwise paired percentile 95% intervals from 20,000
+text resamples, conditional on fixed calibration.
+Bits
+𝑆gain
+𝑁gain
+Joint gain
+Interaction
+Qwen2.5-1.5B, PG19
+2
++4.0130
+[+3.5330, +4.4680]
++0.1485
+[−0.0342, +0.3536]
++7.0736
+[+6.7312, +7.3690]
++2.9121
+[+2.6453, +3.1519]
+3
++6.3621
+[+5.6811, +6.8526]
+−0.0854
+[−0.2984, +0.1164]
++6.6267
+[+6.2255, +6.9792]
++0.3500
+[+0.0195, +0.8330]
+Continued on next page
+27
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 16 (continued)
+Bits
+𝑆gain
+𝑁gain
+Joint gain
+Interaction
+4
++4.6169
+[+4.2511, +4.9789]
++0.2553
+[+0.1056, +0.4115]
++4.6384
+[+4.2728, +5.0024]
+−0.2338
+[−0.3900, −0.0825]
+Qwen2.5-1.5B, WikiText
+2
++4.4548
+[+4.1352, +4.7570]
++0.1114
+[+0.0025, +0.2281]
++6.8264
+[+6.6830, +6.9821]
++2.2602
+[+1.9546, +2.5776]
+3
++6.6312
+[+6.4153, +6.8492]
++0.0043
+[−0.0796, +0.0883]
++6.8320
+[+6.6434, +7.0244]
++0.1966
+[+0.0643, +0.3522]
+4
++4.7216
+[+4.5817, +4.8519]
++0.1714
+[+0.0736, +0.2637]
++4.7410
+[+4.5994, +4.8729]
+−0.1521
+[−0.2421, −0.0558]
+StableLM-2-1.6B, PG19
+2
++0.0626
+[+0.0354, +0.0899]
++0.1036
+[+0.0837, +0.1242]
++0.1929
+[+0.1622, +0.2205]
++0.0268
+[−0.0035, +0.0561]
+3
++0.0400
+[+0.0355, +0.0439]
++0.0101
+[+0.0060, +0.0151]
++0.0687
+[+0.0593, +0.0770]
++0.0186
+[+0.0114, +0.0263]
+4
++0.0193
+[+0.0143, +0.0236]
++0.0044
+[+0.0011, +0.0089]
++0.0243
+[+0.0198, +0.0287]
++0.0006
+[−0.0029, +0.0032]
+StableLM-2-1.6B, WikiText
+2
++0.0353
+[+0.0266, +0.0451]
++0.0227
+[+0.0141, +0.0311]
++0.0722
+[+0.0614, +0.0838]
++0.0142
+[+0.0077, +0.0212]
+3
++0.0317
+[+0.0273, +0.0358]
++0.0035
+[+0.0016, +0.0054]
++0.0523
+[+0.0466, +0.0582]
++0.0171
+[+0.0138, +0.0205]
+4
++0.0213
+[+0.0183, +0.0247]
++0.0053
+[+0.0026, +0.0078]
++0.0263
+[+0.0229, +0.0299]
+−0.0003
+[−0.0026, +0.0020]
+Qwen3-1.7B, PG19
+2
++0.8274
+[+0.6171, +1.0575]
++0.1455
+[+0.0666, +0.2205]
++0.8774
+[+0.6626, +1.1069]
+−0.0955
+[−0.1221, −0.0661]
+3
+−0.1524
+[−0.2062, −0.1008]
++0.0713
+[+0.0541, +0.0890]
+−0.0764
+[−0.1311, −0.0250]
++0.0047
+[−0.0106, +0.0199]
+4
++0.0031
+[−0.0012, +0.0073]
++0.0077
+[+0.0006, +0.0150]
++0.0075
+[−0.0015, +0.0167]
+−0.0032
+[−0.0063, −0.0002]
+Qwen3-1.7B, WikiText
+2
++1.2794
+[+1.1280, +1.4408]
++0.2389
+[+0.2039, +0.2741]
++1.1837
+[+1.0419, +1.3364]
+−0.3346
+[−0.3807, −0.2884]
+3
+−0.0861
+[−0.1257, −0.0435]
++0.0107
+[−0.0098, +0.0309]
+−0.0385
+[−0.0776, +0.0044]
++0.0368
+[+0.0192, +0.0557]
+4
++0.0250
+[+0.0092, +0.0411]
++0.0718
+[+0.0302, +0.1392]
++0.0925
+[+0.0490, +0.1594]
+−0.0043
+[−0.0200, +0.0102]
+Table 17 | Conditional/full-mean gains (nats/token): 𝐿𝐶𝐵−𝐿𝐶𝐶, 𝐿𝐵𝐶−𝐿𝐶𝐶, 𝐿𝐹𝐵−𝐿𝐹𝐶, 𝐿𝐵𝐵−𝐿Full.
+Positive favours repair. Brackets: paired pointwise 95% intervals using Table 16’s text resamples.
+Bits
+𝑁given 𝐶𝑆
+𝑆given 𝐶𝑁
+𝑁given 𝐹𝑆
+Full-mean gain
+Qwen2.5-1.5B, PG19
+2
++3.0606
+[+2.7962, +3.2964]
++6.9251
+[+6.6389, +7.2003]
++2.8000
+[+2.4345, +3.1453]
++7.0733
+[+6.7317, +7.3678]
+3
++0.2646
+[+0.0981, +0.5627]
++6.7121
+[+6.4653, +6.9594]
++0.2861
+[+0.0911, +0.6427]
++6.6265
+[+6.2250, +6.9792]
+4
++0.0215
+[+0.0170, +0.0257]
++4.3831
+[+3.9086, +4.8110]
++0.0217
+[+0.0171, +0.0257]
++4.6388
+[+4.2733, +5.0027]
+Qwen2.5-1.5B, WikiText
+2
++2.3716
+[+2.0444, +2.7201]
++6.7150
+[+6.5997, +6.8506]
++2.1806
+[+1.8704, +2.5207]
++6.8266
+[+6.6833, +6.9824]
+3
++0.2008
+[+0.1020, +0.3453]
++6.8277
+[+6.6639, +7.0005]
++0.1817
+[+0.0940, +0.3077]
++6.8317
+[+6.6431, +7.0241]
+4
++0.0194
+[+0.0166, +0.0225]
++4.5696
+[+4.4672, +4.6701]
++0.0193
+[+0.0164, +0.0226]
++4.7412
+[+4.5995, +4.8730]
+Continued on next page
+28
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 17 (continued)
+Bits
+𝑁given 𝐶𝑆
+𝑆given 𝐶𝑁
+𝑁given 𝐹𝑆
+Full-mean gain
+StableLM-2-1.6B, PG19
+2
++0.1303
+[+0.1122, +0.1478]
++0.0894
+[+0.0647, +0.1143]
++0.1353
+[+0.1150, +0.1526]
++0.2196
+[+0.1823, +0.2503]
+3
++0.0287
+[+0.0221, +0.0350]
++0.0586
+[+0.0488, +0.0679]
++0.0288
+[+0.0230, +0.0340]
++0.0650
+[+0.0537, +0.0738]
+4
++0.0050
+[+0.0029, +0.0074]
++0.0199
+[+0.0161, +0.0234]
++0.0049
+[+0.0029, +0.0071]
++0.0228
+[+0.0169, +0.0290]
+StableLM-2-1.6B, WikiText
+2
++0.0370
+[+0.0314, +0.0428]
++0.0495
+[+0.0389, +0.0605]
++0.0449
+[+0.0366, +0.0532]
++0.0653
+[+0.0529, +0.0786]
+3
++0.0206
+[+0.0174, +0.0239]
++0.0488
+[+0.0430, +0.0547]
++0.0207
+[+0.0175, +0.0239]
++0.0507
+[+0.0447, +0.0566]
+4
++0.0050
+[+0.0036, +0.0063]
++0.0210
+[+0.0180, +0.0240]
++0.0049
+[+0.0035, +0.0063]
++0.0251
+[+0.0216, +0.0286]
+Qwen3-1.7B, PG19
+2
++0.0499
+[−0.0112, +0.1092]
++0.7319
+[+0.5189, +0.9676]
++0.0033
+[−0.0272, +0.0345]
++2.9366
+[+2.7724, +3.1281]
+3
++0.0760
+[+0.0621, +0.0903]
+−0.1477
+[−0.1963, −0.0970]
++0.0321
+[+0.0196, +0.0438]
++0.5980
+[+0.5431, +0.6485]
+4
++0.0044
+[−0.0017, +0.0104]
+−0.0002
+[−0.0030, +0.0029]
++0.0059
+[−0.0022, +0.0141]
++0.0402
+[+0.0313, +0.0490]
+Qwen3-1.7B, WikiText
+2
+−0.0957
+[−0.1297, −0.0600]
++0.9448
+[+0.8108, +1.0874]
+−0.0020
+[−0.0241, +0.0211]
++2.7555
+[+2.5858, +2.9266]
+3
++0.0476
+[+0.0292, +0.0654]
+−0.0492
+[−0.0799, −0.0156]
++0.0002
+[−0.0104, +0.0107]
++0.3859
+[+0.3299, +0.4469]
+4
++0.0675
+[+0.0317, +0.1235]
++0.0207
+[+0.0126, +0.0289]
++0.0571
+[+0.0191, +0.1194]
++0.1908
+[+0.1258, +0.2919]
+C. Calibration sensitivity and whole-model precision
+C.1. Alternative coordinate selectors
+The selector comparison uses the three smaller checkpoints and the continuation inputs of Appendix A. It varies
+only the selected coordinates in the first layer, using min-offset keys with 𝑔= 16 at 2, 3, and 4 bits. Values and
+all other layers’ keys remain native. Each selector supplies the same three output substitutions, 𝐶𝐵, 𝐵𝐶, and
+𝐶𝐶, with common uncentred and full-centring references. Prefix means are fitted from each evaluation text’s
+first 128 native keys, independently of the books used to select coordinates.
+Threshold sensitivity uses strict persistence thresholds 2, 3, 5, and 10 on the original eight calibration books.
+Two further selectors apply threshold 5 to the first and second four-book halves. A separate eight-book PG19
+calibration set supplies another threshold-5 selector. These books are disjoint from the original calibration and
+evaluation books; every calibration window contains 2048 tokens. For each set, the persistence statistic is the
+maximum across its books of absolute temporal mean divided by sample standard deviation. The two halves
+measure within-set stability, while the separate set measures sensitivity to replacing the calibration books.
+Three random selectors match the original threshold-5 mask’s occupancy in every 𝑔= 16 block. They sample
+the required number of coordinates without replacement from the full block, allowing overlap with the original
+mask and with one another. In the two biased architectures, a parameter selector takes the largest absolute
+coordinates of the analytic temporal mean of 𝑅𝑡𝑏𝐾over positions 0–2047. Its cardinality equals that of the
+original threshold-5 mask; ties follow ascending head-major coordinate index. This selector matches cardinality,
+whereas the random selectors match block occupancy.
+29
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+There are 11 selectors in each biased architecture and 10 in Qwen3. Qwen3’s threshold-10 mask is empty, so its
+three substitutions equal the uncentred reconstruction at every precision. Selectors with identical masks and
+reconstruction rules are equivalent independently of their losses. Calibration subsets and random selectors
+measure sensitivity rather than independent model replication.
+Selected sets and controls.
+Qwen2.5’s two half-sample masks, separate-sample mask, and parameter mask
+exactly equal its original threshold-5 mask. StableLM’s parameter mask contains 686 coordinates in 96 blocks,
+leaving 850 block neighbours; the original mask touches 108 blocks and has 1042 neighbours. Its three- and
+four-bit primary differences from the original mask remain unresolved. At fixed occupancy, all three random
+controls give smaller selected gains in Qwen2.5 and smaller conditional neighbour gains in StableLM than the
+original threshold-5 mask at every precision, with simultaneous intervals for the paired differences below zero
+on both corpora and in the WikiText block analysis. In Qwen3, the random masks give beneficial three-bit
+selected substitutions despite the harmful threshold-5 substitution.
+Precision and calibration comparisons.
+The simultaneous family resolves Qwen2.5’s original-mask two-
+minus-four-bit increase in conditional neighbour gain on both corpora and in the WikiText block analysis. The
+smaller three-minus-four-bit increase, and the three-bit conditional gain itself, have pointwise intervals above
+zero but simultaneous intervals crossing zero. The residual two-bit conditional gains at thresholds 2 and 3 also
+have simultaneous intervals crossing zero on PG19 and in the WikiText block analysis. In StableLM, replacing
+the calibration books changes two-bit WikiText selected gain by −0.005104 nats and conditional neighbour
+gain by +0.004697; both direct differences are resolved in the text and block analyses despite the preserved
+gain signs. In Qwen3, the separate-book threshold-5 mask gives an adverse two-bit conditional neighbour effect
+on WikiText under the text analysis, but its block interval crosses zero; the second calibration half is unresolved
+under both analyses. The four-bit original-mask selected gain on WikiText is pointwise positive but unresolved
+simultaneously. The first-layer mask comparison does not establish whole-model robustness to recalibration.
+C.2. Whole-model keys and values
+The whole-model comparison reconstructs keys and values in every layer of Qwen2.5-1.5B, StableLM-2-1.6B,
+and Qwen3-1.7B. It tests five key/value precision pairs: (4, 4), (2, 4), (3, 4), (2, 2), and (3, 3). The first three
+vary key precision at fixed value precision. Comparing (2, 2) with (2, 4), and (3, 3) with (3, 4), then varies value
+precision at fixed key precision. All nonnative arms reconstruct values immediately, using the zero-preserving
+per-head, per-token rule at the stated value precision.
+Each layer uses its own threshold-5 mask from the original eight calibration books. The total numbers of
+selected coordinates across layers are 168, 1451, and 305, respectively. Empty masks remain part of the policy;
+Qwen2.5 layers 20 and 27 select no coordinates. Centring uses each layer’s fixed FP32 mean from its first 128
+native keys. The native prefill supplies the common boundary prediction before cache reconstruction, followed
+by the same 1919 one-token updates as the first-layer experiments.
+At each precision pair, immediate channel-grouped keys use the seven reconstructions 𝐵𝐵, 𝐶𝐵, 𝐵𝐶, 𝐶𝐶, 𝐹𝐵,
+𝐹𝐶, and full centring, with min-offset grids and 𝑔= 16. The two eligible architectures also include positional
+parameter-bias reconstruction. Unlike the isolated first-layer intervention, these policies can change incoming
+keys and queries in later layers. The resulting loss contrasts therefore include feedback through the model.
+Both complete grids are still fitted from the same input within an arm; different arms need not receive the same
+later-layer input.
+30
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Buffered comparisons retain the most recent unsealed keys in native precision, with residual length 𝑅= 128.
+They include uncentred and fully centred channel-16 representations, uncentred token-32 grouping, and, in
+the biased architectures, parameter correction under both grouping axes. Parameter correction subtracts and
+restores the same 𝑅𝑡𝑏𝐾at each absolute position. Prefix centring uses the layer’s fixed prefix mean. The native
+tail remains unshifted and unquantized until sealing.
+The query that closes a buffer reads its native keys; later queries read the sealed reconstruction. At the final
+cache length of 2047, each buffered policy has 1920 sealed keys and a native tail of 127 keys. This comparison
+holds buffer timing fixed, although channel-16 and token-32 still differ in grouping axis, group size, and storage
+cost. These are comparisons of the specified representations with a common value policy, rather than complete
+implementations of the cited systems at equal memory.
+The matrix contains 66 policies in each biased architecture and 51 in Qwen3, including one common FP16
+reference per model. Every policy uses all eight PG19 evaluation books and all thirty WikiText windows.
+Absolute loss and output effects.
+Table 18 complements the main-text WikiText losses. Figures 6 and 7
+report the complete primary output family, including effects whose intervals cross zero. Joint gains, interactions,
+native-selected controls, and absolute differences from FP16 use pointwise intervals. For example, Qwen2.5’s
+K3/V4 conditional neighbour gain has a positive simultaneous interval on WikiText under text resampling, but
+not under block resampling or on PG19. Qwen3’s K4/V4 conditional gain has a positive WikiText block interval
+but an unresolved text interval. Its K2/V2 selected gain likewise has a positive WikiText block interval and an
+unresolved text interval. The displayed analyses can therefore differ in whether they resolve an effect.
+Changing value precision.
+At fixed two-bit keys, lowering value precision from four to two bits reduces
+Qwen2.5’s selected gain on both corpora, including WikiText blocking, while its change in conditional neighbour
+gain is unresolved. In Qwen3, the same value-precision change reduces the WikiText conditional neighbour
+gain by 0.9893 nats [0.3634, 1.6152], also resolved under blocking; the PG19 change is unresolved. StableLM’s
+WikiText neighbour-only gain decreases by 0.0823 nats [0.0148, 0.1498], also resolved under blocking, while its
+conditional change is unresolved. At fixed three-bit keys, most value-precision effects are unresolved. Qwen3’s
+WikiText conditional gain increases by 0.0726 nats [0.0025, 0.1427], also resolved under blocking; its smaller
+neighbour-only increase is unresolved in the block analysis. Thus a change in value reconstruction can change
+the measured effect of a key substitution, even with key precision and masks held fixed.
+Common-buffer representations.
+Tables 19 and 20 retain all specified reference representations. Their
+pairwise contrasts use the separate representation family. The token-bias benefit at two-bit keys does not extend
+uniformly to higher precision: four-bit differences are unresolved on both corpora in both eligible models,
+and the three-bit benefit is resolved only for StableLM K3/V4 on WikiText, including blocking. Corrected
+channel and token representations can also be unresolved relative to one another. In StableLM, every WikiText
+comparison between buffered channel bias correction and unshifted token grouping is unresolved under both
+text and block resampling. These intervals do not establish equivalence.
+C.3. Paired effects and simultaneous uncertainty
+The primary effects are selected gain 𝐿𝐵𝐵−𝐿𝐶𝐵, neighbour-only gain 𝐿𝐵𝐵−𝐿𝐵𝐶, and conditional neighbour
+gain 𝐿𝐶𝐵−𝐿𝐶𝐶. Joint gain, native-selected controls when present, interaction, absolute NLL, and differences
+31
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+PG19: 8 books
+WikiText: 30 windows
+WikiText: 6 blocks
+Selected
+𝐵𝐵−𝐶𝐵
+Neighbours
+𝐵𝐵−𝐵𝐶
+Conditional neighbours
+𝐶𝐵−𝐶𝐶
+(a) Qwen2.5-1.5B
+0
+3
+6
+K4/V4
+K2/V4
+K3/V4
+K2/V2
+K3/V3
+0
+3
+6
+0
+3
+6
+(b) StableLM-2-1.6B
+0.00
+0.25
+0.50
+K4/V4
+K2/V4
+K3/V4
+K2/V2
+K3/V3
+0.00
+0.25
+0.50
+0.00
+0.25
+0.50
+(c) Qwen3-1.7B
+-2
+0
+2
+4
+K4/V4
+K2/V4
+K3/V4
+K2/V2
+K3/V3
+-2
+0
+2
+4
+-2
+0
+2
+4
+NLL gain (nats/token).
+Figure 6 | Whole-model output effects by key/value precision; positive values lower NLL. Bands give approximate
+95% simultaneous coverage for the 30-contrast output family, calibrated separately by model and corpus. PG19
+resamples eight books; WikiText resamples thirty windows or six consecutive five-window blocks. Neither
+article alignment nor block independence is established. WikiText means agree up to rounding. Each model
+row shares a horizontal scale.
+32
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+PG19: 8 books
+WikiText: 30 windows
+WikiText: 6 blocks
+Selected
+𝐵𝐵−𝐶𝐵
+Neighbours
+𝐵𝐵−𝐵𝐶
+Conditional neighbours
+𝐶𝐵−𝐶𝐶
+(a) Qwen2.5-1.5B
+-4
+0
+4
+K2 −K4 | V 4
+K3 −K4 | V 4
+K3 −K2 | V 4
+V 2 −V 4 | K2
+V 3 −V 4 | K3
+-4
+0
+4
+-4
+0
+4
+(b) StableLM-2-1.6B
+-0.4
+0.0
+0.4
+K2 −K4 | V 4
+K3 −K4 | V 4
+K3 −K2 | V 4
+V 2 −V 4 | K2
+V 3 −V 4 | K3
+-0.4
+0.0
+0.4
+-0.4
+0.0
+0.4
+(c) Qwen3-1.7B
+-3
+0
+3
+K2 −K4 | V 4
+K3 −K4 | V 4
+K3 −K2 | V 4
+V 2 −V 4 | K2
+V 3 −V 4 | K3
+-3
+0
+3
+-3
+0
+3
+Change in NLL gain (nats/token).
+Figure 7 | Precision-induced changes in whole-model output effects. The first three rows vary key precision at
+four-bit values; the last two vary value precision at fixed key precision. Positive changes indicate larger gains
+at the left precision. Contrasts are paired within texts before averaging or resampling. Bands use Figure 6’s
+30-contrast family and sampling units, without simultaneous coverage across models or corpora.
+33
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 18 | Whole-model PG19 NLL (nats/token), with Table 5’s per-layer masks, precisions and reconstructions.
+Average 1920 labels per book, then eight books. Figures 6 and 7 give simultaneous primary-effect/precision-
+comparison uncertainty.
+K/V
+BB
+CB
+BC
+CC
+FB
+Full
+Qwen2.5-1.5B; FP16 = 2.5630
+4/4
+7.3471
+2.6172
+6.9392
+2.5814
+2.6138
+2.5850
+2/4
+9.7964
+6.4523
+9.5765
+2.8830
+6.3096
+2.9709
+3/4
+9.1132
+2.9986
+9.2213
+2.6184
+3.0178
+2.6214
+2/2
+10.0337
+8.1162
+9.5254
+4.3686
+7.9477
+4.5452
+3/3
+9.1728
+3.0601
+9.1994
+2.6581
+3.0708
+2.6610
+StableLM-2-1.6B; FP16 = 2.5021
+4/4
+2.6550
+2.6178
+2.6406
+2.6106
+2.6153
+2.6341
+2/4
+5.5006
+5.5398
+5.3283
+5.4202
+5.4330
+5.0530
+3/4
+3.1801
+3.1088
+3.0703
+2.9310
+3.0594
+3.0346
+2/2
+5.7405
+5.7576
+5.5765
+5.6741
+5.6320
+5.3327
+3/3
+3.1920
+3.1110
+3.0706
+2.9542
+3.0736
+3.0805
+Qwen3-1.7B; FP16 = 3.0038
+4/4
+3.1704
+3.1803
+3.1162
+3.1160
+3.1574
+3.0770
+2/4
+9.5566
+9.7579
+7.7373
+7.3262
+8.4936
+5.5556
+3/4
+4.8058
+5.0477
+4.0300
+4.2031
+3.9570
+3.3312
+2/2
+9.4801
+9.7438
+8.5471
+8.0159
+8.6477
+6.1136
+3/3
+4.8731
+5.1416
+4.1117
+4.2875
+4.0238
+3.3658
+from FP16 are also reported. Precision and selector changes compare paired effects within each text before
+averaging or resampling.
+For each model and corpus, the selector family contains all three primary effects at each precision and selector, all
+three pairwise precision changes, and each effect’s change from the original threshold-5 selector. Symbolically
+identical contrasts share one family member after substituting reconstruction aliases and cancelling coefficients,
+retaining exact-zero contrasts. This gives 181, 289, and 244 distinct family members in Qwen2.5, StableLM, and
+Qwen3.
+The whole-model output family contains 30 effects: the three primary gains at each of five precision pairs, and
+their changes for (2, 4) −(4, 4), (3, 4) −(4, 4), (3, 4) −(2, 4), (2, 2) −(2, 4), and (3, 3) −(3, 4). A separate
+reference-representation family compares all unordered pairs among immediate channel baseline, full centring,
+and eligible bias correction; their buffered channel counterparts; and buffered token baseline and eligible bias
+correction, at each precision pair. This family has 140 comparisons in each biased model and 50 in Qwen3. The
+factorial 𝐶𝐶is also an implementable policy and is assessed through the output family.
+All intervals use 20,000 paired bootstrap draws and linear quantiles. Let̂︀𝜃𝑗be the mean paired effect for contrast
+𝑗, 𝑠𝑗its original-sample standard error, and̂︀𝜃*
+𝑗its bootstrap mean. An approximate simultaneous interval within
+a family iŝ︀
+𝜃𝑗± 𝑞0.95𝑠𝑗,
+𝑞0.95 = quantile0.95
+(︃
+max
+𝑗:𝑠𝑗>0
+|̂︀𝜃*
+𝑗−̂︀𝜃𝑗|
+𝑠𝑗
+)︃
+.
+Exactly constant effects retain their exact interval. Standard errors are computed from the original sample, not
+re-estimated in each draw. Pointwise percentile intervals accompany these bands. Intervals outside the selector
+34
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 19 | Whole-model WikiText representation NLL (nats/token). Channel groups contain 16 coordinates;
+token groups, 32 tokens; both buffered policies seal at 𝑅= 128. Quantized arms reconstruct values immediately
+per head/token at the stated precision. Full uses fixed native-prefix means; Bias subtracts/restores position-
+dependent projection bias, unavailable in Qwen3. Common buffering does not equalize storage.
+Immediate channel
+Buffered channel, R128
+Token, G32/R128
+K/V
+Base
+Full
+Bias
+Base
+Full
+Bias
+Base
+Bias
+Qwen2.5-1.5B; FP16 = 2.1986
+4/4
+6.9991
+2.2122
+2.2123
+7.2960
+2.2086
+2.2080
+2.2062
+2.2073
+2/4
+9.2057
+2.4941
+2.4092
+9.2557
+2.3241
+2.2809
+2.2636
+2.2509
+3/4
+9.0524
+2.2426
+2.2326
+7.8326
+2.2215
+2.2169
+2.2126
+2.2119
+2/2
+9.8291
+4.1008
+3.7169
+9.8107
+3.5555
+3.2881
+3.3216
+3.2324
+3/3
+9.2506
+2.2741
+2.2649
+7.9418
+2.2505
+2.2456
+2.2435
+2.2426
+StableLM-2-1.6B; FP16 = 2.1852
+4/4
+2.2566
+2.2305
+2.1954
+2.2104
+2.1963
+2.1903
+2.1907
+2.1910
+2/4
+5.1982
+4.7434
+2.4310
+4.3556
+3.5697
+2.2375
+2.2356
+2.2220
+3/4
+2.5993
+2.4680
+2.2229
+2.3557
+2.2380
+2.1962
+2.1958
+2.1932
+2/2
+5.5242
+5.0967
+2.6378
+4.7456
+3.8442
+2.3454
+2.3488
+2.3238
+3/3
+2.6207
+2.4891
+2.2368
+2.3722
+2.2511
+2.2086
+2.2088
+2.2072
+Qwen3-1.7B; FP16 = 2.7972
+4/4
+3.0573
+2.8020
+—
+2.8744
+2.7898
+—
+2.8160
+—
+2/4
+10.2127
+5.0265
+—
+8.6200
+3.4177
+—
+2.8583
+—
+3/4
+4.2776
+3.1149
+—
+3.0196
+3.0521
+—
+2.8194
+—
+2/2
+10.2431
+5.6733
+—
+8.7793
+4.1192
+—
+2.9464
+—
+3/3
+4.4205
+3.1085
+—
+2.9967
+3.0481
+—
+2.8174
+—
+and whole-model precision studies are pointwise; each experiment’s sampling units are specified in its methods.
+Each family is calibrated separately by model and corpus, so the bands do not provide simultaneous coverage
+across the entire study.
+For WikiText dependence sensitivity, we also average paired effects within six consecutive blocks of five
+windows and repeat the bootstrap with these six units. Equal block sizes preserve the mean effect. These blocks
+are not verified article boundaries and need not be independent. Both the text and block analyses condition
+on the specified calibration sets; the selector comparison does not estimate a distribution over all possible
+calibration samples.
+D. Quantization arithmetic and diagnostic scope
+D.1. Fixed shifts and positional shifts
+For a fixed shift 𝜇within a head of dimension 𝑑, restoring it adds 𝑞⊤𝜇/
+√
+𝑑to every visible logit for query
+𝑞. Ordinary softmax cancels this common addition, including in the presence of fixed position-dependent
+additive biases. The identity concerns a shift common to the participating keys, not the error produced when
+those keys are quantized. Quantization can turn small differences in inputs or fitted ranges into changes of a
+coarse reconstruction code. A nonlinear transformation of logits before softmax can also break common-shift
+invariance. Gemma-2’s logit soft-cap requires restoring the mean before that transformation.
+35
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 20 | Whole-model PG19 representation NLL (nats/token), averaged over eight books; policies and buffer
+schedule match Table 19. Pairwise reference-representation contrasts use a separate simultaneous family;
+WikiText also uses block resampling.
+Immediate channel
+Buffered channel, R128
+Token, G32/R128
+K/V
+Base
+Full
+Bias
+Base
+Full
+Bias
+Base
+Bias
+Qwen2.5-1.5B; FP16 = 2.5630
+4/4
+7.3471
+2.5850
+2.5776
+7.9184
+2.5754
+2.5718
+2.5728
+2.5740
+2/4
+9.7964
+2.9709
+2.7830
+9.8670
+2.6880
+2.6358
+2.6169
+2.6033
+3/4
+9.1132
+2.6214
+2.6032
+7.8982
+2.5821
+2.5798
+2.5750
+2.5733
+2/2
+10.0337
+4.5452
+3.9866
+9.8823
+3.8839
+3.5380
+3.5596
+3.4648
+3/3
+9.1728
+2.6610
+2.6450
+7.9594
+2.6210
+2.6220
+2.6121
+2.6119
+StableLM-2-1.6B; FP16 = 2.5021
+4/4
+2.6550
+2.6341
+2.5172
+2.5419
+2.5280
+2.5092
+2.5073
+2.5077
+2/4
+5.5006
+5.0530
+2.7963
+4.9442
+4.0226
+2.5583
+2.5507
+2.5369
+3/4
+3.1801
+3.0346
+2.5515
+2.7560
+2.5992
+2.5156
+2.5112
+2.5103
+2/2
+5.7405
+5.3327
+3.0036
+5.1813
+4.1978
+2.6759
+2.6615
+2.6401
+3/3
+3.1920
+3.0805
+2.5664
+2.7706
+2.6146
+2.5286
+2.5242
+2.5246
+Qwen3-1.7B; FP16 = 3.0038
+4/4
+3.1704
+3.0770
+—
+3.0577
+3.0311
+—
+3.0140
+—
+2/4
+9.5566
+5.5556
+—
+8.5560
+3.9213
+—
+3.0695
+—
+3/4
+4.8058
+3.3312
+—
+3.2387
+3.1545
+—
+3.0147
+—
+2/2
+9.4801
+6.1136
+—
+8.1868
+4.5473
+—
+3.2063
+—
+3/3
+4.8731
+3.3658
+—
+3.2737
+3.1780
+—
+3.0156
+—
+D.2. Endpoint error and round-to-nearest ties
+Consider one four-bit block with minimum 𝑚< 0 < 𝑀, exact real arithmetic, and an inactive scale floor. Let
+𝑠= 𝑀−𝑚
+15
+,
+𝑟= −𝑚
+𝑠,
+𝑧= 𝑅(𝑟),
+𝑑= 𝑟−𝑅(𝑟),
+where 𝑅rounds to the nearest integer with ties to even. Here 0 < 𝑟< 15, so clipping the integer zero point
+does not change it. The zero-preserving quantizer rounds before adding that zero point:
+𝑞(𝑥) = clip[0,15](𝑅(𝑥/𝑠) + 𝑧) ,
+𝑄zp(𝑥) = 𝑠(𝑞(𝑥) −𝑧).
+Its endpoint errors are
+𝑄zp(𝑚) −𝑚= 𝑠𝑑,
+𝑄zp(𝑀) −𝑀= 𝑠(𝑑−1{𝑑= 1/2}) .
+(9)
+Thus both endpoints have the same error away from the exceptional half tie, and each endpoint error has
+magnitude at most 𝑠/2.
+Proof.
+Round-to-nearest-even is odd, so 𝑅(−𝑟) = −𝑅(𝑟) and 𝑞(𝑚) = 0. The minimum therefore reconstructs
+to −𝑠𝑧, with error 𝑠𝑑. For the maximum, 𝑀/𝑠= 15−𝑟. If 𝑟is not a half-integer, its unique nearest integer gives
+𝑅(15 −𝑟) = 15 −𝑅(𝑟), hence 𝑞(𝑀) = 15 and error 𝑠𝑑. At a half tie, write 𝑟= 𝑛+ 1/2 for 𝑛∈{0, . . . , 14}.
+When 𝑛is even, 𝑧= 𝑛and 𝑅(15 −𝑟) = 14 −𝑛, so the maximum receives code 14: its error is −𝑠/2, whereas
+36
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+the minimum’s is +𝑠/2. When 𝑛is odd, 𝑧= 𝑛+ 1 and 𝑅(15 −𝑟) = 15 −𝑛, giving raw code 16. Clipping
+yields code 15 and error −𝑠/2 at both endpoints. These two cases give Eq. (9). Integer-translation invariance
+of rounding across an odd shift cannot be used at an exact half tie. For example, with 𝑠= 1, 𝑚= −1/2, and
+𝑀= 14.5, the reconstructed endpoints are 0 and 14.
+The min-offset quantizer uses the same step on this block but retains the real-valued origin:
+𝑄min(𝑥) = 𝑠clip[0,15](𝑅((𝑥−𝑚)/𝑠)) + 𝑚.
+Its normalized endpoints are exactly 0 and 15, so 𝑄min(𝑚) = 𝑚and 𝑄min(𝑀) = 𝑀. This property protects
+extrema; interior coordinates still round on the shared grid.
+A constant endpoint can acquire temporal error.
+Suppose a channel equals a fixed positive maximum 𝐴
+at every position, while another channel supplies a minimum 𝑚𝑡satisfying −𝐴/29 < 𝑚𝑡< 0. All remaining
+entries lie between these extrema. Then
+0 < 𝑟𝑡= −15𝑚𝑡
+𝐴−𝑚𝑡
+< 1
+2,
+𝑧𝑡= 0,
+𝑄zp,𝑡(𝐴) = 𝐴−𝑚𝑡.
+The constant channel therefore acquires error −𝑚𝑡. For 𝐴= 30, changing the minimum from −0.5 to −0.75
+changes its reconstruction from 30.5 to 30.75; min-offset reconstructs 30 in both cases. A fixed query sees a
+common logit contribution from the original constant channel, but the reconstructed contribution can vary
+across key positions. This is one possible source of attention-relevant error. Its prevalence in a native sequence
+requires measurement: selected channels can be interior, several can share a block, and endpoint ownership can
+change over time.
+The proof assumes a strictly spanning-zero block and 𝑠= (𝑀−𝑚)/15. A one-sided block uses the zero-
+expanded calibration interval, and an active floor changes the relation 𝑀/𝑠= 15 −𝑟. Implemented FP32 range
+arithmetic and the final model-dtype cast can also change endpoint codes or errors near a tie. The numerical
+diagnostics below distinguish these operations from the exact-arithmetic identity.
+D.3. Native-key arithmetic measurements
+The arithmetic diagnostic uses all 114 native layer-0 captures from the three smaller models: eight PG19 and
+thirty WikiText texts each, with keys at positions 0–2046. Each window uses the same calibration mask and one
+CPU-fitted FP32 first-128 mean across all three grids. We compare complete baseline and selectively centred
+reconstructions at 𝑔= 16, retaining 𝑆, 𝑁, and 𝑈. The traced reconstructions use the same cache transformation
+on CPU inputs.
+For each coordinate, reconstruction error is decomposed into its temporal mean and a zero-mean temporal
+residual. Squared errors average over positions and coordinates, then equally over texts within each corpus.
+Endpoint membership is measured on each grid’s input: native keys for 𝐵and FP16-centred residuals for 𝐶.
+Ties at either block extremum count as endpoint events; constant blocks are counted once. Endpoint and interior
+event allocations use a common denominator and sum to total squared error. Their separately masked temporal
+variances require the signed covariance term and are not additive in isolation. An endpoint-only predictor uses
+Eq. (9) on eligible spanning-zero blocks, with zero prediction on interior or ineligible events.
+FP32 grid reconstruction, the quantizer’s FP16 output cast, and the subtraction/add-back casts are measured
+separately. Cast-increment MSE is not an additive share of total error because it has a cross term with grid
+37
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+error. For example, Qwen2.5 WikiText selected baseline MSE is 113.0196 before the final quantizer cast and
+113.0236 afterward; the cast increment has MSE 0.001245. The coarse-grid error is already present before FP16
+reconstruction.
+Endpoint arithmetic accounts for part of the selected error. For baseline zero-preserving grids on WikiText,
+endpoint events carry 34.9%, 30.8%, and 9.9% of selected temporal squared error for Qwen2.5, Qwen3, and
+StableLM, respectively; the endpoint-only predictor reduces temporal residual variance by 31.1%, 28.8%, and
+9.6%. These fractions pool squared-error numerators and denominators within each model/corpus. The median
+selected coordinate’s endpoint frequency is zero on Qwen2.5 and StableLM. The example in Appendix D.2
+therefore describes one mechanism rather than the typical selected coordinate.
+Changing the grid can also separate selected and neighbour effects. On Qwen3 WikiText, min-offset selective
+centring increases selected MSE from 0.8607 to 1.7941 while reducing neighbour MSE from 2.9335 to 0.9896;
+PG19 has the same directions. Lower neighbour error alone does not establish a uniformly better reconstruction.
+Exact-arithmetic predictions and implemented codes are also separate. Among 982,434 eligible Qwen2.5
+WikiText baseline groups, 2455 have exact half ties. FP32 arithmetic changes 318 zero points and 318 endpoint
+codes relative to exact real arithmetic. CPU and GPU reductions can produce different prefix means. Across
+windows, groups, and baseline/centred states, the largest relative CPU/GPU total-MSE difference is 0.01535%
+and the largest varying-MSE difference is 1.016%. The CPU measurements describe quantizer arithmetic; the
+GPU native-query measurements below retain their own numerical values.
+Table 21 | Native-key error before/after selective centring (𝐵→𝐶) in complete fitted blocks; 𝑆: selected
+coordinates; 𝑁: unselected block neighbours. Temporal MSE removes each coordinate’s mean error. Layer-0
+CPU arithmetic uses FP32 four-bit grids, 𝑔= 16 and FP16 cache reconstruction, including casts. Average over
+positions/coordinates, then equally over eight PG19 books or thirty WikiText windows. Endpoint and cast
+decompositions use the same native captures.
+Selected 𝑆
+Neighbours 𝑁
+Key grid
+MSE
+Temporal MSE
+MSE
+Temporal MSE
+Qwen2.5-1.5B, PG19
+Zero-preserving
+113.1→0.01745
+26.64→0.01735
+3.388→0.01435
+0.594→0.01426
+Min-offset
+77.48→0.016
+17.45→0.01597
+74.5→0.01181
+24.74→0.01177
+Symmetric
+102.3→0.02992
+25.28→0.02982
+3.428→0.02539
+0.6322→0.02523
+Qwen2.5-1.5B, WikiText
+Zero-preserving
+113→0.01761
+27.62→0.01755
+3.332→0.01481
+0.6353→0.01469
+Min-offset
+78.12→0.01616
+20.27→0.01613
+74.32→0.01175
+25.16→0.01169
+Symmetric
+103.4→0.02986
+24.89→0.02977
+3.372→0.02628
+0.6753→0.02604
+Qwen3-1.7B, PG19
+Zero-preserving
+2.437→0.1522
+1.596→0.1465
+1.13→0.5676
+0.8733→0.4259
+Min-offset
+0.8655→1.806
+0.6497→1.699
+2.97→0.9985
+1.961→0.8755
+Symmetric
+4.307→0.1392
+1.819→0.1332
+1.523→0.76
+0.9431→0.4192
+Qwen3-1.7B, WikiText
+Zero-preserving
+2.351→0.1525
+1.648→0.1503
+1.153→0.5745
+0.9133→0.4416
+Min-offset
+0.8607→1.794
+0.6737→1.619
+2.934→0.9896
+1.939→0.8396
+Symmetric
+4.4→0.1326
+1.864→0.1304
+1.585→0.7717
+1.003→0.4197
+StableLM-2-1.6B, PG19
+Zero-preserving
+0.2794→0.007182
+0.1342→0.006806
+0.07726→0.03703
+0.07561→0.03695
+Min-offset
+0.2478→0.007634
+0.1411→0.007563
+0.07482→0.03329
+0.07328→0.03324
+Symmetric
+0.3393→0.01329
+0.117→0.01221
+0.1314→0.06354
+0.1303→0.06342
+Continued on next page
+38
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 21 (continued)
+Selected 𝑆
+Neighbours 𝑁
+Key grid
+MSE
+Temporal MSE
+MSE
+Temporal MSE
+StableLM-2-1.6B, WikiText
+Zero-preserving
+0.2804→0.007072
+0.1359→0.006612
+0.07727→0.03717
+0.07604→0.03708
+Min-offset
+0.2467→0.007541
+0.1382→0.007467
+0.07492→0.03341
+0.07325→0.03336
+Symmetric
+0.3402→0.01302
+0.1174→0.01196
+0.1309→0.06391
+0.1296→0.06377
+D.4. Constant inputs under sequence-dependent grids
+Equation (6) separates changes in the fitted grid from code changes induced by the native input’s deviation
+from a fixed reference. A one-code disagreement introduces a full grid step, which can be large relative to that
+deviation. The measurements below include all implemented casts.
+A complementary diagnostic asks whether the grids fitted to a native sequence reproduce its temporal recon-
+struction error when channel inputs are held constant. It uses all 38 Qwen2.5-1.5B captures and the same three
+𝑔= 16 grids. For each channel, let ¯𝐾be its FP32 full-window mean. We retain each position’s original fitted
+grid 𝐺𝑡, including its step and offset, and form
+𝑒𝑡= 𝑄𝐺𝑡(𝐾𝑡) −𝐾𝑡,
+𝑝𝑡= 𝑄𝐺𝑡( ¯𝐾) −¯𝐾,
+𝑟𝑡= 𝑒𝑡−𝑝𝑡.
+The full-window mean is a descriptive constant that uses future positions; it is not an inference-time centring
+rule. An FP16 sensitivity variant casts the constant once before applying the grids. Neither variant refits the
+grids. Both retain the 𝑆/𝑁/𝑈partition and the subset of selected coordinates that never reaches a native block
+endpoint in that window.
+We report temporally centred error variance, the relative residual variance reduction 1 −Var(𝑟)/ Var(𝑒), and
+the signed covariance in Var(𝑒) = Var(𝑝) + Var(𝑟) + 2 Cov(𝑝, 𝑟). A negative reduction means that subtracting
+the constant-input error increases residual variance. Original and constant-input code agreement, clipping, and
+squared-error allocations at code mismatches describe the error not reproduced by the constant input. This
+diagnostic tests the sufficiency of fixed channel inputs under the native grids; it does not intervene on the
+model’s continuation loss.
+For the FP32 constant, pooled selected-coordinate residual reductions are 4.52% on PG19 and 7.25% on
+WikiText under the zero-preserving grid. They are negative for min-offset (−15.99%, −18.98%) and symmetric
+quantization (−38.55%, −22.48%). The selected coordinates that never attain a native endpoint have negative
+reductions under all three grids on both corpora. Casting the constant to FP16 preserves these signs. Thus
+token-dependent grids acting on a constant channel vector provide only a limited account of the native temporal
+error. Actual and constant-input codes nevertheless agree in more than 94.7% of selected events in every
+comparison. Code agreement alone does not establish agreement in reconstruction-error variance.
+For the 33 selected coordinates that never attain a native endpoint, the FP32-constant probe disagrees with the
+native code on 2.83%, 2.91%, and 2.48% of WikiText events under zero-preserving, min-offset, and symmetric
+quantization. Those events carry 74.40%, 60.00%, and 45.17% of actual temporal-error squared energy,
+respectively; PG19 gives 68.07%, 61.19%, and 48.64%. Each disagreement is exactly one code, without clipping
+or exceeding the fitted support in this subset. These compare the native value and the constant under the same
+position’s grid, not adjacent-token code switches. A small fraction of changed rounding decisions can therefore
+carry a substantial error share even on coordinates that do not set the block range, though the symmetric-grid
+share is below one half.
+39
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 23 | Rounding on Qwen2.5-1.5B’s 33 always-interior selected coordinates: thirty WikiText windows,
+𝑔= 16, FP16 reconstruction. Compare native-key and FP32 full-window-mean codes under each position’s
+native grid. Mismatch frequency pools token-coordinate events; error share is their fraction of temporally
+centred actual-error SSE. Variance ratio compares reconstructed/native temporal variance. Pool fractions and
+variances across coordinates and texts.
+Key grid
+Code mismatch (%)
+Error share (%)
+Variance ratio
+Zero-preserving
+2.83
+74.40
+13.73
+Min-offset
+2.91
+60.00
+15.36
+Symmetric
+2.48
+45.17
+18.33
+Table 22 | Constant-input probe on all 44 selected layer-0 Qwen2.5-1.5B coordinates: four-bit grids, 𝑔=
+16, FP16 reconstruction. Each constant is the coordinate’s full-window mean at the indicated precision;
+native position-dependent grids stay fixed. For actual error 𝑒, probe error 𝑝and 𝑟= 𝑒−𝑝, reduction is
+1 −Var(𝑟)/ Var(𝑒); negative means the probe increases temporal error. 𝐸/𝑀: equal/mismatched native/probe
+codes under the same position’s grid. Demean each coordinate’s full-window errors before assigning SSE to
+𝐸/𝑀; pool numerators/denominators within each corpus. The future-inclusive mean is diagnostic only.
+Actual-error SSE (%)
+Residual SSE (%)
+Key grid
+Constant
+Reduction (%)
+𝐸
+𝑀
+𝐸
+𝑀
+PG19
+Zero-preserving
+FP32
++4.52
+50.14
+49.86
+16.48
+83.52
+Zero-preserving
+FP16
++5.48
+50.39
+49.61
+16.41
+83.59
+Min-offset
+FP32
+−15.99
+38.95
+61.05
+11.59
+88.41
+Min-offset
+FP16
+−17.00
+39.06
+60.94
+11.39
+88.61
+Symmetric
+FP32
+−38.55
+51.86
+48.14
+12.56
+87.44
+Symmetric
+FP16
+−38.42
+51.92
+48.08
+12.63
+87.37
+WikiText
+Zero-preserving
+FP32
++7.25
+43.57
+56.43
+19.60
+80.40
+Zero-preserving
+FP16
++7.84
+43.79
+56.21
+19.50
+80.50
+Min-offset
+FP32
+−18.98
+40.15
+59.85
+11.98
+88.02
+Min-offset
+FP16
+−19.25
+40.14
+59.86
+11.91
+88.09
+Symmetric
+FP32
+−22.48
+55.23
+44.77
+13.41
+86.59
+Symmetric
+FP16
+−20.50
+55.39
+44.61
+14.19
+85.81
+E. Native attention geometry
+E.1. Capture and error decomposition
+The native attention diagnostic uses the same 38 evaluation texts per smaller model, with batch size one. It
+captures actual layer-0 queries after normalization and positional transformation at the first scaled dot-product
+attention call, together with the keys supplied to attention. A clean 128-token prefix is followed by one causal
+chunk, yielding 1919 queries at positions 128–2046 and 2047 keys. Grouped-query heads are mapped to their
+KV heads. Supplied attention keys and values and the visible causal set are checked against the cache. This
+capture has its own numerical execution, separate from the tokenwise continuation-loss evaluation.
+The four-bit diagnostic uses those same native keys and queries, with means fitted from the first 128 captured
+40
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 24 | Layer-0 key MSE and equal-query row-centred component logit MSE: 𝑆, selected coordinates; 𝑁,
+unselected block neighbours; 𝐵, baseline; 𝐶, joint selective centring. Per-window MSEs average over eight PG19
+books or 30 WikiText windows. Key MSE averages partition scalars at 2,047 positions. Each separately projected
+component averages row-centred squared logit error over visible keys, then equally over queries/heads. Full
+logit error also requires cross terms.
+Key MSE
+Logit MSE
+Model
+Corpus
+Part
+𝐵
+𝐶
+𝐵
+𝐶
+Qwen2.5-1.5B
+PG19
+𝑆
+113.1271
+0.0174
+540.9896
+0.5783
+𝑁
+3.3885
+0.0143
+0.7076
+0.0110
+WikiText
+𝑆
+113.0224
+0.0176
+558.3290
+0.6625
+𝑁
+3.3317
+0.0148
+0.8362
+0.0125
+StableLM-2-1.6B PG19
+𝑆
+0.2794
+0.0072
+0.1133
+0.0180
+𝑁
+0.0773
+0.0370
+0.2747
+0.1290
+WikiText
+𝑆
+0.2804
+0.0071
+0.1135
+0.0167
+𝑁
+0.0773
+0.0372
+0.2833
+0.1326
+Qwen3-1.7B
+PG19
+𝑆
+2.4370
+0.1522
+0.1855
+0.0104
+𝑁
+1.1302
+0.5676
+0.1775
+0.0691
+WikiText
+𝑆
+2.3514
+0.1525
+0.2100
+0.0105
+𝑁
+1.1528
+0.5745
+0.1872
+0.0799
+keys and zero-preserving key grids with 𝑔= 16. For each query, we project key error onto the query and subtract
+its uniform mean across visible key positions. We measure visible-pair-weighted and equal-query-weighted
+logit RMS error, together with native-to-reconstructed attention KL and total variation on the same causal set.
+Products and softmax use FP32 with TF32 disabled; summary statistics use FP64. These explicit formulas are
+not assumed to reproduce a fused attention kernel bitwise; small negative computed KL values from rounding
+are retained.
+Table 24 reports selected and neighbour key MSE and projected logit MSE. Each text receives equal weight. For
+logit MSE, visible keys are averaged within each query before averaging queries and query heads. Coordinate-
+group logit errors can reinforce or cancel, so their squared errors require signed cross terms. The temporal-mean
+and residual components of key error use all captured positions for description, without changing the prefix
+calibration.
+On Qwen2.5 WikiText, selected-coordinate error alone produces row-centred logit MSE 558.3, compared with
+0.836 from neighbours. Selected repair reduces attention KL from 10.96 to 0.133; neighbour repair alone leaves
+it at 10.64 despite reducing neighbour key MSE by more than 99%. This local ordering supports the large
+selected-coordinate loss recovery. Lower divergence is not sufficient for lower NLL, however: neighbour-only
+repair lowers Qwen2.5 attention KL while increasing its WikiText loss. Qwen3 selected repair has the same
+mismatch under the zero-preserving grid. Every reconstruction here uses the same native tensors, captured
+separately from the one-token loss evaluation.
+On Qwen2.5, the ratio of centred to baseline neighbour MSE is 0.00423 on PG19 and 0.00444 on WikiText.
+These are ratios of text-averaged estimators. Selected-coordinate projected errors remain much larger than
+neighbour errors. StableLM and Qwen3 have different projected-error balances. These measurements locate
+local reconstruction changes on native inputs; their effect on prediction is assessed by the factorial.
+41
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 25 | Layer-0 attention divergence on fixed native queries/keys: mean 𝐷KL(𝑝‖̂︀𝑝) (nats), averaged over
+query heads/rows within texts, then over eight PG19 books or thirty WikiText windows. 𝑆only, 𝑁only
+and both substitute selectively centred outputs on selected coordinates, unselected block neighbours or both.
+Captures use batch size one.
+Model
+Text
+Baseline
+𝑆only
+𝑁only
+Both
+Qwen2.5-1.5B
+PG19
+11.31
+0.1133
+11.24
+0.02372
+Qwen2.5-1.5B
+WikiText
+10.96
+0.1327
+10.64
+0.0371
+StableLM-2-1.6B PG19
+0.134
+0.1081
+0.08344
+0.06072
+StableLM-2-1.6B WikiText
+0.1351
+0.1075
+0.08505
+0.05989
+Qwen3-1.7B
+PG19
+0.1978
+0.1414
+0.1539
+0.0969
+Qwen3-1.7B
+WikiText
+0.1881
+0.1365
+0.1507
+0.1
+Table 26 | Signed layer-0 equal-query logit-MSE cross terms (10−3): twice the inner product of two row-centred
+projected error components. 𝑆: selected; 𝑁: unselected block neighbours; 𝑈: untouched-block coordinates;
+𝐵: baseline; 𝐶: joint selective centring. Adding these three terms to component MSEs recovers full logit MSE
+up to FP32 projection rounding. Diagnostics use native queries/keys, zero-preserving grids, 𝑔= 16, and equal
+weighting of eight PG19 books or 30 WikiText windows.
+Baseline 𝐵
+Centred 𝐶
+Model
+Corpus
+𝑆𝑁
+𝑆𝑈
+𝑁𝑈
+𝑆𝑁
+𝑆𝑈
+𝑁𝑈
+Qwen2.5-1.5B
+PG19
+−720.8
+−174.1
+2.39 −2.501
+3.937
+0.3293
+WikiText
+−2059
+−302.5
+0.1148
+1.595
+5.644 −0.6058
+StableLM-2-1.6B PG19
+−0.47
+0.03851 0.03999
+0.2945 −0.07773
+0.02225
+WikiText −0.09382 0.001921 0.08042
+0.5562 −0.01955
+0.02775
+Qwen3-1.7B
+PG19
+34.01
+−0.8489
+1.763 −8.302
+0.2654
+0.01904
+WikiText
+45.14
+−1.239
+1.826 −12.77
+0.4424 −0.1437
+E.2. KL identity and local expansion
+Fix one attention head and query 𝑞, and let 𝒥be the common finite set of unmasked key positions. Hold the
+query, attention scale, and additive biases 𝑏𝑗fixed, and assume finite logits on 𝒥. Write
+𝑧𝑗= 𝑞⊤𝐾𝑗
+√
+𝑑
++ 𝑏𝑗,
+𝛿𝑗= 𝑞⊤(̂︀𝐾𝑗−𝐾𝑗)
+√
+𝑑
+,
+𝑝𝑗= softmax(𝑧)𝑗.
+The biases may differ across positions. Normalizing the perturbed logits giveŝ︀
+𝑝𝑗=
+𝑒𝑧𝑗+𝛿𝑗
+∑︀
+𝑖∈𝒥𝑒𝑧𝑖+𝛿𝑖= 𝑝𝑗𝑒𝛿𝑗
+E𝑝[𝑒𝛿].
+Thus, with natural logarithms,
+𝐷KL(𝑝‖̂︀𝑝) =
+∑︁
+𝑗∈𝒥
+𝑝𝑗log 𝑝𝑗̂︀
+𝑝𝑗
+= log E𝑝[𝑒𝛿] −E𝑝[𝛿].
+(10)
+42
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+This expression is unchanged by adding the same constant to every 𝛿𝑗. In particular, if̂︀𝐾𝑗−𝐾𝑗= 𝑐for every
+participating position, the logit error is the common shift 𝑞⊤𝑐/
+√
+𝑑, and̂︀𝑝= 𝑝.
+For a local expansion, let 𝛿= 𝜀𝑢with fixed finite 𝑢, and define 𝜓(𝜀) = log E𝑝[𝑒𝜀𝑢]. Since 𝜓′(0) = E𝑝[𝑢] and
+𝜓′′(0) = Var𝑝(𝑢), Taylor expansion yields
+𝐷KL(𝑝‖ softmax(𝑧+ 𝜀𝑢)) = 𝜀2
+2 Var𝑝(𝑢) + 𝑂(|𝜀|3)
+(𝜀→0).
+The approximation concerns query-projected logit error; small unweighted key MSE alone does not establish
+its validity. Neither the identity nor the local expansion identifies the effect of a coordinate group on model loss,
+which also depends on values, other heads, and subsequent computation.
+E.3. Interaction in projected squared error
+For a native query 𝑞and its visible keys 𝒥, let 𝑎𝐵
+𝑆denote the selected coordinates’ projected key error, divided
+by
+√
+𝑑and centred over 𝒥. Define 𝑎𝐶
+𝑆, 𝑎𝐵
+𝑁, 𝑎𝐶
+𝑁, and 𝑎𝐵
+𝑈in the same way. Projection and row centring are linear.
+The baseline projected error is therefore 𝑎= 𝑎𝐵
+𝑆+ 𝑎𝐵
+𝑁+ 𝑎𝐵
+𝑈, and the two substitutions add
+𝛿𝑆= 𝑎𝐶
+𝑆−𝑎𝐵
+𝑆,
+𝛿𝑁= 𝑎𝐶
+𝑁−𝑎𝐵
+𝑁.
+With ⟨𝑥, 𝑦⟩𝒥= |𝒥|−1 ∑︀
+𝑡∈𝒥𝑥𝑡𝑦𝑡, the four squared errors are 𝑀𝐵𝐵= ⟨𝑎, 𝑎⟩𝒥, 𝑀𝐶𝐵= ⟨𝑎+ 𝛿𝑆, 𝑎+ 𝛿𝑆⟩𝒥,
+𝑀𝐵𝐶= ⟨𝑎+ 𝛿𝑁, 𝑎+ 𝛿𝑁⟩𝒥, and 𝑀𝐶𝐶= ⟨𝑎+ 𝛿𝑆+ 𝛿𝑁, 𝑎+ 𝛿𝑆+ 𝛿𝑁⟩𝒥. Expanding these products gives
+𝑀𝐶𝐵+ 𝑀𝐵𝐶−𝑀𝐵𝐵−𝑀𝐶𝐶= −2⟨𝛿𝑆, 𝛿𝑁⟩𝒥.
+(11)
+The identity holds for each query and under either equal-query or visible-pair averaging. It measures the
+interaction between the two projected error changes, including their reinforcement or cancellation. It applies to
+squared projected error; taking square roots, applying softmax, or measuring model loss introduces further
+nonlinearities. Full centring is a separate reconstruction and is outside this factorial.
+E.4. Min-offset precision comparison
+The min-offset comparison uses the same native captures, selected coordinates, and fixed prefix means as the
+four-bit zero-preserving diagnostic. It applies 𝐵𝐵, 𝐶𝐵, 𝐵𝐶, 𝐶𝐶, 𝐹𝐵, 𝐹𝐶, and full centring at 2, 3, and 4 bits,
+with channel groups of 16. Quantization retains the FP32 range arithmetic and FP16 residual and reconstruction
+casts used in the loss experiments. Diagnostic products, row centring, softmax, and sums instead use FP64.
+Each captured prefix supplies one FP32 mean vector, reused across all reconstructions. These means are fitted
+in the native attention capture; bitwise equality to the prefix means from the corpus-batched loss execution is
+not assumed.
+For each reconstruction, we retain key MSE, row-centred projected MSE and RMS error, native-to-reconstructed
+attention KL, and total variation. Projected errors use both equal-query and visible-pair weighting. The former
+averages each visible row’s MSE over queries and heads; the latter divides their total squared error by their
+total number of visible pairs. Both produce one statistic per text before texts are averaged. The temporal error
+decomposition and selected, neighbour, and untouched-coordinate projections use the same partitions as the
+output substitutions.
+The mixed selected–neighbour term in Eq. (11) is measured separately from the four complete projected errors,
+under both weightings. This tests the squared-error interaction identity for each head and text. Full centring
+remains outside that factorial.
+43
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Absolute metrics and the eight signed contrasts use 20,000 paired text-bootstrap resamples and pointwise
+percentile 95% intervals. The same draws are used across metrics, arms, and precisions within each model and
+corpus. Precision changes subtract each four-bit gain from the corresponding two- or three-bit gain within each
+text. Query rows and heads are not resampled as independent observations. The intervals condition on the
+fixed captures and masks.
+Each text contributes 1919 captured queries per head at input positions 128–2046, predicting labels 129–2047.
+The common native-prefix prediction of label 128 is outside this diagnostic; the loss comparisons retain their
+1920-label denominator. The batch-one chunk capture is not assumed bitwise equal to the corpus-batched,
+tokenwise loss execution. These measurements assess attention weights, excluding value mixing and later
+model computation.
+Tables 27 and 28 compare selected-output and conditional neighbour gains at each precision. Both projected-
+MSE weightings show the Qwen2.5 conditional improvements and the Qwen3 and StableLM disagreements
+with NLL described in Section 6.
+44
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Bits Gain
+𝑀𝑞
+𝑀𝑝
+KL
+NLL
+Qwen2.5-1.5B
+2
+𝐵𝐵−𝐶𝐵
++769
+[+717, +826]
++818
+[+763, +877]
++24.2
+[+23.9, +24.5]
++4.45
+[+4.14, +4.76]
+2
+𝐶𝐵−𝐶𝐶
++430
+[+383, +479]
++456
+[+404, +514]
++18.6
+[+18.3, +18.9]
++2.37
+[+2.04, +2.72]
+3
+𝐵𝐵−𝐶𝐵
++402
+[+367, +440]
++403
+[+369, +440]
++20.4
+[+19.9, +20.7]
++6.63
+[+6.42, +6.85]
+3
+𝐶𝐵−𝐶𝐶
++76.7
+[+68.3, +85.7]
++81.5
+[+72.0, +92.0]
++5.77
+[+5.67, +5.87]
++0.201
+[+0.102, +0.345]
+4
+𝐵𝐵−𝐶𝐵
++413
+[+364, +465]
++418
+[+370, +469]
++9.78
+[+9.29, +10.3]
++4.72
+[+4.58, +4.85]
+4
+𝐶𝐵−𝐶𝐶
++16.1
+[+14.3, +17.9]
++17.1
+[+15.1, +19.2]
++2.00
+[+1.97, +2.04]
++0.0194
+[+0.0166, +0.0225]
+Qwen3-1.7B
+2
+𝐵𝐵−𝐶𝐵
++1.37
+[+1.31, +1.42]
++1.37
+[+1.32, +1.42]
++0.681
+[+0.649, +0.715]
++1.28
+[+1.13, +1.44]
+2
+𝐶𝐵−𝐶𝐶
+−0.326
+[−0.340, −0.314]
+−0.285
+[−0.297, −0.273]
++0.426
+[+0.379, +0.476]
+−0.0957
+[−0.130, −0.0600]
+3
+𝐵𝐵−𝐶𝐵
++1.22
+[+1.19, +1.25]
++1.21
+[+1.17, +1.24]
++0.127
+[+0.121, +0.132]
+−0.0861
+[−0.126, −0.0435]
+3
+𝐶𝐵−𝐶𝐶
++1.88
+[+1.85, +1.91]
++1.94
+[+1.90, +1.97]
++0.449
+[+0.438, +0.461]
++0.0476
+[+0.0292, +0.0654]
+4
+𝐵𝐵−𝐶𝐵
++0.201
+[+0.187, +0.214]
++0.200
+[+0.186, +0.213]
++0.0748
+[+0.0702, +0.0793]
++0.0250
+[+0.00923, +0.0411]
+4
+𝐶𝐵−𝐶𝐶
++0.324
+[+0.313, +0.334]
++0.322
+[+0.313, +0.331]
++0.205
+[+0.197, +0.212]
++0.0675
+[+0.0317, +0.123]
+StableLM-2-1.6B
+2
+𝐵𝐵−𝐶𝐵
+−0.0509
+[−0.0630, −0.0382]
+−0.0331
+[−0.0444, −0.0214]
+−0.0705
+[−0.0765, −0.0642]
++0.0353
+[+0.0266, +0.0451]
+2
+𝐶𝐵−𝐶𝐶
++2.39
+[+2.37, +2.40]
++2.73
+[+2.72, +2.75]
++0.572
+[+0.567, +0.577]
++0.0370
+[+0.0314, +0.0428]
+3
+𝐵𝐵−𝐶𝐵
++1.08
+[+1.04, +1.13]
++1.08
+[+1.04, +1.13]
++0.227
+[+0.220, +0.233]
++0.0317
+[+0.0273, +0.0358]
+3
+𝐶𝐵−𝐶𝐶
++0.823
+[+0.820, +0.826]
++0.789
+[+0.787, +0.792]
++0.232
+[+0.230, +0.233]
++0.0206
+[+0.0174, +0.0239]
+4
+𝐵𝐵−𝐶𝐵
++0.192
+[+0.185, +0.200]
++0.192
+[+0.186, +0.200]
++0.0476
+[+0.0464, +0.0487]
++0.0213
+[+0.0183, +0.0247]
+4
+𝐶𝐵−𝐶𝐶
++0.164
+[+0.163, +0.164]
++0.157
+[+0.156, +0.157]
++0.0573
+[+0.0569, +0.0577]
++0.00496
+[+0.00362, +0.00631]
+Table 27 | WikiText gains from selected outputs (𝐵𝐵−𝐶𝐵) and neighbours conditional on centred selected
+outputs (𝐶𝐵−𝐶𝐶). Positive lowers the metric; brackets are paired pointwise 95% text intervals. Projected
+MSE uses equal-query (𝑀𝑞) or visible-pair (𝑀𝑝) weighting; KL references native attention; NLL is nats/token.
+Local diagnostics score 1,919 queries/head; NLL uses 1,920 labels. Native Q/K captures are batch-one/chunked;
+NLL is corpus-batched/tokenwise. Local and downstream columns are separate outcomes of corresponding
+interventions.
+45
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Bits Gain
+𝑀𝑞(×103)
+𝑀𝑝(×103)
+KL
+NLL
+Qwen2.5-1.5B
+2
+𝐵𝐵−𝐶𝐵
++0.847
+[+0.613, +1.14]
++0.872
+[+0.645, +1.15]
++24.5
+[+23.2, +25.9]
++4.01
+[+3.53, +4.47]
+2
+𝐶𝐵−𝐶𝐶
++0.277
+[+0.238, +0.317]
++0.287
+[+0.250, +0.324]
++17.1
+[+16.5, +17.6]
++3.06
+[+2.80, +3.30]
+3
+𝐵𝐵−𝐶𝐵
++0.289
+[+0.261, +0.322]
++0.289
+[+0.266, +0.316]
++20.3
+[+19.7, +20.9]
++6.36
+[+5.68, +6.85]
+3
+𝐶𝐵−𝐶𝐶
++0.0494
+[+0.0424, +0.0567]
++0.0513
+[+0.0446, +0.0580]
++5.28
+[+5.11, +5.43]
++0.265
+[+0.0981, +0.563]
+4
+𝐵𝐵−𝐶𝐵
++0.272
+[+0.228, +0.326]
++0.274
+[+0.238, +0.318]
++7.42
+[+6.20, +8.56]
++4.62
+[+4.25, +4.98]
+4
+𝐶𝐵−𝐶𝐶
++0.0106
+[+0.00924, +0.0120]
++0.0110
+[+0.00964, +0.0123]
++1.73
+[+1.66, +1.80]
++0.0215
+[+0.0170, +0.0257]
+Qwen3-1.7B
+2
+𝐵𝐵−𝐶𝐵
++0.00155
+[+0.00145, +0.00163]
++0.00156
+[+0.00148, +0.00164]
++0.632
+[+0.587, +0.683]
++0.827
+[+0.617, +1.06]
+2
+𝐶𝐵−𝐶𝐶
+−0.000278
+[−0.000325, −0.000238]
+−0.000247
+[−0.000297, −0.000204]
++0.458
+[+0.382, +0.530]
++0.0499
+[−0.0112, +0.109]
+3
+𝐵𝐵−𝐶𝐵
++0.00101
+[+0.000932, +0.00109]
++0.00101
+[+0.000932, +0.00109]
++0.162
+[+0.148, +0.175]
+−0.152
+[−0.206, −0.101]
+3
+𝐶𝐵−𝐶𝐶
++0.00157
+[+0.00149, +0.00165]
++0.00165
+[+0.00158, +0.00174]
++0.511
+[+0.489, +0.537]
++0.0760
+[+0.0621, +0.0903]
+4
+𝐵𝐵−𝐶𝐵
++0.000177
+[+0.000166, +0.000189]
++0.000189
+[+0.000177, +0.000202]
++0.0830
+[+0.0774, +0.0876]
++0.00306
+[−0.00120, +0.00732]
+4
+𝐶𝐵−𝐶𝐶
++0.000326
+[+0.000317, +0.000336]
++0.000321
+[+0.000309, +0.000334]
++0.208
+[+0.201, +0.214]
++0.00444
+[−0.00168, +0.0104]
+StableLM-2-1.6B
+2
+𝐵𝐵−𝐶𝐵
+−0.0000267
+[−0.0000402, −0.0000147]
+−0.0000180
+[−0.0000342, −0.00000290]
+−0.0833
+[−0.106, −0.0618]
++0.0626
+[+0.0354, +0.0899]
+2
+𝐶𝐵−𝐶𝐶
++0.00240
+[+0.00238, +0.00242]
++0.00273
+[+0.00271, +0.00275]
++0.581
+[+0.570, +0.592]
++0.130
+[+0.112, +0.148]
+3
+𝐵𝐵−𝐶𝐵
++0.000987
+[+0.000939, +0.00104]
++0.00100
+[+0.000949, +0.00107]
++0.199
+[+0.193, +0.206]
++0.0400
+[+0.0355, +0.0439]
+3
+𝐶𝐵−𝐶𝐶
++0.000812
+[+0.000808, +0.000816]
++0.000781
+[+0.000776, +0.000786]
++0.230
+[+0.227, +0.234]
++0.0287
+[+0.0221, +0.0350]
+4
+𝐵𝐵−𝐶𝐵
++0.000173
+[+0.000162, +0.000184]
++0.000174
+[+0.000163, +0.000187]
++0.0377
+[+0.0358, +0.0398]
++0.0193
+[+0.0143, +0.0236]
+4
+𝐶𝐵−𝐶𝐶
++0.000160
+[+0.000159, +0.000162]
++0.000154
+[+0.000153, +0.000155]
++0.0547
+[+0.0537, +0.0556]
++0.00498
+[+0.00293, +0.00735]
+Table 28 | PG19 gains from selected outputs (𝐵𝐵−𝐶𝐵) and neighbours conditional on centred selected
+outputs (𝐶𝐵−𝐶𝐶). Positive lowers the metric; brackets are paired pointwise 95% text intervals. Projected
+MSE uses equal-query (𝑀𝑞) or visible-pair (𝑀𝑝) weighting; KL references native attention; NLL is nats/token.
+Column multipliers scale estimates and both interval endpoints. Local diagnostics score 1,919 queries/head;
+NLL uses 1,920 labels. Native Q/K captures are batch-one/chunked; NLL is corpus-batched/tokenwise. Local
+and downstream columns are separate outcomes of corresponding interventions.
+46
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+F. Parameter-derived reconstruction and key representations
+F.1. Parameter-derived bias reconstruction
+In exact arithmetic, an eligible layer’s post-rotary key has the linear decomposition
+𝐾𝑡= 𝑅𝑡(𝑊𝐾ℎ𝑡+ 𝑏𝐾) = 𝑅𝑡𝑊𝐾ℎ𝑡+ 𝑠𝑡,
+𝑠𝑡= 𝑅𝑡𝑏𝐾.
+We read 𝑏𝐾from the checkpoint and construct 𝑠𝑡for absolute positions 0–2047 using that layer’s full or partial
+rotary rule. Inverse frequencies are recomputed in FP32 on the key device. Trigonometric calculations use
+FP32, then cosine and sine are cast to FP16 before rotary products, following the model’s operation order.
+The recomputed frequencies can differ in their last bits from the model’s FP32 frequency buffer initialized on
+CPU and then transferred. Each layer’s cache begins at position zero and indexes the shift by its own current
+sequence length during continuation.
+The bias reconstruction is
+𝑢𝑡= FP16(𝐾𝑡−𝑠𝑡),̂︀
+𝐾𝑡= FP16(𝑄(𝑢𝑡) + 𝑠𝑡) ,
+with the same FP32 subtraction and addition as prefix centring. The shift requires no text calibration, while the
+quantizer still fits its range on each residual group. The model’s projection bias is retained: 𝑠𝑡is restored in
+every reconstructed key. A generally position-dependent 𝑅𝑡𝑏𝐾cannot be omitted by invoking common-shift
+softmax invariance.
+For each of Qwen2.5-1.5B and StableLM, the comparison contains 21 arms: FP16; a subtract/add casting control
+at layer 0 and at all layers; and baseline, full-prefix centring, and bias reconstruction for each of three grids and
+two scopes. Keys use 𝑔= 16. All-layer quantized arms share zero-preserving per-token values; layer-0 arms
+retain every value and all other keys at FP16. The casting controls skip key quantization but keep the residual
+and final casts, with every value native. They measure arithmetic introduced by subtraction and restoration.
+The matched subtract/add controls in the smaller models change mean loss by less than 0.000054 nats, with all
+intervals including zero.
+The Qwen2.5-7B replication uses 14 arms: FP16; the seven layer-0 zero-preserving 𝑔= 16 reconstructions;
+layer-0 bias reconstruction and its casting control; and all-layer baseline, full-prefix centring, bias reconstruction,
+and casting control. Its mask is selected from its own calibration activations, yielding 95 selected coordinates,
+113 neighbours, and 304 untouched coordinates across 512 total; 13 blocks contain selected coordinates. This
+replication holds the grid fixed; the three-grid comparison uses the smaller checkpoints.
+F.2. Fixed and positional shift comparison
+The shift comparison uses Qwen2.5-1.5B and StableLM-2-1.6B, the same 38 texts, a native 128-token prefix, and
+1919 one-token updates. All-layer quantization uses the common zero-preserving per-head/token value grid.
+For each key grid, the five shift choices are 0, the prefix key mean 𝜇, positional parameter bias 𝑠𝑡= 𝑅𝑡𝑏𝐾, fixed
+prefix-average parameter bias 𝑐, and 𝑠𝑡+ 𝑟, where
+𝑐=
+1
+128
+∑︁
+𝑢<128
+𝑠𝑢,
+𝑟=
+1
+128
+∑︁
+𝑢<128
+(𝑘𝑢−𝑠𝑢).
+Each layer fits its own fixed means from its native prefix and keeps them unchanged. In exact arithmetic,
+𝜇= 𝑐+ 𝑟. Comparing 𝑠𝑡with 𝑠𝑡+ 𝑟adds the activation-dependent residual prefix mean; comparing 𝜇with
+𝑠𝑡+ 𝑟instead adds positional tracking to prefix centring.
+47
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+The positional bias values use the arithmetic specified above. The fixed means, residual means, and combined
+shifts use FP32. In particular, the hybrid shift is not rounded to FP16 before subtraction. Each arm then casts the
+residual to FP16, applies its unchanged grid, adds back the same shift in FP32, and casts the final reconstruction
+to FP16. Casting controls for 𝑠𝑡, 𝑐, and 𝑠𝑡+ 𝑟bypass key quantization and retain native values. The control
+with parameter-shifted keys and native values retains zero-preserving key quantization throughout the model.
+The mixed-precision control instead uses uncentred zero-preserving keys in every layer except layer 0, whose
+keys remain native; all values remain quantized. Together with FP16, these give 21 arms per model.
+Fixed-versus-positional bias is an intervention that holds the parameter source fixed. Its loss difference is not
+an additive share of the bias-versus-prefix difference: quantization and later model computation can interact
+with each representation. Every comparison uses paired texts and the uncertainty procedure above.
+On StableLM, the hybrid improves on prefix centring in every text/grid pair. Adding the residual prefix mean to
+the positional parameter shift, however, improves neither model’s mean loss: the hybrid has higher NLL in all
+twelve grid/corpus comparisons, with six intervals excluding zero. The all-layer tracking comparisons do not
+identify which layers account for the improvement.
+The fixed and hybrid subtract/add controls have three resolved mean changes: −0.000097 nats for Qwen2.5
+PG19 with 𝑐, and −0.000063 and −0.000086 for StableLM PG19 with 𝑐and 𝑠𝑡+ 𝑟, respectively. All remaining
+fixed/hybrid control intervals include zero, as do the positional-bias controls. These small changes do not
+establish exact loss invariance of the implemented arithmetic.
+48
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 29 | Qwen2.5-1.5B shift-reconstruction NLL (nats/token), with pointwise 95% intervals. Four-bit channel
+groups of 16 use zero-preserving (ZP), min-offset or symmetric grids. Includes cast, native-value and native-
+layer-0-key controls. Appendices F.2 and A define reconstructions, common value quantization, continuation
+and text bootstrap.
+Grid
+Representation
+PG19 NLL [95% CI]
+WikiText NLL [95% CI]
+Native
+FP16
+2.562967 [2.324655, 2.783667] 2.198611 [2.112623, 2.276632]
+ZP
+Base
+8.702171 [8.469632, 8.959866] 9.116227 [8.995128, 9.239533]
+ZP
+Prefix mean
+2.588499 [2.348484, 2.810002] 2.214143 [2.128135, 2.292406]
+ZP
+Positional bias
+2.582221 [2.339351, 2.806445] 2.213466 [2.127786, 2.291128]
+ZP
+Fixed bias mean
+2.583444 [2.343692, 2.804989] 2.215613 [2.129226, 2.294258]
+ZP
+Hybrid shift
+2.585830 [2.344214, 2.809351] 2.214059 [2.128277, 2.291881]
+Min-offset Base
+7.347069 [7.097348, 7.611679] 6.999136 [6.828417, 7.148736]
+Min-offset Prefix mean
+2.584951 [2.344149, 2.807953] 2.212163 [2.126425, 2.290335]
+Min-offset Positional bias
+2.577621 [2.338135, 2.799538] 2.212293 [2.126194, 2.290258]
+Min-offset Fixed bias mean
+2.584204 [2.342019, 2.808599] 2.213758 [2.128096, 2.291781]
+Min-offset Hybrid shift
+2.578461 [2.338897, 2.799814] 2.212417 [2.126748, 2.290465]
+Symmetric Base
+4.502783 [4.248474, 4.750937] 4.385614 [4.095306, 4.791950]
+Symmetric Prefix mean
+2.601016 [2.361462, 2.823812] 2.223557 [2.137796, 2.301508]
+Symmetric Positional bias
+2.583849 [2.342753, 2.806392] 2.218768 [2.132795, 2.297328]
+Symmetric Fixed bias mean
+2.590204 [2.351122, 2.812588] 2.219386 [2.134451, 2.297069]
+Symmetric Hybrid shift
+2.590694 [2.351300, 2.811391] 2.220750 [2.134534, 2.298943]
+Control
+Bias cast
+2.562937 [2.324610, 2.783652] 2.198604 [2.112629, 2.276625]
+Control
+Fixed-bias cast
+2.562870 [2.324577, 2.783575] 2.198621 [2.112650, 2.276626]
+Control
+Hybrid cast
+2.562943 [2.324632, 2.783623] 2.198625 [2.112640, 2.276648]
+Control
+Positional bias, native V 2.574969 [2.335554, 2.796429] 2.205635 [2.119423, 2.283679]
+Control
+Base, native layer-0 K
+2.618332 [2.377584, 2.837629] 2.226493 [2.140458, 2.304681]
+49
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 30 | Qwen2.5-1.5B fixed/positional shift contrasts: left-minus-right NLL (nats/token), with paired point-
+wise 95% text-bootstrap intervals; negative favours left. Fixed 𝑐averages parameter trajectory 𝑠𝑡over the
+native prefix; 𝜇= 𝑐+ 𝑟and the hybrid is 𝑠𝑡+ 𝑟. All three grids use four-bit channel groups of 16; native-cache
+controls use zero-preserving keys. Appendix F.2 defines these controls.
+Grid
+Difference (left −right)
+PG19 [95% CI]
+WikiText [95% CI]
+Mean removal and positional tracking
+ZP
+Bias −fixed bias
+−0.001223
+[−0.005924, +0.004089]
+−0.002147
+[−0.004301, −0.000212]
+ZP
+Hybrid −bias
++0.003609
+[+0.000014, +0.006658]
++0.000594
+[−0.001506, +0.002705]
+ZP
+Hybrid −prefix
+−0.002669
+[−0.006391, +0.000336]
+−0.000083
+[−0.002237, +0.002169]
+Min-offset
+Bias −fixed bias
+−0.006584
+[−0.011246, −0.002543]
+−0.001465
+[−0.003330, +0.000374]
+Min-offset
+Hybrid −bias
++0.000840
+[−0.002883, +0.004338]
++0.000124
+[−0.002028, +0.002478]
+Min-offset
+Hybrid −prefix
+−0.006490
+[−0.008446, −0.004581]
++0.000254
+[−0.001453, +0.002124]
+Symmetric Bias −fixed bias
+−0.006355
+[−0.012325, −0.000135]
+−0.000618
+[−0.002676, +0.001540]
+Symmetric Hybrid −bias
++0.006845
+[+0.002209, +0.011250]
++0.001981
+[−0.001030, +0.004990]
+Symmetric Hybrid −prefix
+−0.010322
+[−0.017030, −0.003791]
+−0.002807
+[−0.005165, −0.000447]
+Numerical and native-cache controls
+Control
+Bias cast −FP16
+−0.000030
+[−0.000114, +0.000059]
+−0.000007
+[−0.000062, +0.000047]
+Control
+Fixed-bias cast −FP16
+−0.000097
+[−0.000171, −0.000019]
++0.000010
+[−0.000029, +0.000047]
+Control
+Hybrid cast −FP16
+−0.000024
+[−0.000084, +0.000052]
++0.000014
+[−0.000019, +0.000050]
+Control
+Native V bias −bias
+−0.007252
+[−0.011626, −0.003521]
+−0.007830
+[−0.009982, −0.005675]
+Control
+Native layer-0 K −base
+−6.083839
+[−6.324719, −5.844278]
+−6.889734
+[−7.011276, −6.773442]
+Control
+Native layer-0 K −bias
++0.036110
+[+0.027195, +0.044904]
++0.013027
+[+0.009729, +0.016394]
+50
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 31 | StableLM-2-1.6B shift-reconstruction NLL (nats/token), with pointwise 95% intervals. Four-bit
+channel groups of 16 use zero-preserving (ZP), min-offset or symmetric grids. Includes cast, native-value
+and native-layer-0-key controls. Appendices F.2 and A define reconstructions, common value quantization,
+continuation and text bootstrap.
+Grid
+Representation
+PG19 NLL [95% CI]
+WikiText NLL [95% CI]
+Native
+FP16
+2.502097 [2.277131, 2.715535] 2.185245 [2.089013, 2.275933]
+ZP
+Base
+2.658735 [2.434385, 2.872980] 2.261708 [2.167754, 2.350520]
+ZP
+Prefix mean
+2.647283 [2.413095, 2.869399] 2.238443 [2.143484, 2.328435]
+ZP
+Positional bias
+2.520252 [2.293555, 2.734148] 2.198394 [2.102262, 2.289144]
+ZP
+Fixed bias mean
+2.637362 [2.406161, 2.853679] 2.229109 [2.135000, 2.318441]
+ZP
+Hybrid shift
+2.524715 [2.299376, 2.738791] 2.203242 [2.107252, 2.293953]
+Min-offset Base
+2.655042 [2.426343, 2.869211] 2.256577 [2.162841, 2.345463]
+Min-offset Prefix mean
+2.634069 [2.405736, 2.849446] 2.230461 [2.135064, 2.321196]
+Min-offset Positional bias
+2.517213 [2.291464, 2.730705] 2.195435 [2.099090, 2.285987]
+Min-offset Fixed bias mean
+2.617675 [2.389510, 2.833190] 2.220129 [2.125315, 2.309298]
+Min-offset Hybrid shift
+2.519266 [2.292072, 2.733884] 2.200172 [2.104126, 2.290927]
+Symmetric Base
+2.765769 [2.531372, 2.988920] 2.319272 [2.225950, 2.408027]
+Symmetric Prefix mean
+2.732966 [2.489265, 2.966034] 2.277891 [2.182726, 2.368239]
+Symmetric Positional bias
+2.524048 [2.298866, 2.737417] 2.202055 [2.105823, 2.293343]
+Symmetric Fixed bias mean
+2.700159 [2.465455, 2.922342] 2.255915 [2.161467, 2.344970]
+Symmetric Hybrid shift
+2.533376 [2.308711, 2.745435] 2.212289 [2.115973, 2.303037]
+Control
+Bias cast
+2.502072 [2.277092, 2.715557] 2.185228 [2.088992, 2.275947]
+Control
+Fixed-bias cast
+2.502034 [2.277026, 2.715510] 2.185223 [2.089004, 2.275932]
+Control
+Hybrid cast
+2.502012 [2.277031, 2.715486] 2.185210 [2.088996, 2.275912]
+Control
+Positional bias, native V 2.515815 [2.288690, 2.730447] 2.194865 [2.099087, 2.285550]
+Control
+Base, native layer-0 K
+2.619652 [2.394330, 2.833851] 2.231903 [2.136429, 2.322346]
+51
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 32 | StableLM-2-1.6B fixed/positional shift contrasts: left-minus-right NLL (nats/token), with paired
+pointwise 95% text-bootstrap intervals; negative favours left. Fixed 𝑐averages parameter trajectory 𝑠𝑡over the
+native prefix; 𝜇= 𝑐+ 𝑟and the hybrid is 𝑠𝑡+ 𝑟. All three grids use four-bit channel groups of 16; native-cache
+controls use zero-preserving keys. Appendix F.2 defines these controls.
+Grid
+Difference (left −right)
+PG19 [95% CI]
+WikiText [95% CI]
+Mean removal and positional tracking
+ZP
+Bias −fixed bias
+−0.117111
+[−0.127805, −0.107583]
+−0.030715
+[−0.034297, −0.027194]
+ZP
+Hybrid −bias
++0.004464
+[−0.001558, +0.010794]
++0.004848
+[+0.003104, +0.006672]
+ZP
+Hybrid −prefix
+−0.122568
+[−0.134866, −0.111477]
+−0.035201
+[−0.040286, −0.030604]
+Min-offset
+Bias −fixed bias
+−0.100463
+[−0.107290, −0.092875]
+−0.024694
+[−0.027745, −0.021686]
+Min-offset
+Hybrid −bias
++0.002053
+[−0.001117, +0.005348]
++0.004737
+[+0.002489, +0.006988]
+Min-offset
+Hybrid −prefix
+−0.114803
+[−0.120460, −0.109026]
+−0.030289
+[−0.033887, −0.026693]
+Symmetric Bias −fixed bias
+−0.176111
+[−0.196983, −0.156520]
+−0.053860
+[−0.059114, −0.048795]
+Symmetric Hybrid −bias
++0.009328
+[+0.005431, +0.013125]
++0.010234
+[+0.007284, +0.013171]
+Symmetric Hybrid −prefix
+−0.199590
+[−0.230744, −0.172071]
+−0.065601
+[−0.071389, −0.060091]
+Numerical and native-cache controls
+Control
+Bias cast −FP16
+−0.000025
+[−0.000097, +0.000044]
+−0.000017
+[−0.000057, +0.000027]
+Control
+Fixed-bias cast −FP16
+−0.000063
+[−0.000121, −0.000007]
+−0.000022
+[−0.000053, +0.000011]
+Control
+Hybrid cast −FP16
+−0.000086
+[−0.000131, −0.000043]
+−0.000035
+[−0.000078, +0.000005]
+Control
+Native V bias −bias
+−0.004436
+[−0.006653, −0.002207]
+−0.003529
+[−0.004860, −0.002319]
+Control
+Native layer-0 K −base
+−0.039083
+[−0.050182, −0.027810]
+−0.029805
+[−0.034413, −0.025283]
+Control
+Native layer-0 K −bias
++0.099400
+[+0.090402, +0.109062]
++0.033509
+[+0.030039, +0.037262]
+52
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 33 | Endpoint NLL for all five arms and eligible book panels, averaging each book’s final 512 labels.
+StableLM-7 is primary; StableLM-8 includes the development book; Qwen-7 is the matched 16K panel. Bypass
+keeps V4 and shift arithmetic with native keys.
+Panel
+𝑇
+Native
+Fixed K4
+Position K4
+Fixed bypass
+Position bypass
+StableLM-7
+2K
+2.572062
+2.721245
+2.584601
+2.574655
+2.573218
+StableLM-7
+4K
+2.532111
+2.805317
+2.544734
+2.535763
+2.536750
+StableLM-8
+2K
+2.588848
+2.736957
+2.601454
+2.591832
+2.590539
+StableLM-8
+4K
+2.550732
+2.837513
+2.563273
+2.553945
+2.554832
+Qwen-7
+2K
+2.706652
+2.724417
+2.723390
+2.714630
+2.716664
+Qwen-7
+16K
+2.378393
+2.412393
+2.400055
+2.387689
+2.388222
+Table 34 | Fixed-minus-positional endpoint NLL with native keys, V4 and shift arithmetic retained. Positive
+favours positional arithmetic; brackets are paired pointwise 95% book-bootstrap intervals. These separate
+arithmetic controls are not additive components of quantized loss.
+Panel
+𝑇
+Fixed −position
+Pointwise 95% interval
+StableLM-7
+2K
++0.001437
+[−0.001271, +0.003534]
+StableLM-7
+4K
+−0.000987
+[−0.003393, +0.001856]
+StableLM-8
+2K
++0.001294
+[−0.001064, +0.003219]
+StableLM-8
+4K
+−0.000887
+[−0.003010, +0.001608]
+Qwen-7
+2K
+−0.002033
+[−0.004370, +0.000276]
+Qwen-7
+16K
+−0.000533
+[−0.003576, +0.002698]
+F.3. Tracking farther into a continuation
+The longer-continuation comparison uses the same models, PG19 corpus, all-layer min-offset K4 channel groups
+of 16, and V4 rule as the fixed-versus-positional experiment above. Each arm starts from an independent native
+128-token prefill, reconstructs its prefix cache, and continues one token at a time. The fixed shift 𝑐is the FP32
+mean over positions 0–127 of the native FP16 parameter trajectory 𝑠𝑡= 𝑅𝑡𝑏𝐾. Subtraction and restoration use
+FP32, with the residual and final reconstruction cast to FP16 as in Appendix F.2.
+StableLM endpoints are 2048 and its native maximum of 4096 tokens; Qwen2.5 endpoints are 2048 and 16384
+within its native rotary configuration. Each endpoint averages its final 512 predicted labels, and the shorter
+endpoint is a prefix of the same causal trajectory. The comparison follows text and rotary phase jointly as the
+book continuation advances.
+The primary StableLM panel comprises seven held-out books. The secondary eight-book panel includes one
+book used for protocol development. Qwen’s 16K panel contains seven eligible books; the eighth contains
+13840 Qwen tokens. Its 2K reference uses the same seven books. Five arms retain native K/V, fixed-shift K4/V4,
+positional-shift K4/V4, or the corresponding fixed and positional operations with native keys and V4. The last
+two arms measure subtract/add arithmetic with key quantization bypassed.
+Paired increases in tracking gain use 20,000 book-bootstrap draws and linear percentile quantiles. The same
+book indices apply to both shifts and endpoints. Bonferroni adjustment across three contrasts uses coverage
+1 −0.05/3 per interval for nominal 95% family coverage; all other intervals below are pointwise 95%. This
+uncertainty is conditional on the evaluation books, models and arithmetic.
+53
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 35 | Per-book tracking-gain changes (nats/token); identifiers are evaluation-corpus rows. StableLM row 8
+is the development book excluded from primary inference; Qwen row 15 is shorter than 16K. Signs indicate
+increased or decreased tracking advantage.
+Book
+StableLM 4K−2K
+Qwen 16K−2K
+8
+—
++0.017441
+9
++0.069268
+−0.006197
+10
++0.063566
++0.012566
+11
++0.254911
+−0.000840
+12
++0.117253
++0.013517
+13
++0.127352
++0.035889
+14
++0.211525
++0.006796
+15
++0.023701
+—
+Table 36 | Key representations with common all-layer continuation and value quantization; NLL in nats/token.
+Channel groups use 𝑔= 16 and zero-preserving four-bit keys unless marked min-offset. Token groups use
+min-offset keys, 𝐺= 32 and native buffers of length 𝑅; their residual precision and storage budgets differ from
+channel arms. FP16 keeps native keys and values. Appendix F.4 gives absolute losses and numerical controls.
+Qwen2.5-1.5B
+StableLM-2-1.6B
+Representation
+PG19
+WikiText
+PG19
+WikiText
+FP16
+2.5630
+2.1986
+2.5021
+2.1852
+Post-RoPE base
+8.7022
+9.1162
+2.6587
+2.2617
+Post-RoPE prefix mean
+2.5885
+2.2141
+2.6473
+2.2384
+Post-RoPE positional bias
+2.5822
+2.2135
+2.5203
+2.1984
+Post-RoPE bias (min-offset)
+2.5776
+2.2123
+2.5172
+2.1954
+Pre-RoPE base
+8.6853
+9.1310
+2.6769
+2.2782
+Pre-RoPE bias
+2.5810
+2.2137
+2.5208
+2.1974
+Token groups G32/R32
+2.5727
+2.2079
+2.5073
+2.1913
+Token groups G32/R128
+2.5728
+2.2062
+2.5073
+2.1907
+F.4. Pre-RoPE and streaming token-grouped keys
+Table 36 shows the resulting losses. Moving channel quantization before RoPE leaves the severe Qwen failure
+and increases StableLM’s uncentred loss under every grid and corpus. Subtracting the static bias repairs both.
+With bias correction, pre- and post-RoPE losses are much closer: nine of twelve paired intervals include zero;
+the three resolved comparisons favour post-RoPE under the symmetric grid. Pre-RoPE placement thus does not
+by itself address the observed within-block mean separation.
+Token grouping gives lower NLL than prefix centring and positional bias reconstruction in every channel-grid,
+model, and corpus comparison; all paired intervals exclude zero. Its advantage over positional bias is 0.0042–
+0.0168 nats across the two residual sizes. This establishes the ordering of the tested representations under their
+stated policies. Because the grouping axis and native residual policy change together, the full gain cannot be
+attributed to the axis alone.
+The matched layout comparison contains 20 arms per model: FP16; three grids crossed with five representations;
+two pre-RoPE numerical controls; and two token-grouped representations. The five representations are post-
+54
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+RoPE uncentred, post-RoPE prefix-centred, post-RoPE positional bias, pre-RoPE uncentred, and pre-RoPE
+static-bias reconstruction. Channel groups contain 16 keys. The texts, prefix, scored labels, one-token schedule,
+and common value quantizer match the shift comparison. The FP16 and post-RoPE absolute results are shared
+with Tables 29 and 31. The layout tables give the pre-RoPE and token-grouped results, followed by contrasts for
+placement, grouping, and numerical controls.
+Read-only projection hooks capture the model’s actual pre-RoPE keys and the cosine and sine tensors supplied
+to its rotary operation. We apply the architecture’s native operation, including StableLM’s partial rotation.
+Captured native prefix projections reproduce the native post-RoPE cache exactly. Each continuation uses the
+incoming projection from that arm. For static-bias reconstruction,̂︀
+𝑘𝑡= 𝑅𝑡[FP16(𝑄(FP16(𝑘pre
+𝑡
+−𝑏𝐾)) + 𝑏𝐾)] ,
+where subtraction and restoration use FP32. Bias is restored before rotation. A native pre-RoPE bypass
+tests capture and rotation; a separate static-bias casting control retains subtraction and restoration without
+quantization. Both controls use native values.
+The token-grouped cache fits min-offset ranges over 𝐺= 32 tokens, independently for each head and channel.
+Translating every entry in such a group by a constant translates its grid by the same amount, preserving
+reconstruction error in exact arithmetic. At construction, it quantizes complete blocks of 𝑅= 32 or 128 prefix
+keys and retains any tail in FP16. Later updates contain one token. The query that fills a residual buffer uses
+those keys in FP16, after which the buffer is sealed into 𝐺-token groups for subsequent queries. Closed groups
+are never refitted. This matches the buffer timing of the KIVI implementation [Liu et al., 2024b]; its paper’s
+algorithm instead seals the buffer before the closing query. The common value quantizer is unchanged, so
+neither this comparison nor the pre-RoPE comparison reproduces a complete KIVI or KVQuant system.
+These quality simulations use FP32 scale and origin arithmetic and reconstructed FP16 caches. Nominal code
+widths alone therefore do not measure their memory use. A packed representation must account for metadata
+precision, unfinished native keys, fixed means where used, and any stored rotary state. A full per-position 𝑅𝑡𝑏𝐾
+table would itself have the size of a key cache; it cannot be counted as a free shift.
+The native pre-RoPE bypass reproduces every FP16 per-text loss exactly. The static-bias subtract/add control
+changes mean NLL by less than 0.0001 nats in every model/corpus pair. Its StableLM WikiText change is
+−0.000056 nats [−0.000101, −0.000013]; the other three intervals include zero. Comparing token residual
+buffers, 𝑅= 128 improves on 𝑅= 32 by 0.001635 nats [0.000433, 0.002919] on Qwen2.5 WikiText. The other
+three buffer-size intervals include zero.
+55
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 37 | Qwen2.5-1.5B pre-RoPE/token-grouped NLL (nats/token), with pointwise 95% intervals. Table 29
+gives FP16 and post-RoPE references for all three grids. Pre-RoPE channel groups of 16 use ZP, min-offset or
+symmetric grids; token groups use min-offset, 𝐺= 32, 𝑅= 32 or 128. Includes pre-RoPE bypass/cast controls.
+Appendices F.4 and A specify common value quantization, continuation and text bootstrap.
+Grid
+Representation
+PG19 NLL [95% CI]
+WikiText NLL [95% CI]
+ZP
+Pre-RoPE base
+8.685289 [8.540336, 8.819574] 9.130980 [8.988084, 9.271320]
+ZP
+Pre-RoPE bias
+2.581012 [2.341283, 2.802492] 2.213727 [2.127810, 2.291701]
+Min-offset Pre-RoPE base
+7.066350 [6.817427, 7.317820] 6.805708 [6.617396, 6.972735]
+Min-offset Pre-RoPE bias
+2.579035 [2.337425, 2.800388] 2.212011 [2.126184, 2.289772]
+Symmetric Pre-RoPE base
+4.128929 [3.833079, 4.408301] 3.740924 [3.583356, 3.909280]
+Symmetric Pre-RoPE bias
+2.590738 [2.349505, 2.812774] 2.219387 [2.133065, 2.297519]
+Control
+Pre-RoPE bypass 2.562967 [2.324655, 2.783667] 2.198611 [2.112623, 2.276632]
+Control
+Pre-bias cast
+2.562878 [2.324525, 2.783571] 2.198628 [2.112647, 2.276622]
+Min-offset Token G32/R32
+2.572661 [2.332383, 2.795108] 2.207882 [2.121426, 2.285924]
+Min-offset Token G32/R128 2.572806 [2.331924, 2.795583] 2.206247 [2.120187, 2.284164]
+Table 38 | Qwen2.5-1.5B representation contrasts: left-minus-right NLL (nats/token), with paired pointwise 95%
+text-bootstrap intervals; negative favours left. Pre-/post-RoPE comparisons cover all three grids. Token/channel
+comparisons use min-offset and token 𝑅= 32 or 128, with different native-residual precision and storage
+policies. Includes numerical controls. Appendix F.4 defines the representations.
+Grid
+Difference (left −right)
+PG19 [95% CI]
+WikiText [95% CI]
+Pre- and post-RoPE placement
+ZP
+Pre-base −post-base
+−0.016881
+[−0.192997, +0.188161]
++0.014753
+[−0.073711, +0.103110]
+ZP
+Pre-bias −post-bias
+−0.001209
+[−0.004424, +0.002505]
++0.000261
+[−0.001193, +0.001705]
+Min-offset
+Pre-base −post-base
+−0.280719
+[−0.541910, +0.050251]
+−0.193428
+[−0.308597, −0.086275]
+Min-offset
+Pre-bias −post-bias
++0.001414
+[−0.003178, +0.005687]
+−0.000282
+[−0.001977, +0.001498]
+Symmetric Pre-base −post-base
+−0.373854
+[−0.503526, −0.258285]
+−0.644690
+[−0.927031, −0.457924]
+Symmetric Pre-bias −post-bias
++0.006889
+[+0.001377, +0.012167]
++0.000619
+[−0.001563, +0.002838]
+Token grouping under the matched min-offset grid
+Min-offset
+Token R32 −post-prefix
+−0.012290
+[−0.014230, −0.010019]
+−0.004282
+[−0.006019, −0.002414]
+Min-offset
+Token R32 −post-bias
+−0.004960
+[−0.007821, −0.002278]
+−0.004411
+[−0.006372, −0.002302]
+Min-offset
+Token R128 −post-prefix
+−0.012145
+[−0.013981, −0.010437]
+−0.005916
+[−0.007727, −0.004092]
+Min-offset
+Token R128 −post-bias
+−0.004815
+[−0.008357, −0.001782]
+−0.006046
+[−0.007859, −0.004100]
+Min-offset
+Token R32 −token R128
+−0.000145
+[−0.001442, +0.001075]
++0.001635
+[+0.000433, +0.002919]
+Numerical controls
+Control
+Pre-RoPE bypass −FP16
++0.000000
+[+0.000000, +0.000000]
++0.000000
+[+0.000000, +0.000000]
+Control
+Pre-bias cast −FP16
+−0.000089
+[−0.000183, +0.000019]
++0.000017
+[−0.000038, +0.000071]
+56
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 39 | StableLM-2-1.6B pre-RoPE/token-grouped NLL (nats/token), with pointwise 95% intervals. Table 31
+gives FP16 and post-RoPE references for all three grids. Pre-RoPE channel groups of 16 use ZP, min-offset or
+symmetric grids; token groups use min-offset, 𝐺= 32, 𝑅= 32 or 128. Includes pre-RoPE bypass/cast controls.
+Appendices F.4 and A specify common value quantization, continuation and text bootstrap.
+Grid
+Representation
+PG19 NLL [95% CI]
+WikiText NLL [95% CI]
+ZP
+Pre-RoPE base
+2.676862 [2.449601, 2.893677] 2.278157 [2.183412, 2.368468]
+ZP
+Pre-RoPE bias
+2.520847 [2.294769, 2.735179] 2.197399 [2.102130, 2.287631]
+Min-offset Pre-RoPE base
+2.663522 [2.428631, 2.888157] 2.267345 [2.173104, 2.355975]
+Min-offset Pre-RoPE bias
+2.517674 [2.292296, 2.731210] 2.197298 [2.101553, 2.288050]
+Symmetric Pre-RoPE base
+2.854984 [2.605318, 3.086393] 2.339657 [2.244997, 2.429906]
+Symmetric Pre-RoPE bias
+2.531244 [2.306204, 2.745340] 2.204432 [2.108390, 2.295162]
+Control
+Pre-RoPE bypass 2.502097 [2.277131, 2.715535] 2.185245 [2.089013, 2.275933]
+Control
+Pre-bias cast
+2.502052 [2.277029, 2.715549] 2.185189 [2.088975, 2.275887]
+Min-offset Token G32/R32
+2.507294 [2.282717, 2.719857] 2.191272 [2.095322, 2.281778]
+Min-offset Token G32/R128 2.507259 [2.281823, 2.720387] 2.190655 [2.094723, 2.281008]
+Table 40 | StableLM-2-1.6B representation contrasts: left-minus-right NLL (nats/token), with paired point-
+wise 95% text-bootstrap intervals; negative favours left. Pre-/post-RoPE comparisons cover all three grids.
+Token/channel comparisons use min-offset and token 𝑅= 32 or 128, with different native-residual precision
+and storage policies. Includes numerical controls. Appendix F.4 defines the representations.
+Grid
+Difference (left −right)
+PG19 [95% CI]
+WikiText [95% CI]
+Pre- and post-RoPE placement
+ZP
+Pre-base −post-base
++0.018127
+[+0.009372, +0.028501]
++0.016450
+[+0.011612, +0.021399]
+ZP
+Pre-bias −post-bias
++0.000595
+[−0.003252, +0.003969]
+−0.000995
+[−0.002791, +0.000751]
+Min-offset
+Pre-base −post-base
++0.008480
+[−0.008195, +0.024016]
++0.010768
+[+0.006969, +0.014842]
+Min-offset
+Pre-bias −post-bias
++0.000461
+[−0.002924, +0.004047]
++0.001863
+[−0.000156, +0.004055]
+Symmetric Pre-base −post-base
++0.089216
+[+0.063119, +0.118214]
++0.020385
+[+0.013505, +0.027590]
+Symmetric Pre-bias −post-bias
++0.007196
+[+0.002026, +0.013127]
++0.002378
+[+0.000153, +0.004657]
+Token grouping under the matched min-offset grid
+Min-offset
+Token R32 −post-prefix
+−0.126774
+[−0.131876, −0.121171]
+−0.039189
+[−0.042850, −0.035686]
+Min-offset
+Token R32 −post-bias
+−0.009918
+[−0.011621, −0.008422]
+−0.004163
+[−0.005745, −0.002444]
+Min-offset
+Token R128 −post-prefix
+−0.126809
+[−0.132034, −0.121054]
+−0.039806
+[−0.043355, −0.036379]
+Min-offset
+Token R128 −post-bias
+−0.009953
+[−0.010867, −0.009096]
+−0.004780
+[−0.006237, −0.003202]
+Min-offset
+Token R32 −token R128
++0.000035
+[−0.001263, +0.001464]
++0.000617
+[−0.000039, +0.001344]
+Numerical controls
+Control
+Pre-RoPE bypass −FP16
++0.000000
+[+0.000000, +0.000000]
++0.000000
+[+0.000000, +0.000000]
+Control
+Pre-bias cast −FP16
+−0.000046
+[−0.000114, +0.000023]
+−0.000056
+[−0.000101, −0.000013]
+57
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+G. Generation protocol and complete outcomes
+Generation uses Qwen2.5-1.5B and Qwen2.5-7B. Both tokenizers produce the same 150 prompt sequences for
+the selected LongBench examples. The untruncated prompts contain 1,431,697 tokens in total, with lengths
+1192–17,929. We use the official LongBench prompt templates and scoring functions without an extra chat
+template. Tokenization enables the tokenizer’s special tokens without adding a separate beginning-of-sequence
+token.
+The five cache arms are FP16, uncentred post-RoPE keys, fixed first-128 prefix means, positional parameter
+bias, and token grouping with 𝐺= 32, 𝑅= 128. Quantized channel groups use zero-preserving four-bit grids
+with 𝑔= 16; all quantized arms share the zero-preserving per-head/token value grid. Token grouping uses the
+min-offset ranges and flush ordering of Appendix F.4.
+Each example starts at position zero with a fresh native FP16 cache. The model processes all but the final prompt
+token in consecutive chunks of 512 tokens, followed by any shorter final chunk. Each arm then receives an
+independent reconstruction of this entire native cache. Prefix means still use only its first 128 keys and remain
+fixed. The token-grouped constructor seals the largest multiple of 128 available keys into groups of 32, leaving
+the remainder native. All subsequent calls consume exactly one token, starting with the last prompt token. This
+schedule avoids fitting ranges with future keys inside a quantized multi-token continuation.
+Decoding uses greedy argmax, with no beam search, sampling, repetition penalty, or additional logit processor.
+Positions are contiguous and absolute, without padding or a sliding window. Generation stops at the first
+declared EOS token or the output budget: 128 tokens for Qasper, 64 for MultiFieldQA-EN, and 32 for each
+remaining task. The last sampled token is retained in the output, including EOS, but is not inserted into the
+cache unless a later prediction consumes it. The final cache length is therefore prompt length plus generated
+length minus one. The largest permitted prompt-plus-output length is 18,057, within both models’ native
+context limit.
+The full continuation is decoded with special tokens omitted and tokenization-space cleanup disabled. It is not
+shortened to its first line. Scores take the maximum over all original gold answers using the official task function.
+QA uses normalized-token F1; retrieval uses paragraph-number accuracy. Task scores are percentages, and the
+overall score is the unweighted average of the five task scores. It is not pooled F1. Paired bootstrap resampling
+draws 30 examples with replacement within each task, independently across tasks and with the same examples
+across arms. We use 20,000 draws and linearly interpolated percentile 95% intervals. All ten pairwise arm
+contrasts are retained, including parameter bias versus FP16, uncentred, prefix-centred, and token-grouped
+keys.
+58
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 41 | Generation scores (percent) after common native FP16 prefill, with pointwise 95% intervals. Four
+QA tasks use normalized-token F1; passage retrieval uses paragraph accuracy. Mean score weights the five
+tasks equally. Each checkpoint uses the same 30 examples per task. Channel keys are zero-preserving four-bit;
+token keys are min-offset, 𝐺= 32, 𝑅= 128. Appendix G specifies decoding and task-stratified bootstrap.
+Task / endpoint
+FP16
+Base
+Prefix mean
+Positional bias
+Token G32/R128
+Qwen2.5-1.5B
+Qasper (F1)
+29.296
+[19.655, 40.043]
+1.230
+[0.077, 2.747]
+25.598
+[16.014, 36.584]
+27.456
+[17.775, 38.397]
+29.087
+[19.005, 40.394]
+MultiFieldQA (F1)
+30.153
+[21.684, 39.136]
+3.279
+[0.188, 7.158]
+27.273
+[19.640, 35.578]
+28.749
+[20.553, 37.649]
+29.628
+[20.818, 39.265]
+HotpotQA (F1)
+16.220
+[7.631, 26.597]
+1.053
+[0.000, 3.158]
+19.834
+[9.623, 31.810]
+16.487
+[7.680, 27.001]
+14.925
+[6.432, 25.326]
+2WikiMQA (F1)
+24.067
+[12.732, 36.998]
+3.333
+[0.000, 8.889]
+23.890
+[12.555, 36.792]
+23.808
+[12.075, 37.083]
+21.567
+[11.461, 33.484]
+Passage retrieval
+(accuracy)
+6.667
+[0.000, 16.667]
+0.000
+[0.000, 0.000]
+6.667
+[0.000, 16.667]
+10.000
+[0.000, 23.333]
+6.667
+[0.000, 16.667]
+Mean task score
+(mixed)
+21.281
+[16.931, 25.895]
+1.779
+[0.666, 3.189]
+20.652
+[16.305, 25.427]
+21.300
+[16.846, 26.102]
+20.375
+[16.048, 24.975]
+Qwen2.5-7B
+Qasper (F1)
+17.115
+[11.572, 23.695]
+12.919
+[5.042, 22.409]
+19.125
+[12.783, 26.559]
+18.307
+[12.320, 25.196]
+18.822
+[12.426, 26.276]
+MultiFieldQA (F1)
+33.886
+[21.994, 46.878]
+11.068
+[5.035, 18.182]
+32.837
+[21.288, 45.440]
+29.713
+[19.267, 41.462]
+34.458
+[22.265, 47.518]
+HotpotQA (F1)
+28.451
+[15.738, 42.751]
+19.167
+[7.963, 31.944]
+30.962
+[17.433, 46.071]
+25.684
+[13.881, 38.925]
+28.451
+[15.738, 42.751]
+2WikiMQA (F1)
+22.886
+[10.687, 36.920]
+8.300
+[1.667, 17.088]
+22.886
+[10.578, 36.703]
+25.918
+[12.901, 40.675]
+21.033
+[9.133, 34.991]
+Passage retrieval
+(accuracy)
+66.667
+[50.000, 83.333]
+30.476
+[15.476, 46.667]
+60.000
+[43.333, 76.667]
+63.333
+[46.667, 80.000]
+66.667
+[50.000, 83.333]
+Mean task score
+(mixed)
+33.801
+[27.995, 39.603]
+16.386
+[11.688, 21.382]
+33.162
+[27.202, 39.112]
+32.591
+[26.892, 38.327]
+33.886
+[28.081, 39.712]
+Table 42 | Paired mean-task-score differences (percentage points); positive favours positional bias reconstruction.
+Pointwise 95% intervals use 20,000 paired task-stratified bootstrap draws. All four positional-bias aggregate
+comparisons appear per model.
+Model
+Difference (left −right)
+Mean task score [95% CI]
+Qwen2.5-1.5B
+Positional bias −FP16
++0.019 [−2.753, +2.674]
+Positional bias −Base
++19.521 [+15.056, +24.249]
+Positional bias −Prefix mean
++0.648 [−2.756, +3.937]
+Positional bias −Token G32/R128
++0.925 [−2.209, +3.971]
+Qwen2.5-7B
+Positional bias −FP16
+−1.210 [−3.798, +1.163]
+Positional bias −Base
++16.205 [+9.973, +22.336]
+Positional bias −Prefix mean
+−0.571 [−3.694, +2.564]
+Positional bias −Token G32/R128
+−1.295 [−4.263, +1.494]
+59
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+H. Packed storage and execution
+The reference implementation supports the two Qwen2.5 checkpoints at batch size one with contiguous positions
+and one-token cache updates. It stores key and value codes in unsigned bytes, with two codes per byte. A
+128-coordinate head requires 128 code bytes for keys and values together. Eight key groups and one value
+group each have an FP32 scale and an unsigned-byte zero point, adding 45 bytes per head and token. The
+combined payload is therefore 173 bytes, compared with 512 bytes for FP16 keys and values. These counts
+include grid metadata but exclude capacity slack and positional state.
+The parameter-shifted cache owns one shared pair of FP16 cosine and sine tables of shape 1 × 𝑇capacity × 128,
+costing 512𝑇capacity bytes. These tables use the shift arithmetic of Appendix F.1. A borrowed view of the
+model’s FP32 inverse-frequency buffer separately validates the cosine and sine supplied by the model. Layer
+biases are borrowed views of model parameters. On a read, the cache reconstructs the needed 𝑅𝑡𝑏𝐾from
+these tables and restores it to the decoded residual. It retains no position-by-head shifted-bias table or decoded
+key/value cache. Reconstruction uses chunks of 2048 positions to bound intermediate arithmetic storage; its
+returned FP16 keys and values still span the visible context for ordinary scaled dot-product attention.
+All arms, models, and contexts use the same Qasper passage, long enough to supply the largest context and
+continuation. At context length 𝑇, native prefill processes prompt positions 0–𝑇−2 in chunks of 512. Every
+arm then consumes the final prompt token and 127 further source tokens, giving 128 forced predictions with
+no EOS stopping. The comparison uses FP16, packed uncentred, and packed parameter-shifted caches. Before
+timing, we verified bitwise agreement of every prefix layer and all prediction logits with the corresponding
+unpacked reconstruction.
+We measure native prefill, CPU snapshot setup, device restoration, cache conversion, and decode separately.
+Conversion for the parameter arm includes building its shared rotary state. Native cache construction also
+copies the restored prefix, so its conversion peak includes both input and cache tensors. Before measured
+decode, every arm releases the restored input tensors and its equivalence-oracle caches. Each arm receives one
+warmup and three measured repetitions; arm order rotates across repetitions, and reported latency is the median.
+Timing includes Python, model execution, cache reconstruction, and synchronizing validation checks. Allocator
+measurements distinguish persistent cache capacity from peak temporary demand. The implementation uses
+no fused quantized attention kernel, so its latency characterizes this reference rather than an optimized serving
+system.
+All initial prefix reconstructions and 2304 paired prediction-logit comparisons are bitwise equal to their unpacked
+counterparts. Tables 43 and 44 report every model, context, and arm. Only the parameter-shifted cache owns
+rotary state; the uncentred cache has none. Packed capacity is fixed at 𝑇+ 127 tokens throughout decode, equal
+to the final native cache length. Including the shared rotary state, parameter-cache tensor storage is 64.43%
+and 65.32% below native FP16 for the two models at every tested context.
+The allocation measurements also include tensor padding and transient work. At the largest context, the
+parameter-cache steady allocation above the model baseline is 187.01 MiB at 1.5B and 314.99 MiB at 7B.
+Decode adds peaks of 24.15 and 48.28 MiB above those steady allocations. Packed decode retains no allocation
+growth; the native peak instead combines cache growth with transient demand. Across the six model/context
+cases, the parameter-shifted reference decoder takes 2.70–9.21 times as long as native FP16.
+60
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 43 | Packed-reference owned storage and decode allocation. Final payload is measured at context length
+plus 127 tokens; packed rows include allocated capacity and one shared rotary-table pair, excluding borrowed
+model bias. FP32 scales and uint8 zero points cost 5.40625 bits/KV scalar before shared rotary state. Ranges
+span all three repetitions. Packed temporaries and native growth plus temporaries are separate; neither is total
+model memory.
+Model
+Context
+Arm
+Owned
+storage (MiB)
+Packed temporary
+peak (MiB)
+Native growth +
+temporary peak (MiB)
+Qwen2.5-1.5B
+2048
+Native FP16
+59.47
+—
+[34.56, 34.56]
+Packed base
+20.10
+[9.58, 9.58]
+—
+Packed parameter shift
+21.16
+[10.58, 10.58]
+—
+Qwen2.5-1.5B
+8192
+Native FP16
+227.47
+—
+[7.55, 7.55]
+Packed base
+76.86
+[15.14, 15.14]
+—
+Packed parameter shift
+80.92
+[16.87, 16.87]
+—
+Qwen2.5-1.5B
+16384
+Native FP16
+451.47
+—
+[11.57, 11.57]
+Packed base
+152.55
+[23.14, 23.14]
+—
+Packed parameter shift
+160.61
+[24.15, 24.15]
+—
+Qwen2.5-7B
+2048
+Native FP16
+118.95
+—
+[15.81, 15.81]
+Packed base
+40.19
+[19.16, 19.16]
+—
+Packed parameter shift
+41.25
+[21.16, 21.16]
+—
+Qwen2.5-7B
+8192
+Native FP16
+454.95
+—
+[15.15, 15.15]
+Packed base
+153.72
+[30.28, 30.28]
+—
+Packed parameter shift
+157.78
+[32.28, 32.28]
+—
+Qwen2.5-7B
+16384
+Native FP16
+902.95
+—
+[23.15, 23.15]
+Packed base
+305.10
+[46.28, 46.28]
+—
+Packed parameter shift
+313.16
+[48.28, 48.28]
+—
+61
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 44 | Packed-reference conversion and forced-decode latency: median [minimum, maximum] over all
+three repetitions. Conversion includes parameter-shift rotary-state construction. Native prefill, CPU snapshot
+setup and restore are timed separately. Decode includes the model, LM head and reference-cache checks; oracle
+comparison and loss scoring are untimed.
+Model
+Context
+Arm
+Conversion
+(ms)
+Decode
+(ms/token)
+Qwen2.5-1.5B
+2048
+Native FP16
+0.44 [0.43, 0.45]
+6.257 [6.105, 6.365]
+Packed base
+7.32 [7.25, 7.40]
+21.648 [21.234, 21.828]
+Packed parameter shift
+10.96 [10.92, 11.09]
+30.305 [29.940, 30.323]
+Qwen2.5-1.5B
+8192
+Native FP16
+0.84 [0.83, 0.84]
+6.106 [6.095, 6.109]
+Packed base
+22.09 [22.06, 22.20]
+29.101 [29.040, 29.110]
+Packed parameter shift
+32.47 [32.41, 32.58]
+40.697 [40.616, 40.737]
+Qwen2.5-1.5B
+16384
+Native FP16
+1.47 [1.47, 1.48]
+6.102 [6.084, 6.208]
+Packed base
+42.28 [42.11, 42.46]
+39.988 [39.696, 41.002]
+Packed parameter shift
+61.31 [61.29, 61.88]
+56.204 [56.203, 57.033]
+Qwen2.5-7B
+2048
+Native FP16
+0.51 [0.51, 0.55]
+12.971 [12.967, 12.983]
+Packed base
+7.21 [7.14, 7.31]
+26.896 [26.858, 27.279]
+Packed parameter shift
+10.81 [10.80, 10.90]
+35.071 [34.713, 35.403]
+Qwen2.5-7B
+8192
+Native FP16
+1.50 [1.49, 1.50]
+13.795 [13.780, 13.798]
+Packed base
+22.60 [22.56, 22.77]
+35.035 [34.989, 35.813]
+Packed parameter shift
+33.13 [32.94, 33.59]
+46.677 [46.583, 47.470]
+Qwen2.5-7B
+16384
+Native FP16
+2.81 [2.81, 2.81]
+14.442 [14.433, 14.463]
+Packed base
+42.97 [42.90, 43.79]
+46.295 [46.045, 46.517]
+Packed parameter shift
+61.92 [61.82, 62.09]
+62.257 [62.199, 62.869]
+62
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+I. Additional selector, group-size, and depth results
+Changing the selected set can change which output substitution recovers the loss. We compare selectors with
+the same first-layer min-offset quantizer and evaluation texts, using simultaneous intervals for the complete
+selector family (Appendix C.1). In Qwen2.5-1.5B, lowering the threshold from 5 to 2 expands the mask from
+44 to 54 coordinates. At two bits on WikiText, selected-only NLL falls from 4.5744 to 2.6253, while joint NLL
+changes from 2.2028 to 2.2017. The selected gain increases by 1.949 nats [1.489, 2.409] and the conditional
+neighbour gain decreases by 1.948 [1.488, 2.408]. Both changes remain resolved in the six-block analysis and
+on PG19; threshold 3 gives the same directions. The remaining conditional neighbour gain at threshold 2 is
+0.424 nats on WikiText, with a block interval of [−0.068, 0.915]. Thus expanding the mask moves most of the
+joint recovery into the selected substitution, while the residual neighbour effect is less certain.
+Qwen3 separates threshold choice from calibration-book sensitivity. At three bits, selected centring remains
+harmful on both corpora with the original threshold-5 mask, either calibration half, or the separate eight-book
+sample. Thresholds 2 and 3 instead make it beneficial; both the harmful and beneficial signs remain resolved in
+the WikiText block analysis. For threshold 2 versus 5, the selected gain increases by 0.440 nats [0.352, 0.527]
+on WikiText and 0.743 [0.590, 0.897] on PG19. Replacing the calibration books preserves the three-bit finding;
+changing the threshold reverses it.
+StableLM’s selected and conditional neighbour gains remain positive across all four thresholds and all calibration
+variants, at every precision on both corpora and in the block analysis. Their magnitudes still change with the
+calibration books. Coordinate identity also matters beyond the number of selected coordinates: all three random
+masks with matched block occupancy give smaller selected gains in Qwen2.5 and smaller conditional neighbour
+gains in StableLM than the original mask, with simultaneous intervals excluding zero throughout. The controls
+and remaining uncertain effects are reported in Appendix C.1. Changing a mask changes both the centring
+intervention and the selected/neighbour partition, so these comparisons do not assign intrinsic shares of loss to
+either group.
+I.1. Group size and depth bound the first-layer result
+The severe four-bit Qwen2.5-1.5B failure persists at 𝑔= 8, 16, 32, with selected-only repair close to joint repair
+in each case. Reducing group size need not separate the large offsets from every affected coordinate. Effects are
+much smaller at the two deeper tested layers, with all selected, neighbour-only, and joint intervals at layer 14
+including zero. These tests use each layer’s independently calibrated mask (Table 7).
+J. Broad survey protocols and scale scope
+The four-bit surveys use WikiText-103 raw test text joined with two newlines and 30 non-overlapping windows
+of 2048 tokens. Models run in FP16 on an H100 NVL. Quantize–dequantize transformations occur in cache
+updates on post-RoPE keys and projected values. All layers are quantized on the indicated side; an unquantized
+side remains FP16. Whole windows arrive in one update. Consequently, per-channel ranges use future positions
+within the window. These measurements do not use the continuation study’s native-prefix schedule or loss
+endpoint.
+The key/value sensitivity comparison covers eight models. Each row maximizes value degradation and takes
+the key-degradation range across symmetric, min-offset, and zero-preserving grids at 𝑔= 16, 64. The grouping
+sweep covers five models with symmetric and min-offset grids at 𝑔= 16, 32, 64, 128. Each experiment uses its
+63
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+own FP16 control. The survey reports aggregate PPL without paired confidence intervals.
+The models are LLaMA-2-7B, LLaMA-3.1-8B, Mistral-7B-v0.1, Qwen2.5-1.5B, and Qwen3-1.7B, with Qwen3-4B,
+8B, and 14B additionally in the key/value sensitivity panel.
+J.1. Per-channel parameterization and head scope
+Head-wise per-channel scales reduce over positions and retain one range per KV head and coordinate. Shared-
+head scales additionally reduce over heads. A head-specific offset can therefore widen the shared range without
+increasing the range required by every individual head. Table 46 reports both scopes. Table 45 reports the affine-
+origin comparison at head-wise scope. The label “full KV recipe” specifies which tensors are quantized; these
+whole-window results do not by themselves validate a causal serving policy. The real per-channel minimum
+and the integer-zero-point grid remain different even if their calibration intervals straddle zero.
+K. Fused execution of the uncentred reference layout
+These systems measurements concern uncentred KV4-MIX on LLaMA-3.1-8B. Keys use four-bit zero-preserving
+channel groups of 16; values use one four-bit zero-preserving group per head and token. Two codes occupy
+one unsigned byte, scales use FP16, and zero points use unsigned bytes. At head dimension 128, a key group
+costs 11 bytes for 16 scalars and a value head costs 67 bytes for 128 scalars. Combined K/V storage is 155 bytes
+per head and token, compared with 512 for FP16, giving 3.30× compression. This differs from the corrected
+reference’s FP32 scales and rotary state in Appendix H.
+The fused kernel streams packed keys and values through online softmax and uses a separate split-K reduction.
+Table 47 times attention on an idle H100 NVL at batch one, 𝐻𝑞= 32, 𝐻𝑘𝑣= 8, and head dimension 128, using
+medians of 300 CUDA-graph replays. “Full” includes the split-K reduction. Quantization, packing, and cache
+insertion occur before capture; the FP16 arms likewise read an already constructed cache. These are attention
+timings, not complete model decode timings. The full path is faster than FlashAttention SDPA at five of six
+lengths, but remains slower than cuDNN at all six.
+The larger fitting batch establishes a capacity benefit on this device. It does not establish a throughput
+advantage, a benefit on an unmeasured device, or a fused implementation of the corrected representation. The
+corrected packed reference and its exact logit checks remain the implementation evidence for positional-bias
+reconstruction.
+64
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 45 | Per-channel survey ΔPPL against each model’s whole-window FP16 control, using whole-window
+calibration and head-wise scales. The full-KV block pairs each key policy with per-token affine values.
+Qwen2.5-1.5B
+Qwen3-1.7B
+ΔPPL
+ΔPPL
+FP16 (abs. PPL)
+9.42
+17.10
+𝐾-only, 𝑉in FP16
+per-channel symmetric
++5.594
++0.624
+per-channel affine (min-offset)
++0.152
++0.260
+per-channel affine (zero-pres.)
++13.95
++0.156
+per-block 𝑔=16 affine (min-offset)
++960.6
++4.741
+per-block 𝑔=16 affine (zero-pres.)
++8186
++1.032
+full KV recipe
+𝐾-ch affine (min-offset) / 𝑉-tok
++0.246
++0.537
+𝐾-ch affine (zero-pres.) / 𝑉-tok
++16.90
++0.477
+KV4-Mix (𝐾-block 𝑔=16 / 𝑉-tok)
++8272
++1.443
+Table 46 | Survey scale-scope ΔPPL under the same whole-window protocol. The last column is shared-head
+minus head-wise loss penalty. Both grid and scope vary; this is not a pure grouping-axis test.
+recipe
+shared-across-heads
+head-wise
+Δ
+(𝑑ℎscales)
+(𝐻𝑘𝑣·𝑑ℎscales)
+(shared −head-wise)
+Qwen2.5-1.5B (FP16 PPL 9.42; 𝐻𝑘𝑣=2, 𝑑ℎ=128)
+per-channel symmetric
++800.0
++5.594
++794.4
+per-channel affine (min-offset)
++3.719
++0.152
++3.567
+per-channel affine (zero-pres.)
++191.2
++13.95
++177.3
+𝐾-ch affine (min-offset) / 𝑉-tok
++4.064
++0.246
++3.818
+𝐾-ch affine (zero-pres.) / 𝑉-tok
++188.4
++16.90
++171.5
+Qwen3-1.7B (FP16 PPL 17.10; 𝐻𝑘𝑣=8, 𝑑ℎ=128)
+per-channel symmetric
++0.702
++0.624
++0.078
+per-channel affine (min-offset)
++0.634
++0.260
++0.374
+per-channel affine (zero-pres.)
++0.006
++0.156
+−0.150
+𝐾-ch affine (min-offset) / 𝑉-tok
++1.115
++0.537
++0.577
+𝐾-ch affine (zero-pres.) / 𝑉-tok
++0.297
++0.477
+−0.181
+Table 47 | Uncentred reference attention latency (𝜇s). Ratios are full INT4-path latency divided by the specified
+FP16 backend. Positional-bias reconstruction is excluded; these timings do not establish corrected-cache
+performance.
+INT4 decode (ours, 𝜇s)
+FlashAttention
+cuDNN
+𝑆𝑘
+attn
+full
+(𝜇s)
+full vs.
+(𝜇s)
+full vs.
+4,096
+12.6
+13.8
+21.8
+0.63×
+13.0
+1.06×
+8,192
+16.9
+19.5
+25.1
+0.78×
+15.1
+1.30×
+16,384
+27.6
+30.2
+37.7
+0.80×
+29.7
+1.02×
+32,768
+50.8
+53.5
+57.3
+0.93×
+47.6
+1.12×
+65,536
+95.6
+98.0
+96.7
+1.01×
+83.2
+1.18×
+131,072
+182.6
+186.8
+218.6
+0.85×
+155.3
+1.20×
+65
+
+
+Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error
+Table 48 | Separate uncentred whole-model decode benchmark: LLaMA-3.1-8B, 8K prefill, one 94-GB H100 NVL.
+Largest fitting measured batch: 16 →24; peak throughput: 366/391 = 0.94× FP16. Columns give memory at
+the largest measured batch and each scheme’s peak throughput.
+Scheme
+max batch
+peak tok/s
+prefill mem (GB)
+decode mem (GB)
+FP16
+16
+391
+68.0
+33.6
+KV4-Mix (FA)
+24
+366
+76.0
+23.9
+KV4-Mix (Triton)
+24
+223
+76.0
+24.8
+66

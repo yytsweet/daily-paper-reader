@@ -1,0 +1,1451 @@
+PREPRINT VERSION.
+1
+ANCHOR: An Executive Runtime Harness for Zero-Shot
+Vision-Language Navigation and Mobile Manipulation
+Aathman Tharmasanthiran1, Robin M. A. Eshraghi1, Jayanth Srinivasa2, Akshay Jajoo2, Upinder Kaur1
+1Purdue University, West Lafayette, IN, USA
+2Cisco Systems, Inc., San Jose, CA, USA
+Abstract—End-to-end vision-language-action (VLA) policies
+entangle high-level semantic reasoning with embodiment-specific
+motor control, leading to severe performance drops under scene
+layout or robot morphology shifts. Modular tool-calling agents
+decouple low-level control, yet still rely on foundation models to
+track task state in text transcripts, judge visual groundings, and
+dispatch irreversible physical motions. We contend that depend-
+able zero-shot robot autonomy depends on moving these executive
+responsibilities into a dedicated runtime harness. We present
+ANCHOR, a verify-before-commit executive harness in which
+stateless, interchangeable vision-language model (VLM) planners
+act exclusively through typed semantic primitives. Geometric
+adapters lift 2D images and map points into 3D metric goals
+for off-the-shelf mapping, navigation, segmentation, and grasping
+modules. To resolve the standoff mismatch between obstacle-
+inflated base navigation and close-range perception, a visibility-
+constrained whole-body inverse kinematics solver couples base
+placement with 6-DoF manipulation. Programmatic transition
+rules update task checklists and uncertainty-aware spatial mem-
+ory directly from execution outcomes, while multi-stage visual
+gates screen flawed groundings before motion and audit trajec-
+tories afterward. Operating zero-shot without demonstrations,
+ANCHOR improves R2R-CE navigation success from 48.0% to
+63.0% over a matched-backbone tool-calling agent and raises
+mean partial-completion q-scores from 26.6% to 67.3% across
+five embodiment-adapted OmniGibson household tasks over the
+demonstration-trained 2025 BEHAVIOR Challenge winner.
+Index Terms—AI-Enabled Robotics, Autonomous Agents, Mo-
+bile Manipulation, Vision-Based Navigation, Failure Detection
+and Recovery.
+I. INTRODUCTION
+A
+N instruction such as “take the soda from the fridge and
+leave it by the sink” is brief to state yet demanding to
+execute. A robot must traverse unseen rooms, locate occluded
+items, coordinate base and arm motion, and recover when
+routes or grasps fail. Every action must be grounded in live
+sensor data, and task state must remain consistent across long
+horizons without building-specific retraining (Fig. 1).
+Recent end-to-end vision-language-action (VLA) models
+address language-conditioned control by mapping visual ob-
+servations and text instructions directly to motor commands for
+manipulation [1]–[4] and legged or wheeled navigation [5]–
+[8]. Although internet-scale pretraining imparts broad semantic
+priors, action decoding remains tightly coupled to the state and
+viewpoint distributions of robot demonstrations. For example,
+VLA policies that exceed 90% nominal success on standard
+tabletop benchmarks drop to 0% when object layouts or
+task compositions change [9], and initial-pose perturbations
+reduce success [10]. Across multi-room horizons, small in-
+BEHAVIOR-1K OmniGibson · mobile manipulation
+mean q-score 67.3% vs. 27.3% for RLC
+R1Pro, kitchen
+robot cam
+picking up trash
+3 / 3 cans in the bin
+robot cam
+bringing in wood
+garden → corridor
+R2R-CE Habitat · unseen Matterport3D homes
+SR 63% vs. 48% for AgenticNav, same planner
+unseen home
+robot cam
+“…says ‘welcome’”
+success, NE 1.46 m
+robot cam
+“…sliding doors…”
+success, NE 1.05 m
+Fig. 1.
+Zero-shot cross-domain deployment of ANCHOR without robot
+demonstrations or task-specific prompt tuning on BEHAVIOR-1K (top) and
+Matterport3D homes on R2R-CE bottom) tasks.
+accuracies compound rapidly [11], which has limited leading
+demonstration-trained VLAs [12].
+An alternative paradigm layers foundation models atop
+modular robotics stacks to sequence skills [13], synthesize pol-
+icy code [14], invoke mapping and navigation tools [15]–[17],
+or supervise learned visuomotor sub-policies [18]. Exposing
+modular controllers as callable tools, however, does not guar-
+antee reliable physical execution. Most agentic frameworks
+leave the foundation model in direct control of the execution
+loop, where its growing text transcript serves as task memory,
+its internal self-assessment validates visual grounding, and its
+parsed tool calls dispatch directly to actuators. Recent studies
+on software agents demonstrate that the surrounding execution
+runtime, or harness, governs reliability as strongly as underly-
+ing model scale [19], [20]. Physical embodiment amplifies this
+sensitivity. Robot actions can be hard to reverse, workspace
+state is spatial and partially observable, and unscreened target
+predictions risk collision or task-ending misrouting [21].
+Consequently, three fundamental research gaps limit zero-
+shot vision-language robot autonomy. First, end-to-end VLAs
+entangle high-level semantic reasoning with embodiment-
+specific action generation, which impedes zero-shot transfer
+across modified object geometries, support heights, and room
+layouts. Second, modular tool-calling VLM agents rely on
+unstructured conversation transcripts and open-loop action
+dispatch, leaving long-horizon execution vulnerable to state
+drift, spatial looping, and unscreened visual groundings. Third,
+concurrent embodied guardrails and harnesses remain siloed
+arXiv:2612.02981v1  [cs.RO]  2 Dec 2026
+
+
+PREPRINT VERSION.
+2
+by domain or abstraction level. Existing frameworks either
+enforce symbolic safety rules without inspecting pixel-level
+visual groundings [21], [22] or operate strictly within isolated
+navigation [23], [24] or fixed-base tabletop regimes [25]–[27].
+As a result, prior systems leave the kinematic-perceptual stand-
+off gap in mobile manipulation unresolved, wherein obstacle-
+inflated 2D navigation costmaps halt the robot base outside
+arm reach, while naive base advances push targets out of head-
+camera visibility and valid depth-sensing range.
+To address these gaps, we elevate the runtime harness to
+a first-class architectural layer for embodied autonomy. We
+formalize a robotic executive harness as a stateful runtime
+mediator that governs all interaction between a stateless VLM
+planner and modular perception-control stacks. Rather than
+encoding execution discipline inside neural weights or brittle
+prompts, our formulation assigns four core functions to deter-
+ministic runtime software. First, it restricts action authority to
+typed semantic primitives with bounded workspace parame-
+ters. Second, it maintains externalized state so task checklists,
+visited regions, and 3D object states update strictly from veri-
+fied sensor and controller outcomes. Third, it enforces verify-
+before-commit gating to intercept or refine flawed groundings
+prior to physical motion. Fourth, it provides structured fall-
+back recovery and planner substitutability when perception,
+kinematics, or VLM queries fail. Our contributions are:
+• Formalized Verify-Before-Commit Executive Harness.
+We formulate ANCHOR, an executive runtime architec-
+ture that decouples stateless VLM deliberation from state-
+ful metric execution through typed semantic primitives,
+outcome-driven state transitions, pre-commit gating, and
+model-agnostic fallback rules.
+• Visibility-Constrained Standoff Resolution for Mo-
+bile Manipulation. We resolve the kinematic-perceptual
+standoff gap between obstacle-inflated 2D base navi-
+gation and close-range 3D grasping by coupling 3D
+object memory and causal Behavior Domain Definition
+Language (BDDL) scheduling with a camera-constrained
+whole-body IK optimization.
+• Risk-Asymmetric Grounding Verification and Tra-
+jectory Auditing. We introduce multi-stage visual pre-
+motion gates that apply stricter veto thresholds to high-
+cost topological errors (such as doorway overshoots and
+specular glass hits) than to recoverable short steps, paired
+with post-motion visual route auditors that detect wrong-
+room entries missed by metric goal tolerances.
+• Zero-Shot Cross-Domain Validation and Module At-
+tribution. Without task demonstrations, ANCHOR im-
+proves zero-shot R2R-CE navigation success by 15.0
+% points over matched-backbone AgenticNav [15] and
+raises mean partial-completion q-scores by 40.7 %
+points over demonstration-trained RLC [28] across five
+embodiment-adapted OmniGibson tasks, with ablations
+confirming that each gating and memory module con-
+tributes to navigation success.
+II. RELATED WORK
+Vision-language-action policies. End-to-end VLAs adapt
+pretrained vision-language representations to robotic manip-
+ulation [1]–[4] and video-conditioned navigation [5]–[7]. Re-
+cent extensions augment frozen or fine-tuned VLA backbones
+with dual-level tactile controllers for contact-rich tasks [25],
+counterfactual instruction relabeling for navigation [8], hierar-
+chical VLM task planners [18], or learned subtask progression
+heads [11]. Despite strong in-distribution performance, these
+policies encode spatial memory, progress tracking, and actua-
+tor kinematics implicitly within learned weights, requiring ad-
+ditional demonstrations or fine-tuning whenever embodiments
+or scene layouts shift. ANCHOR instead externalizes state
+tracking, grounding verification, and whole-body kinematic
+coupling into a transparent, zero-shot runtime.
+Foundation models with modular robotics stacks. Mod-
+ular frameworks leverage foundation models to sequence
+affordance-scored skills [13], generate robot control code [14],
+retrieve affordance-aware episodic memories [17], [29], or co-
+ordinate building-wide navigation and manipulation skills [16].
+Open-vocabulary pointing models such as RoboPoint [30]
+and MolmoPoint [31] further connect semantic reasoning to
+3D geometry by predicting 2D target pixels. Similarly, zero-
+shot continuous VLN agents reason over candidate waypoints,
+semantic maps, or callable navigation tools [15], [32]–[34].
+Nevertheless, conventional tool-calling pipelines store history
+in raw conversation transcripts and execute predicted pixels
+or waypoints open-loop. ANCHOR retains pixel-level seman-
+tic grounding while shifting memory management and pre-
+execution screening into deterministic runtime software.
+Embodied harnesses, scene representations, and execution
+monitoring. Studies in autonomous software engineering es-
+tablished that constrained action interfaces and sandboxed
+execution loops substantially improve foundation-model re-
+liability [19], [20], [35]. Concurrent robotics works explore
+domain-specific harnesses, including rule-hooked scene graphs
+in Thea [22], waypoint verification in HarnessVLN [23], and
+bounded tabletop primitives in Show-Harness and RoboHar-
+ness [26], [27]. In parallel, dynamic open-vocabulary 3D scene
+graphs and frontier maps guide long-horizon exploration and
+search [36]–[39], while VLM evaluators support local social-
+cost scoring [24], post-hoc failure summarization [40], mid-
+rollout misalignment detection [41], test-time action sam-
+pling [42], and temporal-logic shielding [21]. Drawing inspi-
+ration from classical three-layer robot executives [43], AN-
+CHOR unifies multi-room navigation and whole-body mobile
+manipulation within a single verify-before-commit harness.
+III. THE ANCHOR HARNESS
+A. Problem Setting and Harness Formulation
+We consider a mobile manipulator given a natural-language
+instruction ℓ, optionally accompanied by a structured BDDL
+goal specification, and a stream of posed RGB-D observa-
+tions ot = (It, Dt). Before deployment, the robot maps
+the environment once using RTAB-Map [44], with coarse
+room names annotated a single time. During online execution,
+RTAB-Map provides 6-DoF localization while Nav2 [45] plans
+collision-free base trajectories over global and local costmaps
+fused from the static occupancy grid and live 2D LiDAR
+scans. A pretrained VLM π serves as a stateless high-level
+
+
+PREPRINT VERSION.
+3
+ANCHOR Harness
+Instruction ℓ
+RGB-D ot
+Stateless VLM planner  𝜋𝜋
+reasons over the rendered context, then proposes one typed action in words
+Qwen3.8-27B
+Gemma 4-26B
+Claude Opus 5.5
+interchangeable
+Grounded semantic actions
+navigation and manipulation
+“the floor past the open doorway” → metric goal
+MolmoPoint in the image or on the map, lifted to 3D
+object id → whole-body base pose → grasp
+SAM 3 mask · GraspGen-X · cuRobo
+AI-guided search & correction
+before motion
+wrong point → moved
+target unseen → search
+One VLM search loop
+• finds what the planner
+and MolmoPoint miss
+• corrects or vetoes points
+• re-directs the planner
+Post-motion audits
+after motion
+“passed through the doorway into the hallway”
+✓subgoals 1–2 done
+VLM reviews every leg
+• right door or route?
+(even if Nav2 succeeded)
+• stopped within reach?
+• tracks subgoal progress
+Long-horizon memory 
+navigation: places, headings
+#1
+orange can
+placed
+#5
+orange can
+stale
+#7
+blue can
+next
+#2
+gray bucket
+ashcan
+manipulation: objects
+✓G1 can 1 in bin
+✓G2 can 2 in bin
+G3 can 3 in bin
+task: goal checklist
+Off-the-shelf
+robot tools
+stack
+RTAB-Map
+Nav2
+SAM 3
+GraspGen-X
+cuRobo
+BEHAVIOR-1K
+Habitat
+at typed action
+ct memory + reasons
+veto + reason → re-plan
+Fig. 2.
+System architecture of the ANCHOR executive runtime harness. Given RGB-D observations ot, language instruction ℓ, and structured context ct
+rendered from programmatic memory S and prior gate feedback, an interchangeable stateless VLM planner π proposes a single typed semantic action at ∈A.
+Before motion occurs, multi-stage gates V verify, shift, or veto candidate visual groundings and trigger bounded search when targets are occluded. Approved
+primitives pass to geometric adapters K interfacing with off-the-shelf mapping, navigation, segmentation, whole-body IK, and 6-DoF grasping modules,
+followed by post-motion visual audits that update navigation, object, and goal-checklist memories.
+planner queried once per decision step, receiving task and
+spatial history exclusively through a structured context prompt
+(Fig. 2). Formally, we define the executive harness as the tuple
+H = ⟨A, K, S, V, ρ⟩, comprising a typed semantic action
+space A, geometric adapters K = {κa}a∈A, externalized
+programmatic state S, multi-stage execution gates V, and a
+deterministic context renderer ρ. Each decision t executes
+ct = ρ(ot, st, ft),
+at = π(ct) ∈A,
+(1)
+vt = V (at; ot, st) ∈{EXEC, CORR(ˆat), REJ(rt)},
+(2)
+yt = κat(at; ot),
+st+1 = δ(st, at, yt, ot),
+(3)
+where yt denotes a structured adapter outcome (arrived, failed,
+or refused), δ is a deterministic state-transition rule, and ft+1
+returns either the post-execution audit of yt or a diagnostic
+rejection rationale rt whenever V blocks at prior to actuation
+(Algorithm 1). Four architectural invariants govern H: R1
+(Bounded semantic authority). The planner π outputs only dis-
+crete symbols in A parameterized by natural-language phrases
+or memory identifiers, delegating all metric coordinates, path
+planning, and 6-DoF grasp poses to K.
+R2 (Programmatic state externalization). Subgoal check-
+lists, execution logs, visited places, inspected viewing arcs,
+and 3D object states reside in st ∈S and update solely via δ
+from verified sensor and controller reports.
+R3 (Risk-asymmetric pre-execution gating). Irreversible base
+or arm motions execute only after V approves or refines their
+grounded geometry, applying stricter veto thresholds to high-
+penalty errors such as doorway overshoots.
+R4 (Graceful fallback and planner substitution). Verification
+gates fail open upon malformed VLM outputs, spatial mem-
+ories suspend updates if localization degrades, and any VLM
+π or adapter κa can be interchanged without modifying A.
+Algorithm 1 ANCHOR Decision Loop
+s0 ←INIT(ℓ) {task program, landmarks, checklist}
+while task open and budget remains do
+at ←π(ρ(ot, st, ft)); if at /∈A: ft+1 ←schema error;
+continue
+vt ←V (at; ot, st) {pre-commit gate}
+if vt = REJ(rt) then
+ft+1 ←rt; continue
+end if
+if vt = CORR(ˆat): at ←ˆat
+yt ←κat(at; ot); st+1 ←δ(st, at, yt, ot)
+ft+1 ←yt ∪AUDIT(at) {post-motion analyzers}
+end while
+B. Typed Semantic Action Layer
+Image-space and map-space grounding. Table I details the
+primitives in A. When π invokes MOLMO_POINT, Molmo-
+Point [31] predicts a 2D pixel (u, v) in It matching a natural-
+language target description. Single-pixel RGB-D depth read-
+ings frequently drop out on specular glass, metallic appliances,
+or dark upholstery. Whenever Dt(u, v) falls below the sensor
+minimum range zmin, the adapter estimates robust local depth
+across valid neighbors Dp(u, v) = {Dt(u′, v′) > zmin :
+(u′, v′) ∈Np(u, v)} within a (2p+1)2 pixel window via
+z =
+(
+Dt(u, v),
+Dt(u, v) > zmin,
+median Dp(u, v),
+otherwise,
+(4)
+returning a structured refusal if Dp(u, v) is empty. Using cam-
+era intrinsics K and the synchronized RTAB-Map kinematic
+chain, the pixel lifts to global map coordinates
+pmap
+1
+
+= T map
+odom T odom
+base T base
+cam
+
+z K−1[u v 1]⊤
+1
+
+,
+(5)
+
+
+PREPRINT VERSION.
+4
+TABLE I
+TYPED SEMANTIC ACTION SPACE (A), GEOMETRIC ADAPTERS (K), AND
+RUNTIME GATES (V).
+Action
+Args
+Adapter (grounding →exe-
+cution)
+Gates
+MOLMO_POINT
+prompt
+point →lift (4)–(5) →Nav2 pre:
+stale,
+verify,
+correct;
+MAP
+room
+map point →Φ−1
+t
+(6) →
+Nav2
+pre: map analyzer;
+post: traversal
+MOVE_NEAR
+object
+as MOLMO_POINT; 0.45 m
+standoff
+as above; post: ap-
+proach
+TURN_L/R(θ)
+angle
+in-place rotation
+bounded θ; visit arc
+MOVE_BACK(d) distance
+straight reverse
+d ≤1.0 m
+CLIMB_STAIRS up/down
+next floor, map switch
+at stair foot
+PICK
+object
+SAM 3 mask →depth →
+GraspGen-X
+mask, WB-IK feasi-
+bility
+PLACE
+prompt
+point →lift →arm release depth; checklist
+GOTO_VIEW
+view
+stored
+landmark
+view
+→
+Nav2
+refused if no match
+AI_SEARCH
+object
+hypothesis
+→
+bounded
+search (7)
+pre: point gates
+GOAL_SOLVER
+objects
+BDDL parse + VLM match-
+ing
+order
+(III-C)
+in
+code
+CODE
+Python
+sandbox exposing only A
+per-call gates
+which dispatches planar goal coordinates to Nav2 after snap-
+ping them to the nearest free costmap cell (refusing the goal if
+none exists) while projecting the active Nav2 path back onto
+It for visual inspection. To route toward rooms outside the
+current camera frustum, MAP renders the global occupancy
+grid, room labels, robot pose, and active path onto an image
+canvas of pixel height Hc. MolmoPoint grounds a pixel (u, v)
+on this map image, and the adapter recovers metric goal
+coordinates by inverting the orthographic rendering transform
+Φt (detailed in the supplementary material) as
+(xg, yg) = Φ−1
+t (u, Hc −v).
+(6)
+Manipulation and programmatic composition. For object
+interaction, PICK and PLACE take a tracked object identi-
+fier from memory, relocalize the target at close range, and
+execute coordinated whole-body grasping or placement (Sec-
+tion III-D). To prevent manipulator collisions during approach,
+MOVE_NEAR shifts the lifted goal 0.45 m back toward the
+robot along the line of approach to preserve bimanual arm
+clearance. Conversely, when close furniture occludes the head
+camera or restricts arm swing, MOVE_BACK reverses straight
+up to 1.0 m, a bound chosen to keep the base within recently
+traversed LiDAR free space. Finally, CODE executes planner-
+synthesized Python snippets inside a restricted sandbox expos-
+ing only A [35], compressing multi-step panoramic scans into
+a single VLM query while routing every nested call through
+V. In multi-floor scenes, CLIMB_STAIRS handles floor-map
+transitions once the robot reaches a staircase base.
+C. Programmatic State and Spatial Memory
+Task program and causal goal solver. At episode start, π
+parses ℓinto an ordered subgoal list and up to four visual land-
+marks, bounding per-step open-vocabulary detection latency.
+When a structured BDDL goal is provided, GOAL_SOLVER
+decomposes the :goal block into atomic predicates ci =
+(ρi, oi, di) specifying spatial relation ρi, target object oi,
+and destination di. It prunes predicates already satisfied in
+:init and enforces the causal precedence constraint cj ≺
+ci
+whenever
+di = oj, ensuring that movable containers or
+support receptacles are placed before items destined to rest on
+or inside them. A single VLM query aligns open-vocabulary
+visual detections with canonical BDDL symbols and priori-
+tizes currently visible objects, after which deterministic code
+re-enforces (III-C). Goal predicates are marked complete only
+after confirmed PLACE execution and automatically reopen if
+a subsequent PICK disturbs the placed object, avoiding any
+access to simulator ground truth.
+Execution, spatial, and bounded search memory. At runtime,
+δ records adapter outcomes, gripper occupancy, cumulative
+yaw rotation, and a subsampled visual history. Visited base
+poses within rm = 1.5 m, corresponding to room-scale way-
+point spacing, cluster into discrete place nodes p. Across visits
+to p, camera headings ψk with horizontal field of view ϕ accu-
+mulate into an inspected angular set Ap = S
+k[ψk−ϕ
+2 , ψk+ ϕ
+2 ]
+discretized into 10◦bins. Rendering uninspected angular sec-
+tors to π prevents redundant in-place rotations and triggers
+explicit loop warnings upon repeated place visits. Detected
+landmarks lift to 3D using the median depth over the central
+half of their bounding box and (5), merge within a 0.25 m
+spatial tolerance (keeping adjacent same-class objects distinct),
+and cache reference crops for GOTO_VIEW. When a required
+target remains occluded inside a candidate room, AI_SEARCH
+lifts a VLM-proposed region hypothesis (xg, yg) and samples
+collision-free viewpoints Cfree within search radius rs:
+Ss = {(x, y) : ∥(x, y) −(xg, yg)∥2 ≤rs} ∩Cfree,
+(7)
+visiting up to two viewpoints that expose occluded sides of
+the region until the target is detected.
+D. Object Memory and Whole-Body Mobile Manipulation
+Range-aware 3D object memory. Task-relevant objects de-
+tected in It lift to metric coordinates in the same way (central-
+half median box depth and (5)) using time-synchronized
+robot poses. Each memory record stores a unique identifier,
+semantic label, BDDL role, 3D centroid (x, y, h), lifecycle
+status in {seen, held, placed, gone}, and a binary rough flag.
+Because stereo and RGB-D depth variance grows quadratically
+with range and bounding boxes suffer quantization noise
+at small scales, sightings beyond 3.0 m or narrower than
+12 px are flagged as rough. A new observation at p merges
+into an existing seen record e sharing the same task role
+if ∥pxy −exy∥2
+< τ(e, p). We stratify τ by geometric
+certainty: τ = 0.80 m when labels match and either estimate
+is rough, τ = 0.45 m when labels match at close range, and
+τ = 0.25 m when distinct labels share a role at nearly identical
+coordinates. Rough observations never overwrite precise close-
+range centroids. Once PICK succeeds, the grasped record
+transitions to held and any rough duplicate records of the same
+class are retired (Fig. 4).
+Standoff-bridging camera-constrained whole-body IK. Stan-
+dard modular pipelines fail at mobile manipulation handoffs
+due to a geometric mismatch: Nav2 inflates furniture obstacles
+by 0.10–0.20 m for base safety, whereas 3D grasp synthesis re-
+quires clean depth point clouds within 1.10 m and unobstructed
+arm reach. Our manipulation adapter bridges this gap in three
+
+
+PREPRINT VERSION.
+5
+stages. First, Nav2 navigates to the nearest collision-free cell
+adjacent to the remembered target, executing up to three
+intermediate re-localization hops when approaching a rough
+far-field sighting. Second, close-range re-detection associates
+bounding boxes by minimum 3D Euclidean distance to the
+remembered centroid rather than detector confidence, rejecting
+PICK candidates displaced by more than 0.50 m from a close-
+range prior so nearby distractors cannot hijack execution.
+Third, cuRobo [46] computes a coordinated whole-body
+stance inside Nav2’s inflation boundary. From a single close-
+range depth frame, the adapter removes the target’s own
+pixels (its bounding box within a 0.12 m depth band around
+it), drops floor returns below 4 cm and points farther than
+1.40 m horizontally from the target, and aggregates occupied
+4 cm voxels containing at least three points into obstacle
+cuboids Wt; low cuboids (below 0.45 m) that are not the
+target’s own support are inflated by 0.12 m to cover the base
+geometry. Across 14 candidate pre-grasp orientations gk (six
+top-down and eight horizontal approaches at a 6 cm pre-grasp
+standoff, or the six top-down ones 0.25 m above receptacles
+for PLACE), cuRobo solves collision-free IK from 24 seeds
+over holonomic base pose bq = (x, y, ψ), 4-DoF torso joints
+θq (bounded within ±0.6 rad of nominal upright posture ¯θ),
+and 7-DoF arm joints, returning a solution set Q. The adapter
+then selects
+q⋆= arg min
+q∈Q ∥bq −b0∥2 + 0.2 |ψq −ψ0| + 0.5
+4
+X
+i=1
+|θq,i −¯θi|
++ 0.5 dcam(bq) + λ max
+ 0, dcam(bq) −1.0 m
+
+s.t. ∥bq −b0∥2 ≤0.8 m,
+∠cam(bq) ≤40◦,
+F(bq) ∩Wlow
+t
+= ∅,
+∥s(q) −pxy∥2 ≤1.0 m,
+(8)
+where Q contains only solutions with FK(q) = gk that avoid
+Wt and robot self-collision, F(bq) is the Nav2 base footprint
+with a 5 cm margin, Wlow
+t
+the cuboids below base height,
+and s(q) the shoulder position (checked for PICK only). The
+camera range dcam and view angle ∠cam are evaluated with the
+head camera at its current torso configuration transported to bq,
+since the grasp image is captured before the torso moves. The
+objective penalizes base translation, yaw rotation, torso lean,
+and camera-to-target range dcam(bq), with a steep penalty (λ =
+5 for PICK, 0 for PLACE) beyond the 1.0 m range at which
+GraspGen-X still receives a dense point cloud. A hard range
+cutoff left no feasible pose for floor-level targets, so only the
+40◦view cone is enforced strictly, keeping the target visible
+for post-approach segmentation and grasp generation. The base
+reaches bq⋆in two legs: Nav2 drives to a staging pose 0.40 m
+behind it along its heading, outside the inflation ring, and a
+single IMU-monitored holonomic motion then enters straight
+along that heading, stopping on tilt or stall and refusing targets
+more than 100◦off the current heading, where rear obstacles
+lack RGB-D coverage. If the base cannot reach bq⋆, (8) is re-
+solved once from the new position; if it still fails, the base
+stays put and only the torso and arm are planned. Whenever
+(8) yields no solution, or the camera remains beyond grasping
+range at bq⋆, the base advances toward minimum clearance
+smin by
+∆= min
+ ∥pxy −bxy∥2 −smin, 0.7 m −∆crept
+
+,
+(9)
+capping cumulative forward creep ∆crept at 0.7 m and stop-
+ping 5 cm short of the first live depth return in the base’s swept
+path. If the target is still out of reach, the grasp is attempted
+from the closest stance; failed attempts are retried from a
+viewpoint at least 60◦around the object before control returns
+to π. Once positioned, SAM 3 segments the nearest object
+mask within 0.50 m of (x, y, h) for 6-DoF grasp synthesis
+via GraspGen-X, with a visual gripper check recovering valid
+grasps if only post-grasp retraction reports a controller fault.
+For PLACE, the adapter lifts the re-detected support center (or
+top rim for inside predicates), opens the gripper, and updates
+the BDDL checklist.
+E. Multi-Stage Pre-Execution Gating and Post-Motion Audit
+Verification before, during, and after motion. Every visual
+target generated by MOLMO_POINT or AI_SEARCH traverses
+three sequential JSON-schema gates that fail open upon parser
+timeouts. First, a stale-view guard compares Gaussian-blurred
+planning and pointing frames, discarding groundings if resid-
+ual base or head motion shifted the camera view during
+inference (bounded at two consecutive retries). Second, a VLM
+point verifier inspects the candidate pixel overlaid on It to
+classify a potential failure mode m (such as hitting glass
+panes, door frames, walls, or overshooting through portals)
+and a confidence level γ, issuing a veto (ν = 1) under the
+asymmetric rule
+ν =
+(
+1,
+m = overshoot, nos < Nos,
+I[ m̸ = ∅∧γ = high ],
+otherwise,
+(10)
+where I[·] is the indicator function and Nos = 1 bounds
+consecutive overshoot vetoes per step. This asymmetry re-
+flects physical recovery cost: overshooting a doorway forces
+multi-point turnarounds in narrow corridors, so even low-
+confidence overshoot flags merit a single conservative re-
+grounding, whereas slightly conservative short steps require
+only an incremental forward hop. Vetoed actions return diag-
+nostic feedback rt prompting constructive re-pointing rather
+than blind fallback (Fig. 3), and approved points pass through
+a surface corrector that projects wall or baseboard hits onto
+adjacent traversable floor. For MAP calls, a map analyzer
+crops a 3× magnified patch centered on the segmented robot
+marker (detailed in the supplementary material) and blocks
+waypoints that backtrack through already traversed doorways.
+During navigation, velocity monitors preempt stalled paths.
+After motion terminates, a traversal analyzer audits keyframes
+from the completed trajectory leg to flag wrong-doorway
+entries even when Nav2 satisfies its metric goal tolerance,
+while an asynchronous approach analyzer recommends 0.2–
+0.4 m MOVE_BACK retreats whenever tight furniture standoffs
+obstruct arm workspace.
+
+
+PREPRINT VERSION.
+6
+R2R-CE val-unseen  ·  zero-shot  ·  Qwen3.8-27B planner  ·  lawn → house
+“Go toward the house and through the sliding doors.  Turn right and stop by the dinning room table.”
+1
+2
+3
+4
+lawn (outdoors)
+patio
+house (indoors)
+sliding doors
+agent (pose at each decision)
+reference
+★goal, 3 m success radius
+1
+t=0
+point verified
+“opening of the doors”
+2
+t=4
+point vetoed
+dot on the glass pane
+3
+t=14
+through the gap
+audit: crossed the doors
+4
+t=21
+dining table
+stops 1.05 m from goal
+t
+typed call
+pointing prompt (abridged)
+harness / adapter outcome
+0
+MOLMO_POINT
+floor at the opening of the doors
+✓verified; crosses lawn, up the deck
+4
+MOLMO_POINT
+floor just beyond the glass doors
+✗veto: dot on the glass pane
+5
+MOLMO_POINT
+floor at the open gap
+✗veto: overshoots the doorway
+8
+MOLMO_POINT
+near edge of the open gap
+✗veto: dot on the door frame
+11
+MOLMO_POINT
+floor just inside the house
+✗veto: dot outside the opening
+14
+MOLMO_POINT
+just inside the gap, near side
+✓verified; drives through the gap
+16
+TURN_RIGHT
+audit: through the doors, step 1 ✓
+17
+MOLMO_POINT
+floor in front of the dining table
+✓verified
+21
+TASK_COMPLETE
+✓1.05 m from goal (success < 3 m)
+success ·  NE 1.05 m  ·  SPL 0.71  ·  nDTW 0.80 ·  22 decisions  ·  4 vetoes before motion
+Fig. 3.
+Pre-execution gating and post-motion trajectory auditing on an unseen R2R-CE outdoor-to-indoor episode with Qwen3.8-27B. Left: Top-down
+occupancy map shows the executed ANCHOR trajectory (blue) from the outdoor lawn through sliding glass doors to the dining room goal radius. Right:
+Keyframe views and runtime trace showing four consecutive pre-motion vetoes (t = 4, 5, 8, 11) that intercept specular glass hits, door-frame groundings, and
+a doorway overshoot before physical actuation. Once a valid near-side interior point is approved (t = 14), the post-motion traversal audit (t = 16) confirms
+doorway passage, enabling final arrival 1.05 m from the goal.
+IV. EXPERIMENTS
+A. Experimental Setup
+Benchmarks and embodiment-adapted tasks. We evaluate
+zero-shot continuous vision-language navigation on R2R-
+CE [47] in Habitat-sim (Figs. 3 using the standard 100-
+episode val-unseen split established by Open-Nav [32]
+and AgenticNav [15]. To evaluate long-horizon mobile ma-
+nipulation, we deploy a bimanual wheeled R1Pro robot across
+unseen multi-room residences in OmniGibson [48] (Fig. 4).
+Standard BEHAVIOR-1K task definitions include object ge-
+ometries, high shelving, and articulated receptacle predicates
+that exceed the kinematic workspace of the R1Pro torso-arm
+chain and parallel-jaw grasping stack. To isolate executive
+planning, spatial memory, and whole-body standoff control
+from hardware-infeasible asset geometry, we construct five
+embodiment-adapted BDDL task specifications grounded in
+2025 BEHAVIOR Challenge activities. These span picking
+up trash (task 1), bringing in wood (task 15, transporting
+outdoor garden plywood panels into an interior corridor),
+and three R1Pro-adapted multi-room tasks: picking up toys,
+tidying bedroom, and assembling gift baskets (derived from
+challenge tasks 7, 18, and 26, denoted IDs 53–55, with
+adjusted object dimensions, bed height, and floor clutter). Each
+task is evaluated across five randomized initial robot and object
+configurations in unseen homes.
+Baselines and evaluation metrics. On R2R-CE (Table II),
+we benchmark against eight supervised VLN-CE policies
+and seven zero-shot VLM navigation agents under the uni-
+fied evaluation protocol of [15]. In particular, AgenticNav
+paired with Qwen3.8-27B provides a controlled, matched-
+backbone tool-calling baseline that lacks pre-execution visual
+gating and programmatic spatial memory. In OmniGibson
+(Table III), we evaluate the official checkpoint of RLC [28], the
+demonstration-trained 2025 BEHAVIOR Challenge winning
+policy built upon π0.5 [4], across the exact same embodiment-
+adapted BDDL specifications, house instances, and random
+seeds executed by ANCHOR. Across all experiments, AN-
+CHOR operates strictly zero-shot with identical task-agnostic
+system prompts, using Qwen3.8-27B [49] (plus Gemma 4-
+26B-A4B [50] for sensitivity analysis) on R2R-CE, Claude
+Opus 5.5 in OmniGibson, and frozen off-the-shelf weights
+for MolmoPoint-8B, SAM 3, and GraspGen-X. Navigation
+performance is measured by Success Rate (SR, stopping
+within 3.0 m of the goal), Success weighted by Path Length
+(SPL), Oracle Success Rate (OSR), normalized Dynamic Time
+Warping (nDTW), and Navigation Error (NE, in meters). Mo-
+bile manipulation is evaluated using the official BEHAVIOR
+benchmark partial-completion q-score, defined as the fraction
+of BDDL goal predicates satisfied upon episode termination.
+B. Zero-Shot Vision-Language Navigation
+Table II shows that when holding the Qwen3.8-27B planner
+fixed, ANCHOR raises SR from 48.0% to 63.0%, boosts
+SPL from 33.57 to 43.80, and lowers mean stopping error
+(NE) from 5.65 m to 4.33 m relative to AgenticNav. Despite
+using zero in-domain navigation training, ANCHOR matches
+the supervised AwareVLN policy (63.0% SR) and surpasses
+supervised StreamVLN, NaVILA, ETPNav, and BEVBert.
+It also outperforms every zero-shot baseline across larger
+proprietary VLM backbones, beating AgenticNav with GPT-
+5.5 by 8.0% points and Gemini-2.5-Pro by 5.0% points.
+Crucially, this 15.0% point improvement over matched-
+backbone AgenticNav does not stem merely from MolmoPoint
+visual grounding. Every ablated configuration in Table V re-
+tains MolmoPoint, yet disabling any single harness verification
+or memory mechanism reduces SR to between 28.0% and
+39.0%. Comparing OSR and SR further illuminates how the
+harness improves reliability. Both Qwen3.8-27B agents reach
+the 3.0 m goal vicinity in 72.0% of episodes (OSR), meaning
+both planners infer comparable coarse routes. However, AN-
+CHOR successfully terminates inside the goal zone on 63 of
+those 72 passages (87.5%), whereas AgenticNav converts only
+48 of 72 (66.7%) due to unscreened doorway overshoots and
+premature stops (Fig. 3). This closed-loop recovery introduces
+a deliberate trade-off in reference-path alignment, lowering
+overall nDTW from 61.58 to 56.40 when local detours or
+recovery maneuvers occur. Specifically, the 30 episodes in-
+volving at least one pre-motion point veto average 43.1 nDTW
+compared with 62.1 across the remaining 70 episodes, while
+the 8 episodes triggering spatial loop warnings average 25.5
+
+
+PREPRINT VERSION.
+7
+Task: “picking up trash” Goal: every can of soda is inside the trashcan
+Detect Cans +trashcan 
+PICK
+PLACE inside G1
+PICK  G2
+PICK Can 3 (memory)
+3/3 inside DONE
+Fig. 4. Zero-shot bimanual mobile manipulation rollout on the R1Pro-adapted picking up trash task in OmniGibson. ANCHOR sequentially detects, grasps,
+and deposits scattered soda cans inside the ashcan.
+TABLE II
+ZERO-SHOT AND SUPERVISED NAVIGATION RESULTS ON R2R-CE
+VAL-U N S E E N (100-EPISODE SPLIT).
+Method
+SR↑SPL↑OSR↑nDTW↑NE (m)↓
+VLN-CE with supervised learning
+CMA [51]
+37
+32.17
+45
+50.77
+6.92
+StreamVLN∗[6]
+47
+41.31
+58
+58.86
+5.72
+RecBERT [51]
+48
+43.22
+57
+54.81
+5.80
+NaVILA∗[5]
+49
+44.22
+60
+59.83
+6.36
+ETPNav [52]
+58
+52.19
+63
+61.16
+5.16
+BEVBert [53]
+60
+53.41
+64
+61.40
+5.13
+AwareVLN∗[54]
+63
+56.34
+79
+65.11
+4.37
+LightNav-0∗[55]
+67
+62.71
+72
+66.80
+4.03
+Zero-shot VLN-CE
+VLM backbone: GPT-5.5
+SmartWay∗[33]
+44
+35.04
+60
+58.64
+5.16
+AgenticNav [15]
+55
+48.41
+65
+63.41
+5.19
+VLM backbone: Gemini-2.5-Pro
+Open-Nav∗[32]
+27
+23.22
+32
+54.51
+6.46
+EvoNav‡ [56]
+43
+37.77
+51
+62.38
+5.04
+SmartWay∗[33]
+52
+41.70
+62
+62.10
+5.28
+AgenticNav [15]
+58
+42.91
+76
+63.49
+5.00
+VLM backbone: Gemini-3.7-Flash
+CA-Nav∗[34]
+23
+8.46
+47
+13.84
+7.82
+HSGM∗[57]
+26
+21.47
+31
+54.51
+6.16
+Open-Nav∗[32]
+31
+24.93
+40
+52.02
+6.41
+LaViRA∗[58]
+38
+31.71
+49
+55.69
+5.52
+SmartWay∗[33]
+54
+47.95
+60
+65.93
+4.68
+VLM backbone: DeepSeek-V4-Flash Vision-Exp
+AgenticNav [15]
+49
+36.48
+64
+61.18
+5.67
+VLM backbone: Qwen3.8-27B
+AgenticNav [15]
+48
+33.57
+72
+61.58
+5.65
+ANCHOR (ours)†
+63
+43.80
+72
+56.40
+4.33
+∗: Reproduced in [15] under matched backbones. ‡: Uses cross-episode
+experience retrieval. †: Uses MolmoPoint-8B [31] for 2D pointing. Bold
+marks group best.
+nDTW. Across the 68 episodes requiring neither intervention,
+ANCHOR achieves a mean nDTW of 63.3, confirming that
+executive gating sacrifices strict trajectory mimicry only when
+recovering from imminent execution failures.
+C. Mobile Manipulation on Embodiment-Adapted Tasks
+Table III reports partial-completion q-scores comparing
+zero-shot ANCHOR against demonstration-trained RLC across
+the five R1Pro-adapted household tasks. ANCHOR outper-
+forms RLC on all five activities, elevating the cross-task mean
+q-score from 26.6% to 67.3% (+40.7 % points). Even on
+picking up trash (task 1), whose object assets and scene
+TABLE III
+MEAN PARTIAL-COMPLETION Q-SCORES ON EMBODIMENT-ADAPTED
+OMNIGIBSON HOUSEHOLD TASKS.
+ANCHOR (ours)
+ID
+Adapted Household Task
+RLC [28]
+Claude Opus 5.5
+1
+picking up trash
+0.600
+0.867
+15
+bringing in wood∗
+0.200
+0.533
+53
+picking up toys∗
+0.250
+0.850
+54
+tidying bedroom∗
+0.132
+0.465
+55
+assembling gift baskets∗
+0.150
+0.650
+Mean over tasks (%)
+26.6
+67.3
+∗Custom R1Pro-compatible BDDL tasks with modified placements in
+task 15 and taller objects, smaller bed, and reduced clutter in tasks
+53–55 (grounded in challenge tasks 7, 18, and 26). RLC is evaluated
+on identical instances.
+TABLE IV
+PLANNER BACKBONE SENSITIVITY ON R2R-CE V A L-U N S E E N.
+VLM Backbone
+SR↑
+SPL↑
+OSR↑
+nDTW↑
+NE (m)↓
+Gemma 4-26B-A4B
+24
+15.90
+40
+36.20
+7.66
+Qwen3.8-27B
+63
+43.80
+72
+56.40
+4.33
+distribution closely match RLC’s demonstration training set,
+ANCHOR improves mean q-score from 0.600 to 0.867 by
+maintaining range-aware 3D object memory across room
+sweeps so distant cans are neither forgotten nor double-
+counted (Fig. 4). When evaluated on tasks 15 and 53–55,
+where modified object heights, bed dimensions, and initial
+placements shift visual observations away from training tra-
+jectories, RLC degrades sharply to 0.132–0.250. In contrast,
+solving visibility-constrained whole-body IK (8) and online
+depth-based grasp synthesis allows ANCHOR to adapt zero-
+shot to altered support geometries, reaching 0.850 on picking
+up toys and 0.650 on assembling gift baskets. Multi-room
+transport tasks such as tidying bedroom (0.465) and bringing in
+wood (0.533) remain the most challenging regimes for both
+systems, as repeated pick-carry-place cycles compound slip
+and doorway clearance errors.
+D. Component Ablations and Backbone Sensitivity
+Leave-one-out ablations on R2R-CE (Table V) demonstrate
+that every executive module is critical to system performance,
+with individual removals costing between 24.0 and 35.0 %
+points of SR. Removing the post-motion traversal audit in-
+duces the steepest drop (from 63.0% to 28.0%), confirming
+that Nav2 arrival checks alone fail to catch entries into adjacent
+wrong doorways. Disabling spatial visit memory lowers SR
+to 32.0% due to repetitive hallway oscillation and redundant
+scans, whereas removing pre-motion point verification, the
+MOVE_BACK recovery primitive, or zoomed map analysis
+
+
+PREPRINT VERSION.
+8
+TABLE V
+LEAVE-ONE-OUT RUNTIME ABLATIONS ON R2R-CE V A L-U N S E E N
+(QWEN3.8-27B).
+Variant
+SR↑
+SPL↑
+ANCHOR (ours), Qwen3.8-27B (Full)
+63
+43.80
+w/o point verification
+39
+29.96
+w/o visit memory
+32
+24.10
+w/o traversal audit
+28
+20.40
+w/o backup tool (MOVE_BACK)
+39
+29.60
+w/o map analysis
+38
+29.80
+reduces SR to 38.0%–39.0%. Finally, Table IV verifies ar-
+chitectural substitutability (R4): replacing Qwen3.8-27B with
+Gemma 4-26B-A4B requires zero changes to harness code
+or prompts, yet lowers OSR from 72.0% to 40.0% and SR
+from 63.0% to 24.0%. Thus, while executive gating and
+externalized memory substantially curb grounding and state-
+tracking failures, overall task reachability remains bounded by
+the instruction-following capacity of the stateless planner.
+E. Limitations
+Several limitations remain for future investigation. First,
+ANCHOR assumes a pre-built metric occupancy map with
+one-time room annotations and abstracts multi-floor stair
+climbing in simulation. Second, multi-second VLM infer-
+ence latencies preclude high-rate reactive control in dynamic
+crowds, and VLM-based verification gates act as empirical
+semantic filters rather than formal control-theoretic safety cer-
+tificates, leaving room for correlated blind spots when planner
+and verifier share model families. Third, pre-execution gating
+is currently semantic for navigation but primarily geometric
+for manipulation as bounded search cannot yet open closed
+articulated cabinets or drawers.
+V. CONCLUSION
+We presented ANCHOR, a verify-before-commit execu-
+tive runtime harness that decouples stateless VLM planning
+from stateful spatial memory, visual grounding verification,
+and whole-body metric control. By unifying typed semantic
+adapters, outcome-driven state updates, visibility-constrained
+whole-body IK, and multi-stage execution audits, ANCHOR
+improves zero-shot R2R-CE navigation success by 15.0%
+points over a matched-backbone tool-calling baseline and ele-
+vates mean partial-completion q-scores by 40.7% points over
+demonstration-trained RLC across five embodiment-adapted
+mobile manipulation tasks. Future work will distill lightweight
+local gate models to achieve sub-second verification latency,
+deploy ANCHOR on physical bimanual mobile hardware, and
+extend pre-commit visual auditing to articulated, contact-rich
+manipulation.
+REFERENCES
+[1] B. Zitkovich, T. Yu, S. Xu, P. Xu, T. Xiao, F. Xia, J. Wu, P. Wohlhart,
+S. Welker, A. Wahid, Q. Vuong, V. Vanhoucke, H. Tran, R. Soricut,
+A. Singh, J. Singh, P. Sermanet, P. R. Sanketi, G. Salazar, M. S.
+Ryoo, K. Reymann, K. Rao, K. Pertsch, I. Mordatch, H. Michalewski,
+Y. Lu, S. Levine, L. Lee, T.-W. E. Lee, I. Leal, Y. Kuang,
+D. Kalashnikov, R. Julian, N. J. Joshi, A. Irpan, B. Ichter, J. Hsu,
+A. Herzog, K. Hausman, K. Gopalakrishnan, C. Fu, P. Florence,
+C. Finn, K. A. Dubey, D. Driess, T. Ding, K. M. Choromanski,
+X. Chen, Y. Chebotar, J. Carbajal, N. Brown, A. Brohan, M. G.
+Arenas, and K. Han, “RT-2: Vision-language-action models transfer
+web knowledge to robotic control,” in Proceedings of the 7th
+Conference on Robot Learning, ser. Proceedings of Machine Learning
+Research, vol. 229.
+PMLR, 2023, pp. 2165–2183. [Online]. Available:
+https://proceedings.mlr.press/v229/zitkovich23a.html
+[2] M. J. Kim, K. Pertsch, S. Karamcheti, T. Xiao, A. Balakrishna,
+S. Nair, R. Rafailov, E. P. Foster, P. R. Sanketi, Q. Vuong, T. Kollar,
+B. Burchfiel, R. Tedrake, D. Sadigh, S. Levine, P. Liang, and
+C. Finn, “OpenVLA: An open-source vision-language-action model,” in
+Proceedings of the 8th Conference on Robot Learning, ser. Proceedings
+of Machine Learning Research, vol. 270. PMLR, 2025, pp. 2679–2713.
+[Online]. Available: https://proceedings.mlr.press/v270/kim25c.html
+[3] J. Wen, Y. Zhu, J. Li, M. Zhu, Z. Tang, K. Wu, Z. Xu, N. Liu, R. Cheng,
+C. Shen, Y. Peng, F. Feng, and J. Tang, “TinyVLA: Toward fast, data-
+efficient vision-language-action models for robotic manipulation,” IEEE
+Robotics and Automation Letters, vol. 10, no. 4, pp. 3988–3995, Apr.
+2025. [Online]. Available: https://doi.org/10.1109/LRA.2025.3544909
+[4] K.
+Black,
+N.
+Brown,
+J.
+Darpinian,
+K.
+Dhabalia,
+D.
+Driess,
+A.
+Esmail,
+M.
+R.
+Equi,
+C.
+Finn,
+N.
+Fusai,
+M.
+Y.
+Galliker,
+D. Ghosh, L. Groom, K. Hausman, B. Ichter, S. Jakubczak, T. Jones,
+L. Ke, D. LeBlanc, S. Levine, A. Li-Bell, M. Mothukuri, S. Nair,
+K. Pertsch, A. Z. Ren, L. X. Shi, L. Smith, J. T. Springenberg,
+K.
+Stachowicz,
+J.
+Tanner,
+Q.
+Vuong,
+H.
+Walke,
+A.
+Walling,
+H. Wang, L. Yu, and U. Zhilinsky, “π0.5: A Vision-Language-Action
+Model with Open-World Generalization,” in Proceedings of the 9th
+Conference on Robot Learning, ser. Proceedings of Machine Learning
+Research, vol. 305.
+PMLR, 2025, pp. 17–40. [Online]. Available:
+https://proceedings.mlr.press/v305/black25a.html
+[5] A.-C. Cheng, Y. Ji, Z. Yang, Z. Gongye, X. Zou, J. Kautz, E. Bıyık,
+H. Yin, S. Liu, and X. Wang, “NaVILA: Legged robot vision-language-
+action model for navigation,” in Proceedings of Robotics: Science
+and Systems, Los Angeles, CA, USA, Jun. 2025. [Online]. Available:
+https://www.roboticsproceedings.org/rss21/p018.html
+[6] M. Wei, C. Wan, X. Yu, T. Wang, Y. Yang, X. Mao, C. Zhu, W. Cai,
+H. Wang, Y. Chen, X. Liu, and J. Pang, “StreamVLN: Streaming
+vision-and-language
+navigation
+via
+SlowFast
+context
+modeling,”
+arXiv preprint arXiv:2507.05240, 2025. [Online]. Available: https:
+//arxiv.org/abs/2507.05240
+[7] M. Wei, C. Wan, J. Peng, X. Yu, Y. Yang, D. Feng, W. Cai,
+C. Zhu, T. Wang, J. Pang, and X. Liu, “Ground slow, move
+fast: A dual-system foundation model for generalizable vision-and-
+language navigation,” arXiv preprint arXiv:2512.08186, 2025. [Online].
+Available: https://arxiv.org/abs/2512.08186
+[8] C. Glossop, W. Chen, A. Bhorkar, D. Shah, and S. Levine, “CAST:
+Counterfactual labels improve instruction following in vision-language-
+action models,” IEEE Robot. Autom. Lett., vol. 11, no. 10, pp. 11 785–
+11 792, Oct. 2026.
+[9] X. Zhou, Y. Xu, G. Tie, Y. Chen, G. Zhang, D. Chu, P. Zhou, and L. Sun,
+“LIBERO-PRO: Towards robust and fair evaluation of vision-language-
+action models beyond memorization,” arXiv preprint arXiv:2510.03827,
+2025.
+[10] S. Fei, S. Wang, J. Shi, Z. Dai, J. Cai, P. Qian et al., “LIBERO-Plus:
+A progressive robustness benchmark for visual-language-action models,”
+in Proc. IEEE/CVF Conf. Comput. Vis. Pattern Recognit. (CVPR), 2026.
+[11] Y. Fan, S. Bai, X. Tong, P. Ding, Y. Zhu, H. Lu et al., “Long-VLA:
+Unleashing long-horizon capability of vision language action model for
+robot manipulation,” in Proc. Conf. Robot Learn. (CoRL), 2025, pp.
+2018–2037.
+[12] D. Qu, Q. Chen, S. Sun, Z. Li, Y.-W. Chao, X. Zeng et al., “Openpi
+comet: Competition solution for 2025 BEHAVIOR challenge,” arXiv
+preprint arXiv:2512.10071, 2025.
+[13] M. Ahn, A. Brohan, N. Brown, Y. Chebotar, O. Cortes, B. David et al.,
+“Do as I can, not as I say: Grounding language in robotic affordances,”
+in Proc. Conf. Robot Learn. (CoRL), 2022, pp. 287–318.
+[14] J. Liang, W. Huang, F. Xia, P. Xu, K. Hausman, B. Ichter, P. Florence,
+and A. Zeng, “Code as policies: Language model programs for embodied
+control,” in Proc. IEEE Int. Conf. Robot. Autom. (ICRA), 2023.
+[15] Y. Li, C. Li, H. Zheng, J. Cai, T. Qin, and M. Yang, “AgenticNav:
+Zero-shot vision-and-language navigation as a tool-calling harness,”
+arXiv preprint arXiv:2606.10577, 2026. [Online]. Available: https:
+//arxiv.org/abs/2606.10577
+[16] R. Shah, A. Yu, Y. Zhu, Y. Zhu, and R. Mart´ın-Mart´ın, “BUMBLE:
+Unifying reasoning and acting with vision-language models for building-
+wide mobile manipulation,” in Proc. IEEE Int. Conf. Robot. Autom.
+(ICRA), 2025.
+
+
+PREPRINT VERSION.
+9
+[17] R. Korekata, Q. Xie, Y. Bisk, and K. Sugiura, “Affordance RAG: Hier-
+archical multimodal retrieval with affordance-aware embodied memory
+for mobile manipulation,” IEEE Robot. Autom. Lett., vol. 10, 2025.
+[18] Gemini Robotics Team, “Gemini Robotics 1.5: Pushing the frontier
+of generalist robots with advanced embodied reasoning, thinking, and
+motion transfer,” arXiv preprint arXiv:2510.03342, 2025.
+[19] J. Yang, C. E. Jimenez, A. Wettig, K. Lieret, S. Yao, K. Narasimhan,
+and O. Press, “SWE-agent: Agent-computer interfaces enable automated
+software engineering,” in Proc. Adv. Neural Inf. Process. Syst. (NeurIPS),
+2024.
+[20] X. Lou, M. L´azaro-Gredilla, A. Dedieu, C. Wendelken, W. Lehrach, and
+K. P. Murphy, “AutoHarness: Improving LLM agents by automatically
+synthesizing a code harness,” arXiv preprint arXiv:2603.03329, 2026.
+[21] Z. Ravichandran, A. Robey, V. Kumar, G. J. Pappas, and H. Hassani,
+“Safety guardrails for LLM-enabled robots,” IEEE Robot. Autom. Lett.,
+2026, to appear; arXiv:2503.07885.
+[22] Q. Wang, T. Wang, C. Li, S. Ban, Y. Chen, Y. Ge, J. Qin, C. Li,
+and W. Zhu, “Towards the harness of embodied agents,” arXiv preprint
+arXiv:2608.11246, 2026.
+[23] Y. Chen, L. Che, Z. Huang, W. Fu, C. Wang, X. Cao et al., “Har-
+nessVLN: Unifying training-free embodied navigation through an agent
+harness,” arXiv preprint arXiv:2609.15195, 2026.
+[24] D. Song, J. Liang, A. Payandeh, A. H. Raj, X. Xiao, and D. Manocha,
+“VLM-Social-Nav: Socially aware robot navigation through scoring
+using vision-language models,” IEEE Robot. Autom. Lett., vol. 10, no. 1,
+pp. 508–515, Jan. 2025.
+[25] J. Bi, K. Y. Ma, C. Hao, M. Z. Shou, and H. Soh, “VLA-Touch: En-
+hancing vision-language-action models with dual-level tactile feedback,”
+IEEE Robot. Autom. Lett., vol. 11, no. 7, pp. 8487–8494, Jul. 2026.
+[26] Y. Chen, Z. Bai, Z. Cao, W. Zeng, K. Q. Lin, Y. Lin et al.,
+“Show-Harness: Just a VLM agent can play robots,” arXiv preprint
+arXiv:2609.10522, 2026.
+[27] B. Qu, W. Chen, and B. Zhang, “RoboHarness: A simple harness outper-
+forms VLA and world action models,” arXiv preprint arXiv:2610.14018,
+2026.
+[28] I. Larchenko, G. Zarin, and A. Karnatak, “Task adaptation of vision-
+language-action model: 1st place solution for the 2025 BEHAVIOR
+challenge,” arXiv preprint arXiv:2512.06951, 2025.
+[29] D. Buoso, L. Robinson, G. Averta, P. Torr, T. Franzmeyer, and
+D. D. Martini, “Select2Plan: Training-free ICL-based planning through
+VQA and memory retrieval,” IEEE Robotics and Automation Letters,
+vol. 10, no. 11, pp. 11 267–11 274, Nov. 2025. [Online]. Available:
+https://doi.org/10.1109/LRA.2025.3606790
+[30] W. Yuan, J. Duan, V. Blukis, W. Pumacay, R. Krishna, A. Murali,
+A. Mousavian, and D. Fox, “RoboPoint: A vision-language model for
+spatial affordance prediction in robotics,” in Proceedings of the 8th
+Conference on Robot Learning, ser. Proceedings of Machine Learning
+Research, vol. 270.
+PMLR, 2025, pp. 4005–4020. [Online]. Available:
+https://proceedings.mlr.press/v270/yuan25c.html
+[31] C. Clark, Y. Yang, J. S. Park, Z. Ma, J. Zhang, R. Tripathi et al.,
+“MolmoPoint: Better pointing for VLMs with grounding tokens,” arXiv
+preprint arXiv:2603.28069, 2026.
+[32] Y. Qiao et al., “Open-Nav: Exploring zero-shot vision-and-language
+navigation in continuous environment with open-source LLMs,” in 2025
+IEEE International Conference on Robotics and Automation (ICRA),
+2025.
+[33] X. Shi et al., “SmartWay: Enhanced waypoint prediction and backtrack-
+ing for zero-shot vision-and-language navigation,” in 2025 IEEE/RSJ
+International Conference on Intelligent Robots and Systems (IROS),
+2025.
+[34] K. Chen et al., “Constraint-aware zero-shot vision-language navigation
+in continuous environments,” IEEE Transactions on Pattern Analysis
+and Machine Intelligence, vol. 47, no. 11, pp. 10 441–10 456, 2025.
+[35] X. Wang, Y. Chen, L. Yuan, Y. Zhang, Y. Li, H. Peng, and H. Ji,
+“Executable code actions elicit better LLM agents,” in Proc. Int. Conf.
+Mach. Learn. (ICML), 2024.
+[36] D. Honerkamp, M. B¨uchner, F. Despinoy, T. Welschehold, and A. Val-
+ada, “Language-grounded dynamic scene graphs for interactive object
+search with mobile manipulation,” IEEE Robot. Autom. Lett., vol. 9,
+no. 10, pp. 8298–8305, 2024.
+[37] Z. Yan, S. Li, Z. Wang, L. Wu, H. Wang, J. Zhu, L. Chen, and
+J. Liu, “Dynamic open-vocabulary 3d scene graphs for long-term
+language-guided mobile manipulation,” IEEE Robotics and Automation
+Letters, vol. 10, no. 5, pp. 4252–4259, May 2025. [Online]. Available:
+https://doi.org/10.1109/LRA.2025.3547643
+[38] M. Zhang, Y. Du, C. Wu, J. Zhou, Z. Qi, J. Ma, and B. Zhou,
+“ApexNav: An adaptive exploration strategy for zero-shot object
+navigation with target-centric semantic fusion,” IEEE Robotics and
+Automation Letters, vol. 10, no. 11, pp. 11 530–11 537, Nov. 2025.
+[Online]. Available: https://doi.org/10.1109/LRA.2025.3606388
+[39] Z. Gong, R. Li, T. Hu, R. Qiu, L. Kong, L. Zhang, G. Zhao,
+Y. Ding, and J. Liang, “Stairway to success: An online floor-
+aware zero-shot object-goal navigation framework via LLM-driven
+coarse-to-fine exploration,” IEEE Robotics and Automation Letters,
+vol. 11, no. 3, pp. 2943–2950, Mar. 2026. [Online]. Available:
+https://doi.org/10.1109/LRA.2026.3655265
+[40] Z. Liu, A. Bahety, and S. Song, “REFLECT: Summarizing robot
+experiences for failure explanation and correction,” in Proc. Conf. Robot
+Learn. (CoRL), 2023, pp. 3468–3484.
+[41] Y. Guo, Y.-J. Wang, L. Zha, and J. Chen, “DoReMi: Grounding language
+model by detecting and recovering from plan-execution misalignment,”
+in Proc. IEEE/RSJ Int. Conf. Intell. Robots Syst. (IROS), 2024, pp.
+12 124–12 131.
+[42] J. Kwok, C. Agia, R. Sinha, M. Foutter, S. Li, I. Stoica, A. Mirhoseini,
+and M. Pavone, “RoboMonkey: Scaling test-time sampling and verifi-
+cation for vision-language-action models,” in Proc. Conf. Robot Learn.
+(CoRL), 2025, pp. 3200–3217.
+[43] E. Gat, “On three-layer architectures,” in Artificial Intelligence and
+Mobile Robots, D. Kortenkamp, R. P. Bonasso, and R. Murphy, Eds.
+AAAI Press/MIT Press, 1998, pp. 195–210.
+[44] M. Labb´e and F. Michaud, “RTAB-Map as an open-source lidar and
+visual simultaneous localization and mapping library for large-scale and
+long-term online operation,” J. Field Robot., vol. 36, no. 2, pp. 416–446,
+2019.
+[45] S. Macenski, F. Mart´ın, R. White, and J. Gin´es Clavero, “The Marathon
+2: A navigation system,” in Proc. IEEE/RSJ Int. Conf. Intell. Robots
+Syst. (IROS), 2020, pp. 2718–2725.
+[46] B. Sundaralingam, S. K. S. Hari, A. Fishman, C. Garrett, K. V.
+Wyk, V. Blukis, A. Millane, H. Oleynikova, A. Handa, F. Ramos,
+N. Ratliff, and D. Fox, “cuRobo: Parallelized collision-free robot motion
+generation,” in Proc. IEEE Int. Conf. Robot. Autom. (ICRA), 2023, pp.
+8112–8119.
+[47] J. Krantz, E. Wijmans, A. Majumdar, D. Batra, and S. Lee, “Beyond
+the nav-graph: Vision-and-language navigation in continuous environ-
+ments,” in Proceedings of the European Conference on Computer Vision
+(ECCV), 2020.
+[48] C. Li, R. Zhang, J. Wong, C. Gokmen, S. Srivastava, R. Mart´ın-Mart´ın
+et al., “BEHAVIOR-1K: A human-centered, embodied AI benchmark
+with 1,000 everyday activities and realistic simulation,” arXiv preprint
+arXiv:2403.09227, 2024.
+[49] Qwen Team, “Qwen3.8-27B,” Hugging Face model card, Aug. 2026,
+accessed: Nov. 16, 2026. [Online]. Available: https://huggingface.co/
+Qwen/Qwen3.8-27B
+[50] Gemma
+Team,
+“Gemma
+4
+technical
+report,”
+arXiv
+preprint
+arXiv:2607.02770, 2026.
+[51] Y. Hong, Z. Wang, Q. Wu, and S. Gould, “Bridging the gap be-
+tween learning in discrete and continuous environments for vision-and-
+language navigation,” in Proceedings of the IEEE/CVF Conference on
+Computer Vision and Pattern Recognition (CVPR), 2022.
+[52] D. An et al., “ETPNav: Evolving topological planning for vision-
+language navigation in continuous environments,” IEEE Transactions
+on Pattern Analysis and Machine Intelligence, vol. 47, no. 7, 2025.
+[53] ——, “BEVBert: Multimodal map pre-training for language-guided
+navigation,” in Proceedings of the IEEE/CVF International Conference
+on Computer Vision (ICCV), 2023.
+[54] W. Guo et al., “AwareVLN: Reasoning with self-awareness for vision-
+language navigation,” in Proceedings of the IEEE/CVF Conference on
+Computer Vision and Pattern Recognition (CVPR), 2026, pp. 4065–
+4075.
+[55] S. Wang et al., “LightNav-0: Eliciting VLM spatial intelligence for gen-
+eralist embodied navigation,” arXiv preprint arXiv:2608.30935, 2026.
+[56] G. Dai et al., “History to future: Evolving agent with experience and
+thought for zero-shot vision-and-language navigation,” in Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern Recognition
+(CVPR), 2026.
+[57] K. Li et al., “Bridging the 2D-3D gap: A hierarchical semantic-geometric
+map for vision language navigation,” in Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition (CVPR), 2026,
+pp. 15 243–15 252.
+[58] H. Ding et al., “LaViRA: Language-vision-robot actions translation
+for zero-shot vision language navigation in continuous environments,”
+in 2026 IEEE International Conference on Robotics and Automation
+(ICRA), 2026.
