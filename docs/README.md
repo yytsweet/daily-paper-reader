@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-03</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-04</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 19 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-03 19:00:31 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-04 19:38:44 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>2026-12-03 日报共筛选 19 篇论文（精读 7 篇、速读 12 篇），重点聚焦无人机视觉-语言-动作导航与 KV 缓存量化。最值得看的是两项同获 9.0 分的精读工作：AeroVLA+ 以极简端到端框架实现无人机机载部署，Local Affine Quantization 则从共享区间到预测误差优化 KV 缓存量化。普通读者可先读这两篇精读摘要，再按兴趣浏览 KitchenVLM、Sight 等速读论文。</p>
+<p>今日精读7篇、速读12篇共19篇，重点聚焦FP4量化与LLM量化综述。最值得看的是CHALICE的硬件合法代码与规模优化（9.0分），以及系统梳理量化全栈的大语言模型量化综述（9.0分）。普通读者可先读综述建立量化全局观，再对照CHALICE理解FP4落地细节。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -81,9 +81,9 @@
     <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="AeroVLA+: A Minimalist End-to-End Vision-Language-Action Framework for UAV Navigation with Onboard Deployment">AeroVLA+: A Minimalist End-to-End Vision-Language-Action Framework for UAV Navigation with Onboard Deployment</span></li><li><span class="dpr-home-dashboard-paper-title" title="Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error">Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error</span></li><li><span class="dpr-home-dashboard-paper-title" title="AeroChrono: A Geometry-Guided Temporal Vision-Language-Action Model for Fine-Grained UAV Flight">AeroChrono: A Geometry-Guided Temporal Vision-Language-Action Model for Fine-Grained UAV Flight</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="CHALICE: Hardware-Legal Code and Scale Optimization for FP4 Quantization">CHALICE: Hardware-Legal Code and Scale Optimization for FP4 Quantization</span></li><li><span class="dpr-home-dashboard-paper-title" title="A Survey of Large Language Model Quantization: Representation, Optimization, System, Evaluation, Application and Frontier">A Survey of Large Language Model Quantization: Representation, Optimization, System, Evaluation, Application and Frontier</span></li><li><span class="dpr-home-dashboard-paper-title" title="SageVLA-A2: Zero-Shot Instruction Following with Unified Autoregressive Reasoning">SageVLA-A2: Zero-Shot Instruction Following with Unified Autoregressive Reasoning</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>4</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>3</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">quantization <strong>4</strong></span><span class="dpr-home-dashboard-tag">vla-control <strong>3</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,9 +94,9 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="KitchenVLM: Vision-Language Corrections for Robotic Execution of Human Tasks">KitchenVLM: Vision-Language Corrections for Robotic Execution of Human Tasks</span></li><li><span class="dpr-home-dashboard-paper-title" title="Sight: Anchoring Execution Intent in Robotic Policies">Sight: Anchoring Execution Intent in Robotic Policies</span></li><li><span class="dpr-home-dashboard-paper-title" title="SimVLA 2.0: Instruction-Conditioned Control without Language Pretraining">SimVLA 2.0: Instruction-Conditioned Control without Language Pretraining</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Flow2Act: Learning to Act through Geometrically Grounded Motion Anticipation">Flow2Act: Learning to Act through Geometrically Grounded Motion Anticipation</span></li><li><span class="dpr-home-dashboard-paper-title" title="Pixel Code Policy: Discovering Simple Visuomotor Programs from Demonstrations">Pixel Code Policy: Discovering Simple Visuomotor Programs from Demonstrations</span></li><li><span class="dpr-home-dashboard-paper-title" title="Eq.Bot: Model-Agnostic Canonicalization for Equivariant Robotic Manipulation">Eq.Bot: Model-Agnostic Canonicalization for Equivariant Robotic Manipulation</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>12</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>11</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>1</strong></span></div>
 </section>
 </div>
 

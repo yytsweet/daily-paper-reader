@@ -1,0 +1,4067 @@
+BitState: Language Modeling with Binary Parameters and Discrete States
+Shiguang Wu 1 Quanming Yao 1
+Abstract
+How far can a language model be simplified?
+Low-bit language models reduce storage and com-
+putation but retain floating-point scaling or ap-
+proximations to continuous nonlinearities. De-
+parting from real-valued numerical representa-
+tions, we treat information bits directly as learned
+discrete features over finite discrete states. We
+introduce BitState, an autoregressive finite-state
+language model whose every learned parameter
+is strictly 1-bit, built from a binary token code-
+book, binary transition matrices, and finite dis-
+crete memory. This architecture processes se-
+quences in linear time, and its entire forward
+pass from token lookup to vocabulary scoring
+executes solely via bitwise logic and integer arith-
+metic, without floating-point operations or activa-
+tion functions. Although non-differentiable, Bit-
+State is trained end-to-end on the autoregressive
+objective via straight-through estimation (STE).
+Across matched storage budgets and datasets, Bit-
+State simultaneously achieves the lowest valida-
+tion loss and estimated arithmetic energy com-
+pared with existing baselines, establishing a clear
+Pareto frontier in predictive quality and compu-
+tation cost. Mechanistic analyses show that its
+binary codebook and gated discrete states learn
+structured lexical representations and selectively
+retain context in sparse state coordinates.
+1. Introduction
+The growing footprint and inference cost of language mod-
+els have become central obstacles to deployment (Pope et al.,
+2023). Quantization mitigates these costs by compressing
+weights to progressively fewer bits: post-training quantiza-
+tion (PTQ) methods quantize pretrained weights (Frantar
+et al., 2023; Lin et al., 2024), while quantization-aware train-
+ing (QAT) methods train directly with low-bit parameters,
+down to ternary or binary projections (Wang et al., 2023; Ma
+1Department of Electronic Engineering, Tsinghua University.
+Correspondence to: Quanming Yao <qyaoaa@tsinghua.edu.cn>.
+Preprint. December 2, 2026.
+(a) Numerical: encoding bits to numbers
+sign
+exp.
+frac.
+𝑥₁
+0 1 0 1
+𝑤₁
+1 0 1 1
+×
+𝑥₂
+0 0 1 1
+𝑤₂
+0 1 0 1
+×
+𝑥𝑑
+1 0 1 0
+𝑤𝑑
+0 0 1 1
+×
+⋯
+⋯
+Σ
+(b) Bit-Native: learning bits as features
+𝑥₁
+0
+𝑤₁
+1
+𝑥₂
+1
+𝑤₂
+1
+𝑥₃
+0
+𝑤₃
+0
+𝑥𝐻
+1
+𝑤𝐻
+1
+⋯
+⋯
+popcount
+Figure 1. Bits as numerical encodings vs. learned features:
+representation and arithmetic of ⟨x, w⟩. (a) In numerical models,
+information bits serve to encode numbers (sign, exponent, frac-
+tion), and interact through numerical arithmetic (×, Σ) involving
+alignment, scaling, carry propagation, normalization, and round-
+ing. (b) In bit-native models, information bits serve directly as
+learnable discrete features, and interact through bitwise logic and
+integer aggregation (popcount).
+et al., 2024). Even with low-bit weights, quantized models
+keep computation organized around real-valued vectors, re-
+lying on floating-point scale factors, continuous activations,
+and smooth nonlinearities, or approximating them via inte-
+ger lookup tables (Kim et al., 2021; Yu et al., 2022; Hu et al.,
+2024). As learned coefficients shrink toward individual bits,
+a natural question arises: should language representations
+and state transitions themselves be learned directly in a
+discrete domain?
+The purpose of a language representation is to preserve dis-
+tinctions between histories that matter for prediction. The
+irreducible requirement to distinguish N predictive states
+is at least ⌈log2 N⌉bits (Shannon, 1948), while relying on
+floating-point systems to approximate real-valued arithmetic
+is not prescribed by this requirement. With the bit as the
+basic information unit of digital computers, binary features
+and coefficients provide a natural starting point for learn-
+ing token representations and state transitions directly in a
+discrete domain (Figure 1).
+This perspective leads directly to a classical formulation, the
+finite-state automaton (FSA) (Mealy, 1955; Rabin & Scott,
+1959). In language modeling, each incoming token triggers
+1
+arXiv:2612.01664v1  [cs.LG]  1 Dec 2026
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+a transition, and the resulting state determines the next-token
+distribution, collapsing contexts with identical continuation
+distributions to the same state (Shalizi & Crutchfield, 2001;
+Allauzen et al., 2003; Pasti et al., 2024). Parameterizing
+FSA transitions with a recurrent network (Cleeremans et al.,
+1989; Zeng et al., 1994; Svete & Cotterell, 2023) avoids enu-
+merating an exponential state table and processes a length-T
+sequence in O(T) work with O(1) memory. This makes
+the model very efficient in sequential processing complexity.
+Realizing such an automaton purely with 1-bit parameters,
+however, requires designs suitable for discrete weights and
+arithmetic, bounded yet selective state updates, and end-to-
+end optimization through hard discrete operators.
+We introduce BitState, a finite-state language model im-
+plemented as a discrete recurrent network in which every
+learned parameter, including the shared token and decoding
+codebook, transition matrices, and initial states, is strictly
+1-bit. Central to BitState is decoupling parameter precision
+from state resolution: strictly 1-bit coefficients specify a
+compact transition program and free bit budget for wide bi-
+nary features, while bounded multi-level discrete states with
+selective gates provide enough dynamic range to retain and
+update context. State transitions and tied vocabulary scoring
+execute exclusively via bitwise logic, population counts,
+and bounded integer arithmetic without floating-point op-
+erations or activation functions, while a softmax decoder
+supplies only the training objective and sampling proba-
+bilities. Trained end-to-end on TinyStories and WikiText-
+103 via straight-through estimation (STE) (Bengio et al.,
+2013), BitState outperforms full-precision, PTQ, and QAT
+baselines across different architectures and matched storage
+budgets at substantially lower estimated arithmetic cost. For
+example, at a matched 128-Mbit budget, BitState lowers
+validation NLL by 0.14–0.24 nats over BitNet b1.58 and
+by 0.18–0.30 nats over a full-precision Transformer while
+requiring 2.7× and 9.3× less estimated arithmetic energy,
+respectively. Controlled ablations isolate the roles of 1-bit
+weight allocation, discrete state resolution, and gating, and
+mechanistic analyses reveal semantic structure in the binary
+codebook and sparse gate-protected factual memory.
+Our primary contributions are:
+• Purely discrete formulation. We formulate autoregres-
+sive language modeling with strictly 1-bit parameters and
+bounded multi-level discrete states, eliminating floating-
+point scaling and continuous activations during inference.
+• Multi-level discrete gated recurrence. We design a
+reset-after discrete gated transition with exact keep/write
+endpoints over multi-level discrete states, whose uniform
+integer realization enables exact floating-point-free execu-
+tion while remaining monotone and directly trainable end
+to end via STE.
+• Empirical and mechanistic validation. BitState estab-
+lishes a strong quality–cost Pareto frontier across matched
+budgets, supported by controlled ablations and mechanis-
+tic evidence of sparse discrete state retention.
+2. Related Work
+Efficient Sequence Architectures.
+To avoid the quadratic
+cost of standard Transformers (Vaswani et al., 2017), sparse
+attention (Zaheer et al., 2020) and FlashAttention (Dao et al.,
+2022) reduce token interactions or memory I/O, while linear
+attention (Katharopoulos et al., 2020) and state-space mod-
+els such as Mamba through Mamba-3 (Gu & Dao, 2024;
+Dao & Gu, 2024; Lahoti et al., 2026) achieve linear-time
+modeling via structured recurrences. Classical and modern
+RNNs, including LSTMs, GRUs (Hochreiter & Schmidhu-
+ber, 1997; Cho et al., 2014), RWKV (Peng et al., 2023),
+xLSTM (Beck et al., 2025), TTT (Sun et al., 2025), and sim-
+plified variants such as minLSTM and minGRU (Feng et al.,
+2024), similarly process length-T sequences in O(T) work
+with O(1) memory per token. Unlike BitState, however,
+these architectures all operate over floating-point parame-
+ters and continuous hidden states.
+Low-Bit Language Models.
+Post-training quantization
+methods such as GPTQ, AWQ, and QuIP# (Frantar et al.,
+2023; Lin et al., 2024; Tseng et al., 2024), alongside
+quantization-aware training (Jacob et al., 2018; Liu et al.,
+2018a) and ternary/binary models such as BitNet and BitNet
+b1.58 (Wang et al., 2023; Ma et al., 2024), shrink weight
+footprints significantly. To further reduce arithmetic cost,
+I-BERT (Kim et al., 2021), NN-LUT (Yu et al., 2022), and
+I-LLM (Hu et al., 2024) approximate continuous nonlineari-
+ties with integer operations or lookup tables, while MatMul-
+free LM (Zhu et al., 2024) pairs ternary weights with gated
+recurrence. Because these approaches remain rooted in
+numerical representations, they still require either dequan-
+tization into floating point or numerical approximations to
+smooth functions, which BitState avoids altogether.
+Finite-State Automata and Discrete Recurrent Networks.
+Automata theory formalizes sequential computation via fi-
+nite states and input-driven transitions (Mealy, 1955; Rabin
+& Scott, 1959), and its link to RNNs has long been stud-
+ied from grammatical inference (Cleeremans et al., 1989;
+Zeng et al., 1994) to minimal automaton learning (Aich-
+ernig et al., 2024) and state extraction (Koul et al., 2019). In
+language modeling, Svete & Cotterell (2023) and Svete
+et al. (2024) analyze RNNs through probabilistic finite-
+state automata and precision lower bounds, while RDDLGN
+(B¨uhrer et al., 2025) extends differentiable Boolean logic
+gates to sequences. Yet practical large-vocabulary autore-
+gressive LMs built explicitly as discrete FSAs with 1-bit
+parameters remain largely unexplored.
+2
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+Binary Neural Networks.
+Early binary networks estab-
+lished straight-through training with latent real weights
+(Courbariaux et al., 2015; Hubara et al., 2016) and XNOR–
+popcount convolutions (Rastegari et al., 2016), followed by
+real-valued shortcuts, learned shifts, and specialized opti-
+mizers (Liu et al., 2018b; 2020; Helwegen et al., 2019). In
+language tasks, Liu et al. (2018a) binarize LSTM weights
+while retaining continuous scales and biases, and BiBERT
+(Qin et al., 2022) binarizes BERT weights and activations
+but keeps floating-point scales as well as full-precision em-
+beddings and classifiers, while Binary Normalized networks
+(Cabral et al., 2025) apply 0/1 thresholding to transformer
+weights and embeddings but retain continuous activations
+and attention. By contrast, BitState learns a purely 1-bit
+autoregressive language model, including the tied codebook
+and readout, over discrete states without learned scales.
+3. Method: BitState
+3.1. Finite-State Language Model Formulation
+Following the automata characterization of statistical and
+recurrent language models (Allauzen et al., 2003; Svete &
+Cotterell, 2023; Svete et al., 2024), let V = {1, . . . , V }
+be a finite vocabulary and u1:T ∈VT a token sequence.
+A finite-state language model is a deterministic machine
+A = ⟨V, H, h0, δ, λ⟩with finite state space H, initial state
+h0 ∈H, transition δ : H × V →H, and state-to-logit
+readout λ : H →RV . Reading ut updates the state and
+scores the next token:
+ht = δ(ht−1, ut),
+st = λ(ht).
+(1)
+A fixed decoder D : RV →∆(V) maps scores st−1 to next-
+token probabilities, defining the autoregressive distribution
+pA(u1:T ) =
+YT
+t=1 D(λ(ht−1))ut .
+(2)
+Equivalently, any two prefixes reaching the same state
+induce identical continuation distributions, allowing un-
+bounded sequence lengths to be processed within a fixed
+state space.
+Learning a finite-state language model with strictly 1-bit
+parameters poses three challenges.
+• How can a fixed parameter budget support a wide state
+representation?
+• How can a finite discrete recurrence retain and selec-
+tively update context?
+• How can binary parameters be optimized end to end
+through hard discrete transitions?
+3.2. State Capacity with 1-Bit Parameters
+BitState (Figure 2) decouples parameter precision from state
+resolution. One-bit parameters allow a wider state under
+a fixed parameter budget, while the state range Q indepen-
+dently sets the number of levels per coordinate. A state is a
+width-H vector over a bounded multi-level discrete alphabet
+S = {−Q, . . . , Q} ⊂Z (Q ≥1), giving (2Q + 1)H nom-
+inal states in H = SH. Each state occupies bH persistent
+bits, where b = ⌈log2(2Q + 1)⌉. For a single layer, the
+shared binary token codebook E, binary initial state h0, and
+six binary transition matrices form the parameter set
+θ = {E, h0} ∪{Wxq, Whq : q ∈{z, r, n}},
+(3)
+where E
+∈
+{−1, +1}V ×H, h0
+∈
+{−1, +1}H, and
+Wxq, Whq ∈{−1, +1}H×H. Token ut retrieves xt =
+E[ut], and the same codebook provides the tied readout
+λθ(h) = hE⊤, removing separate input and output tables.
+An L-layer model shares E across layers and assigns each
+layer six transition matrices and a binary initial state, storing
+Pbits = V H + L(6H2 + H)
+(4)
+learned parameter bits, whereas p-bit parameters require
+p times as many bits. Under a fixed storage budget B, 1-
+bit parameters therefore unlock roughly p× width when
+the codebook dominates and √p× width when transition
+matrices dominate (Section A.1). Increasing H expands
+transition capacity and readout rank (Yang et al., 2018).
+Independently of Pbits, raising Q adds no parameter storage
+and increases state bit-width and bit-plane arithmetic only
+logarithmically in Q (b = ⌈log2(2Q+1)⌉), while expanding
+per-coordinate resolution from binary values to 2Q + 1
+levels. Because width-H binary inner products fluctuate
+at scale Θ(
+√
+H), choosing Q on the order of a few
+√
+H
+(e.g., Q = 127, fitting in a signed byte across our tested
+widths) provides sufficient dynamic range to resolve binary
+projections and graded state updates before diminishing
+returns set in. Section 4.3 evaluates both parameter precision
+and state resolution.
+3.3. Discrete Gating for Selective State Updates
+To retain and selectively update context, BitState uses
+a GRU-inspired reset-after recurrence (Cho et al., 2014)
+driven by multi-level discrete reset and update gates. The
+reset gate modulates how prior memory contributes to a
+new candidate, while the update gate can preserve a state
+coordinate exactly, replace it with the candidate, or perform
+a graded discrete update between the two.
+Let R denote nearest-integer rounding (with a fixed tie
+convention) and ⊙elementwise multiplication. Using a
+discrete gate map GQ : Z →{0, . . . , Q}, candidate map
+CQ : Z →S, and state-update map UQ : R →S, the
+3
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+tied
+L layers
+Token 𝑢𝑡 ∈ 𝒱
+Binary codebook 𝐸
+1-bit: {−1, +1}V×H
+𝑥𝑡
+BitState cell
+BitState cell
+Readout 𝐸⊤
+𝑠𝑡 = ℎ𝑡 𝐸⊤
+Logits 𝑠𝑡 ∈ ℤ𝑉
+BitState cell
+Multi-level discrete state/ops 𝒮𝐻= {−𝑄, … , 𝑄}
+Updated state ℎ𝑡∈𝒮𝐻
+𝑧𝑡 ⊙ℎ𝑡-1 + (𝑄−𝑧𝑡) ⊙𝑛𝑡
+Q
+ℎ𝑡-1
+State
+ℎ𝑡-1 ∈ 𝒮𝐻
+Layer input 𝑥𝑡or ℎ𝑡 (previous BitState cell output )
+𝑥𝑡𝑊𝑥𝑧+ ℎ𝑡-1𝑊ℎ𝑧
+𝑥𝑡𝑊𝑥𝑟+ ℎ𝑡-1𝑊ℎ𝑟
+ℎ𝑡-1𝑊ℎ𝑛
+𝑥𝑡𝑊𝑥𝑛
+Gate map 𝒢𝑄
+𝑧𝑡 ∈𝒮𝐻
+Gate map 𝒢𝑄
+⊙
+𝑟𝑡
+𝑅(·/𝑄)
++
+Candidate map 𝒞𝑄
+𝑛𝑡 ∈ 𝒮𝐻
+State-update map 𝒰𝑄
+ℎ𝑡
+Binary params {−1, +1}
+Figure 2. Architecture of BitState. All learnable parameters are strictly in 1-bit. The feeding-forward process does not involve
+floating-point operations.
+transition ht = δθ(ht−1, ut) updates the state via
+qt = GQ(xtWxq + ht−1Whq) ,
+q ∈{z, r},
+(5)
+nt = CQ(xtWxn + R(rt ⊙(ht−1Whn)/Q)) ,
+(6)
+ht = UQ((zt ⊙ht−1 + (Q −zt) ⊙nt)/Q) ,
+(7)
+followed by the tied readout st = htE⊤. These elemen-
+twise discrete maps are defined for fixed positive rational
+constants Bg (gate range) and S (candidate step) as
+GQ(a) = clip[0,Q](R(a + Bg)Q/2Bg) ,
+(8)
+CQ(a) = clip[−Q,Q]
+ R(a/S)
+
+,
+UQ(a) = clip[−Q,Q]
+ R(a)
+
+.
+(9)
+Here, integer arithmetic and clipped rounding simply pro-
+vide a convenient realization of uniformly spaced discrete
+maps over S, rather than numerical approximations to con-
+tinuous functions. While an unordered symbolic alphabet
+could in principle encode an equivalent discrete transition,
+this uniform integer ordering both executes exactly with-
+out lookup tables and renders each discrete map monotone,
+making end-to-end optimization with smooth surrogate gra-
+dients straightforward (Section 3.4).
+This transition provides three key properties:
+1. Exact endpoints and closure. Since UQ(s) = s on S,
+zt,j = Q preserves ht−1,j bit-for-bit, zt,j = 0 writes
+nt,j, and ht ∈SH (Section B.1).
+2. Decoupled retention. Applying rt after ht−1Whn sepa-
+rates memory retention from candidate formation with-
+out reconstructing kept coordinates.
+3. Bitwise–integer O(T) execution.
+Binary inputs use
+XNOR–popcount, multi-level states use signed accumu-
+lation or b bit planes, and rational scalings use exact
+integer arithmetic with O(1) memory (Section A).
+Multi-layer models feed each layer’s discrete state directly
+as the next layer’s input.
+3.4. End-to-End Training via Straight-Through
+Estimation
+BitState executes the inference transition exactly on every
+training forward pass and uses straight-through estimation
+to propagate surrogate gradients on the backward pass.
+At each step, st = htE⊤∈ZV enters a fixed-temperature
+softmax (TLM > 0),
+pθ(· | u≤t) = softmax
+ htE⊤/TLM
+
+,
+(10)
+to minimize cross-entropy L = −P
+t log pθ(ut+1 | u≤t).
+Softmax normalization is used solely for the training loss
+and sampling; the entire recurrence and greedy decoding
+remain strictly integer-valued.
+For each discrete operator q with smooth surrogate eq, we
+apply a straight-through estimator (STE) (Bengio et al.,
+2013) using the stop-gradient operator sg:
+bq(a) = eq(a) + sg(q(a) −eq(a)) ,
+(11)
+so bq(a) = q(a) forward and ∂bq(a)/∂a = ∂eq(a)/∂a back-
+ward. Each binary parameter tensor (including E and h0)
+is backed by a real-valued latent parameter tensor P with
+q(P) = sign(P), while each discrete operator (binarization,
+discrete gates and candidates, and rounding) is paired with
+a smooth monotone surrogate eq such as sigmoid, tanh, or
+identity (Section C). During backpropagation through time,
+these surrogate derivatives enter the gate–state products and
+the recurrent chain rule (Section B). After training, the latent
+parameters are discarded and only sign(P) is retained.
+4. Experiments
+We evaluate BitState’s predictive quality per stored bit, arith-
+metic cost, architectural ablations, and internal finite-state
+mechanisms. Code is provided at https://github.c
+om/ovo67/BitState_Code.
+4
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+4.1. Experimental Setup
+Datasets.
+We train all models from scratch on TinyStories
+(Eldan & Li, 2023) and WikiText-103 (Merity et al., 2017),
+using the same dataset-specific tokenizer and token stream
+across BitState and all baselines (Section C).
+Baselines.
+All baselines, including PTQ source models,
+are trained from scratch under the same protocol and fall
+into three groups:
+• Full-precision (FP32): a causal Transformer (Radford
+et al., 2019) (GELU, LayerNorm, learned positions, tied
+embeddings, no dropout), a two-layer GRU (Cho et al.,
+2014), a two-layer matrix-state SSM (Katharopoulos et al.,
+2020; Yang et al., 2024), and Mamba-3 SISO (Lahoti et al.,
+2026) (exponential-trapezoidal updates, input-dependent
+rotations, gated MLP, tied embeddings).
+• Quantization-aware training (QAT): BitNet 1-bit
+(Wang et al., 2023) and BitNet b1.58 (Ma et al., 2024)
+(RoPE, RMSNorm, SwiGLU, 8-bit activations, FP em-
+beddings/heads), MatMul-free LM (Zhu et al., 2024)
+(HGRNBit MLGRU, SwiGLU, ternary projections/head
+at 2 bits/weight, 8-bit activations), and Binary Normalized
+LM (Cabral et al., 2025) (1-bit 0/1 mean-threshold STE
+transformer with 128 learned positions and a two-layer
+decoding MLP).
+• Post-training quantization (PTQ): 16-, 8-, and 4-bit
+weight-only quantization (Nagel et al., 2021) applied with-
+out further optimization to separately sized FP32 Trans-
+former source models (FP16 cast for 16-bit; symmetric
+group-128 weights with FP16 scales for 8-/4-bit).
+Budgets and evaluation.
+Models train and evaluate on
+128-token windows using full-stream validation NLL (nats
+per target), supplemented by length-1,024 extrapolation
+(Sections 4.2 and E). Comparisons span three axes: pa-
+rameter storage (total stored bits including embeddings
+and scales, counting tied weights once, with widths and
+depths sized to 8/32/128 Mbit), training targets (cumulative
+next-token targets including repeats: 2/8/32M paired with
+8/32/128 Mbit, plus a 32-Mbit sweep over 8/20/40M), and
+inference arithmetic cost (unified 7 nm full-forward energy
+(Horowitz, 2014; Zhang et al., 2022) over 128 tokens in-
+cluding norms, gating, activations, and online quantization,
+excluding memory traffic). Protocols and unified energy
+rules appear in Section C.
+4.2. Main Results
+Predictive quality per stored bit.
+BitState achieves the
+lowest validation NLL across every storage budget on both
+TinyStories and WikiText-103 (Table 1), outperforming
+MatMul-free LM (0.08–0.11 nats at 128 Mbit; 0.28–0.80 at
+8–32 Mbit), Mamba-3 SISO (0.10–0.26 nats at 128 Mbit;
+Table 1. BitState achieves the lowest validation NLL across all
+matched storage and training budgets. Column headers denote
+parameter storage (Mbit) / training targets (M tokens).
+TinyStories
+WikiText-103
+Model
+8/2 32/8 128/32
+8/2 32/8 128/32
+BitState
+2.65 2.12
+1.77 4.48 3.83
+3.35
+BitNet 1-bit
+3.81 2.54
+2.09 5.66 4.29
+3.64
+BitNet b1.58
+3.62 2.45
+1.91 5.59 4.25
+3.59
+MatMul-free LM
+3.32 2.41
+1.85 5.28 4.12
+3.47
+Binary Norm. LM 4.08 2.92
+2.06 5.89 4.85
+3.95
+Transformer
+3.41 2.45
+1.95 5.24 4.35
+3.65
+GRU
+4.18 2.73
+2.16 5.82 4.55
+3.87
+SSM
+3.38 2.54
+2.17 5.27 4.28
+3.87
+Mamba-3 SISO
+3.23 2.34
+1.87 5.12 4.20
+3.61
+PTQ 16-bit
+3.16 2.33
+1.87 5.07 4.20
+3.56
+PTQ 8-bit
+2.97 2.28
+1.86 5.13 4.26
+3.71
+PTQ 4-bit
+3.53 2.35
+2.28 5.48 4.67
+4.50
+0.22–0.64 at 8–32 Mbit), BitNet b1.58 (0.14–0.24 nats at
+128 Mbit), Binary Normalized LM, and all FP32 and PTQ
+baselines.
+Predictive quality versus arithmetic cost.
+BitState also
+dominates the quality–energy Pareto frontier across all bud-
+gets (Figure 3a), reaching strictly lower NLL than MatMul-
+free LM, BitNet b1.58, Mamba-3 SISO, and Binary Nor-
+malized LM with 1.7×, 2.6–2.9×, 11×, and 30–34× less
+full-forward energy, while remaining strictly floating-point-
+free (0% vs. 64–100% for baselines).
+Training budget at fixed storage.
+Scaling training tar-
+gets from 8M to 40M at a fixed 32 Mbit improves every
+architecture along nearly parallel trajectories, and BitState
+maintains a clear, consistent lead over all recurrent, SSM,
+Transformer, and QAT baselines throughout the sweep (Fig-
+ure 3b). Because this relative advantage and ordering remain
+stable across training budgets, we use a single fixed target-to-
+storage ratio (0.25M targets per Mbit) across our remaining
+scaling and ablation experiments.
+Context-length extrapolation.
+Although trained only on
+128-token windows, BitState extrapolates smoothly to 1,024
+tokens with flat validation loss on both datasets (Figure 3c),
+matching the length stability of full-precision recurrences,
+Mamba-3 SISO, and MatMul-free LM at substantially lower
+NLL while RoPE Transformers and BitNet b1.58 degrade
+sharply beyond p = 127. Bounded discrete memory thus
+prevents state drift without positional rescaling.
+4.3. Ablation Studies
+We ablate three core axes of BitState at 32 Mbit / 8M targets
+(Section F): parameter bit-width, state (activation) bit-width,
+and gating structure.
+Parameter bit-width.
+Varying transition-weight bit-
+width under a fixed 32-Mbit cap, 1-bit weights outperform
+5
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+10
+100
+1,000
+Estimated arithmetic energy (µJ / 128 tokens)
+2.0
+2.5
+3.0
+3.5
+4.0
+Validation NLL
+TinyStories
+10
+100
+1,000
+Estimated arithmetic energy (µJ / 128 tokens)
+3.5
+4.0
+4.5
+5.0
+5.5
+6.0
+WikiText-103
+8
+20
+40
+Targets (M)
+2.00
+2.25
+2.50
+2.75
+3.00
+Validation NLL
+TinyStories
+8
+20
+40
+Targets (M)
+3.5
+4.0
+4.5
+WikiText-103
+127
+512
+1024
+Prefix p
+2.0
+2.5
+3.0
+3.5
+4.0
+Validation NLL
+TinyStories
+127
+512
+1024
+Prefix p
+4
+5
+6
+WikiText-103
+(a) Quality–energy trade-off
+(b) Training-data scaling
+(c) Context-length extrapolation
+BitState (ours)
+Mamba-3 SISO
+PTQ 8-bit
+BitNet b1.58
+Transformer
+PTQ 4-bit
+BitNet 1-bit
+GRU
+RoPE Transf. (FP32)
+MatMul-free LM
+SSM
+RoPE Transf. (FP16)
+Binary Norm. LM
+PTQ 16-bit
+Figure 3. BitState achieves a superior quality–energy trade-off and stable context-length extrapolation. (a) Validation NLL versus
+estimated arithmetic energy across three storage budgets. (b) NLL versus training targets at a fixed 32-Mbit budget. (c) NLL remains
+stable beyond the training context length (shaded), up to 1,024 tokens.
+ternary, 2-bit, and 3-bit projections on both datasets by un-
+locking the widest hidden state (Table 2). Holding width
+fixed at H = 1440 explains why: raising weight precision
+to ternary or 4-bit lowers NLL by under 0.04 nats while
+inflating storage by 1.8–3.3× (Sections F.4 and F.7). Spend-
+ing parameter bits on width rather than multi-bit weights
+thus yields a strictly higher return per bit.
+State and activation bit-width.
+Unlike weights, hidden
+states act as both memory and activations for projections
+and readout, directly setting forward arithmetic cost. With
+1-bit weights fixed (H = 1440), expanding states from 1-
+Table 2. Width is more valuable than weight precision under a
+fixed storage budget. Binary projections achieve the lowest NLL
+at matched storage, while higher precision yields only marginal
+gains at matched width. All variants use 8-bit discrete states and
+hard gates.
+Weight precision
+Width H
+Storage
+TS
+WT
+Matched storage (32 Mbit)
+1-bit (BitState)
+1440
+1.0×
+2.127
+3.828
+Ternary
+1170 / 1167
+1.0×
+2.154
+3.866
+2-bit
+1056
+1.0×
+2.175
+3.894
+3-bit
+877 / 875
+1.0×
+2.236
+3.996
+Matched width (H = 1440)
+1-bit (BitState)
+1440
+1.0×
+2.127
+3.828
+Ternary
+1440
+1.8×
+2.103
+3.800
+4-bit
+1440
+3.3×
+2.092
+3.789
+bit Boolean or 2-bit (Q = 1) to 8-bit multi-level discrete
+states (Q = 127) cuts NLL by 0.36–0.39 nats (Figure 4a,b).
+Beyond 8 bits, discrete-state gains saturate: 10-bit states
+(Q = 511) improve NLL by < 0.01 nats for 22% more
+energy. Switching to continuous FP32 states, along with
+continuous activations and gates, yields a further 0.066-nat
+reduction, but reintroduces floating-point arithmetic and be-
+comes significantly less efficient, incurring a 49.8× energy
+jump (Figure 4c), a 48–51× penalty across 8-, 32-, and 128-
+Mbit budgets (Section F.3). Eight-bit multi-level discrete
+states thus offer a far better accuracy–efficiency trade-off
+while executing purely in byte-level integer arithmetic.
+Gating structure.
+We separate gate discretization from
+gate necessity (Table 3). Replacing discrete gates with con-
+tinuous sigmoids leaves NLL nearly unchanged (−0.005
+TS, +0.012 WT) while raising arithmetic energy 1.8×
+(25.7 →46.5 µJ), confirming that discrete gates suffice
+without floating-point nonlinearities. Conversely, both gates
+are essential: removing the update gate zt raises NLL by
+0.26–0.33 nats, and reinvesting the freed budget into width
+(H = 1720/1712) still degrades NLL by 0.24–0.34 nats.
+Similarly, removing the reset gate rt at matched storage
+degrades NLL by 0.08–0.13 nats (Section F.6). Width thus
+cannot replace explicit keep/write retention and candidate
+modulation.
+6
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+1b
+2b
+4b
+8b
+10b FP32
+2.0
+2.2
+2.4
+2.6
+Validation NLL
+2.49
+2.13
+2.06
+(a) TinyStories
+1b
+2b
+4b
+8b
+10b FP32
+3.7
+3.9
+4.1
+4.3
+4.22
+3.83
+3.76
+(b) WikiText-103
+1,150
+1,300
+1,279
+(c) Forward arithmetic energy (µJ)
+49.8× vs. Q=127
+Bool
+(1-bit)
+Q=1
+(2-bit)
+Q=7
+(4-bit)
+Q=127
+(8-bit)
+Q=511
+(10-bit)
+FP32
+(cont.)
+0
+10
+20
+30
+3.6
+8.5
+14.2
+25.7
+31.4
+Selected
+Energy (µJ)
+Figure 4. Eight-bit discrete states offer a favorable quality–
+energy trade-off. (a–b) Validation NLL improves with state res-
+olution and saturates beyond 8 bits. (c) Continuous FP32 states
+and gates yield only marginal further gains at substantially higher
+arithmetic cost. All variants use 1-bit weights at H = 1440.
+Table 3. Discrete gates suffice, but selective gating is essential.
+Continuous gates offer no consistent improvement, whereas re-
+moving either gate degrades predictive quality even when the freed
+storage is reinvested in width. ∆NLL is measured relative to the
+corresponding full-cell baseline.
+Gating variant
+Width H
+TS
+WT
+Discrete gates (BitState, ref.)
+1440
+2.127
+3.828
+Gate discretization
+Continuous sigmoid gates
+1440
+−0.005 +0.012
+Gate removal
+Without update gate
+1440
++0.328 +0.258
+Without update gate (widened) 1720 / 1712
++0.338 +0.239
+Without reset gate (widened)
+1720 / 1712
++0.084 +0.129
+4.4. Mechanistic Analysis
+We probe our largest TinyStories model (128 Mbit) from
+its static 1-bit codebook to sentence-level state composition,
+distractor retention, and causal interventions (Section G).
+Lexical structure in the binary codebook.
+Even with
+bare sign bits and no learned scales, end-to-end training
+organizes E into clear semantic blocks (Figure 5). Normal-
+ized Hamming distance increases monotonically from near-
+synonyms (0.381) and antonyms (0.420) to same-category
+(0.438) and cross-category pairs (0.487), well below the
+0.500 random baseline (Section G.2).
+Compositional prefix states.
+To test whether discrete
+states encode sentence structure rather than merely pool-
+ing token codes, we compare anchor sentences (e.g.,
+“Sara gave her friend a gift.”) against a syn-
+onym rewrite (“...a present.”), a single changed fact
+(“...a kiss.”), a high-overlap hard negative using nega-
+tion or role reversal (“Sara got a gift from her
+big
+large
+huge
+small
+little
+hot
+cold
+cool
+fast
+quick
+slow
+red
+blue
+green
+black
+white
+walk
+run
+jump
+movesit
+stand
+house
+home
+room
+school
+park
+store
+ball
+doll
+book
+game
+dog
+cat
+pet
+big
+large
+huge
+small
+little
+hot
+cold
+cool
+fast
+quick
+slow
+red
+blue
+green
+black
+white
+walk
+run
+jump
+move
+sit
+stand
+house
+home
+room
+school
+park
+store
+ball
+doll
+book
+game
+dog
+cat
+pet
+Binary codebook cosine by lexical group
+0.0
+0.1
+0.2
+0.3
+Cosine
+Figure 5. Semantic structure emerges in the 1-bit codebook.
+Pairwise cosine similarities reveal distinct lexical clusters despite
+the absence of learned scaling factors or continuous embeddings.
+friend.”), and an unrelated sentence, measuring layer-
+averaged normalized L1 state distance and next-token JS
+divergence before and after the period (Table 4 and Sec-
+tion G.3). State distance increases monotonically across
+perturbations; notably, hard negatives share nearly all words
+with the anchor yet separate farther in state space than
+changed facts (3.37 vs. 2.98×10−3) while driving sharp
+pre-period prediction divergence (0.241 vs. 0.042 nats).
+Table 4. Discrete states distinguish semantic changes beyond
+lexical overlap. High-overlap hard negatives induce larger state
+changes than synonym rewrites or single-fact changes. Entries
+report mean normalized L1 state distance (×103) and next-token
+JS divergence (nats) from anchor sentences, before and after the
+sentence-final period.
+Before period
+After period
+Perturbation
+L1×103
+JS
+L1×103
+JS
+Synonym
+2.55
+0.034
+1.81
+0.021
+Changed fact
+2.98
+0.042
+2.00
+0.024
+Hard negative
+3.37
+0.241
+2.56
+0.026
+Unrelated
+5.98
+0.204
+4.28
+0.320
+Selective contraction and dormant retention.
+To probe
+long-range memory, we construct held-out counterfactual
+triplets (A, B, C) pairing an anchor (A: “Anna had a
+new ball.”)
+with a paraphrase (B: “Anna got a
+new ball.”) and a changed fact (C: “Anna had a
+new doll.”), followed by neutral distractor sentences
+(e.g., “It was a sunny day...”) and a recall query
+(“Then Anna picked up the new”; Section G.4).
+Across distractors, the recurrence exhibits finite-state pre-
+dictive equivalence (Figure 6a,b): paraphrased histories
+(A/B) contract to 38.3% of their post-prefix state distance,
+whereas changed-fact histories (A/C) retain 63.0%. This
+preserved fact remains prediction-dormant during neutral
+distractors and surfaces only at the recall query (0.563 vs.
+0.004 nats JS divergence). Coordinate traces (Figure 11) re-
+veal the gating mechanism: fact-sensitive coordinates open
+7
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+1.0
+1.75
+2.5
+State L1 (×103)
+D1
+D2
+D3
+Recall query
+(a) Dormant retention across distractors
+Same fact (rephrased)
+Changed fact
+0
+5
+10
+15
+20
+25
+30
+Shared BPE tokens after prefix
+0.0
+0.3
+0.6
+Pred. JS (nats)
+0.563 nats
+0.004
+Prefix end
+Distractor end
+Query end
+40
+60
+80
+100
+Relative state distance (%)
+63.0%
+38.3%
+(b) Selective state contraction
+Same fact (rephrased)
+Changed fact
+−3
+−1.5
+0
+1.5
+3
+Counterfactual log-prob margin (nats)
+No intervention
+Target patch (0.26%)
+Random patch (0.26%)
+Target patch (10%)
+Random patch (10%)
+Full state patch
+Force write (z = 0)
+Force keep (z = Q)
++1.57 (0/24)
+−0.87 (12/24)
++1.53 (1.2%)
+−1.38 (13/24)
++1.25 (6.4%)
+−1.57 (16/24)
+−0.00 (10/24)
++1.83 (1/24)
+← alt. fact
+orig. fact →
+(c) Sparse causal patching and gate clamping
+0
+20
+40
+60
+80
+100
+Next-token probability (%)
+Normal
+Random patch
+Target patch
+Force write (z = 0)
+Force keep (z = Q)
+77.3%
+74.8%
+64.7%
+1.95% / 1.79% (erased)
+77.0%
+(d) Memory transfer vs. gate erasure
+Orig. fact (ball)
+Alt. fact (doll)
+Figure 6. Discrete states selectively retain facts in sparse, gate-protected coordinates. (a) Factual differences persist in the state across
+distractors while remaining largely dormant in predictions until recall. (b) Paraphrased histories contract more strongly than histories with
+different facts. (c) Patching only 0.26% of state coordinates per layer reverses the mean prediction margin and flips 12 of 24 initially
+correct predictions. (d) In a representative recall example, state patching transfers the recalled fact, while forcing writes or keeps during
+distractors erases or preserves recall, respectively.
+(zt = 0) at the informative token (ball/doll) to write the
+value, then lock (zt = Q) across intervening distractors.
+Sparse causal memory and read/write decoupling.
+To
+test whether these coordinates causally store the recalled
+fact, we rank coordinates per layer on a separate discovery
+split by |hA −hC| after a distractor and intervene without
+refitting on held-out pairs (Figure 6c,d; Section G.5). Re-
+placing just the top k = 8 localized coordinates per layer
+(0.26% of H = 3,070) with the counterfactual donor state
+before recall reverses the original-minus-counterfactual log-
+probability margin (+1.57 →−0.87 nats) and flips half of
+baseline-correct predictions (12/24, approaching the 16/24
+full-patch ceiling, vs. 1.2% for random subsets). Clamping
+the update gate on the top 10% coordinates during the dis-
+tractor further decouples content from retention (Figure 6d):
+on ball/doll, donor patching transfers recall to doll
+(64.7%), forcing writes (zt = 0) overwrites the memory
+to chance (1.95% / 1.79%), and forcing keeps (zt = Q)
+preserves ball (77.0%).
+Together, these findings form a coherent mechanistic picture:
+in the wide 1-bit codebook, antonyms and same-category
+words share most bits to encode common contextual slots
+(0.420–0.438 Hamming distance) while relying on focused
+discriminative dimensions; correspondingly, factual distinc-
+tions in the recurrent state localize to sparse coordinates
+(0.26% per layer) protected by exact keep/write gating
+(zt ∈{0, Q}), explaining why wider states cannot substitute
+for explicit gating (Section 4.3).
+5. Conclusion and Limitations
+BitState shows that compact autoregressive language model-
+ing can be learned end to end through finite-state recurrence
+with strictly 1-bit parameters and bounded multi-level dis-
+crete memory, executing its entire forward pass via bitwise
+logic and exact integer arithmetic without floating-point op-
+erations or activation functions. By decoupling parameter
+precision from state resolution, BitState allocates stored
+bits to wide predictive features while maintaining selective
+discrete state updates. Across matched storage and training
+budgets on TinyStories and WikiText-103, it consistently
+achieves lower validation NLL than full-precision, PTQ,
+and QAT baselines at substantially lower estimated arith-
+metic energy, establishing a clear quality–efficiency Pareto
+frontier alongside stable length extrapolation. Mechanistic
+analyses further confirm that discrete training organizes the
+binary codebook semantically and stores task-relevant facts
+in sparse, gate-protected state coordinates.
+Due to limited computational resources, our experiments
+reach at most 128 Mbit storage (up to 40M training tar-
+gets); scaling BitState to larger model sizes, vocabularies,
+and training budgets remains future work. Moreover, our
+efficiency evaluation relies on an analytical 7 nm arithmetic
+model while training retains floating-point latent parameters
+for STE, leaving packed bitwise–integer kernel benchmark-
+ing for end-to-end latency and energy to future work.
+8
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+Impact Statement
+This paper presents work whose goal is to advance the field
+of machine learning. There are many potential societal
+consequences of our work, none of which we feel must be
+specifically highlighted here.
+References
+Aichernig, B. K., K¨onig, S., Mateis, C., Pferscher, A., and
+Tappler, M. Learning minimal automata with recurrent
+neural networks. Softw. Syst. Model., 2024.
+Allauzen, C., Mohri, M., and Roark, B. Generalized algo-
+rithms for constructing statistical language models. In
+ACL, 2003.
+Beck, M., P¨oppel, K., Lippe, P., Kurle, R., Blies, P. M.,
+Klambauer, G., B¨ock, S., and Hochreiter, S. xLSTM
+7B: A recurrent LLM for fast and efficient inference. In
+ICML, 2025.
+Bengio, Y., L´eonard, N., and Courville, A. Estimating
+or propagating gradients through stochastic neurons for
+conditional computation. arXiv preprint arXiv:1308.3432,
+2013.
+B¨uhrer, S., Plesner, A., Aczel, T., and Wattenhofer, R. Re-
+current deep differentiable logic gate networks. arXiv
+preprint arXiv:2508.06097, 2025.
+Cabral, E. L. L., Pirozelli, P., and Driemeier, L. 1 bit is
+all we need: Binary normalized neural networks. arXiv
+preprint arXiv:2509.07025, 2025.
+Cho, K., van Merri¨enboer, B., G¨ulc¸ehre, C¸ ., Bahdanau, D.,
+Bougares, F., Schwenk, H., and Bengio, Y. Learning
+phrase representations using RNN encoder–decoder for
+statistical machine translation. In EMNLP, 2014.
+Cleeremans, A., Servan-Schreiber, D., and McClelland, J. L.
+Finite state automata and simple recurrent networks. Neu-
+ral Comput., 1989.
+Courbariaux, M., Bengio, Y., and David, J.-P. BinaryCon-
+nect: Training deep neural networks with binary weights
+during propagations. In NeurIPS, 2015.
+Dao, T. and Gu, A. Transformers are SSMs: Generalized
+models and efficient algorithms through structured state
+space duality. In ICML, 2024.
+Dao, T., Fu, D. Y., Ermon, S., Rudra, A., and R´e, C. FlashAt-
+tention: Fast and memory-efficient exact attention with
+IO-awareness. In NeurIPS, 2022.
+Eldan, R. and Li, Y.
+TinyStories: How small can lan-
+guage models be and still speak coherent English? arXiv
+preprint arXiv:2305.07759, 2023.
+Feng, L., Tung, F., Ahmed, M. O., Bengio, Y., and Hajimir-
+sadeghi, H. Were RNNs all we needed? arXiv preprint
+arXiv:2410.01201, 2024.
+Frantar, E., Ashkboos, S., Hoefler, T., and Alistarh, D.
+GPTQ: Accurate post-training quantization for generative
+pre-trained transformers. In ICLR, 2023.
+Gu, A. and Dao, T. Mamba: Linear-time sequence modeling
+with selective state spaces. In COLM, 2024.
+Helwegen, K., Widdicombe, J., Geiger, L., Liu, Z., Cheng,
+K.-T., and Nusselder, R. Latent weights do not exist:
+Rethinking binarized neural network optimization. In
+NeurIPS, 2019.
+Hochreiter, S. and Schmidhuber, J. Long short-term memory.
+Neural Comput., 1997.
+Horowitz, M. Computing’s energy problem (and what we
+can do about it). In ISSCC, 2014.
+Hu, X., Cheng, Y., Yang, D., Yuan, Z., Yu, J., Xu, C., and
+Zhou, S. I-LLM: Efficient integer-only inference for fully-
+quantized low-bit large language models. arXiv preprint
+arXiv:2405.17849, 2024.
+Hubara, I., Courbariaux, M., Soudry, D., El-Yaniv, R., and
+Bengio, Y. Binarized neural networks. In NeurIPS, 2016.
+Jacob, B., Kligys, S., Chen, B., Zhu, M., Tang, M., Howard,
+A., Adam, H., and Kalenichenko, D.
+Quantization
+and training of neural networks for efficient integer-
+arithmetic-only inference. In CVPR, 2018.
+Katharopoulos, A., Vyas, A., Pappas, N., and Fleuret, F.
+Transformers are RNNs: Fast autoregressive transformers
+with linear attention. In ICML, 2020.
+Kim, S., Gholami, A., Yao, Z., Mahoney, M. W., and
+Keutzer, K. I-BERT: Integer-only BERT quantization. In
+ICML, 2021.
+Koul, A., Fern, A., and Greydanus, S. Learning finite state
+representations of recurrent policy networks. In ICLR,
+2019.
+Lahoti, A., Li, K. Y., Chen, B., Wang, C., Bick, A., Kolter,
+J. Z., Dao, T., and Gu, A. Mamba-3: Improved sequence
+modeling using state space principles. In ICLR, 2026.
+Lin, J., Tang, J., Tang, H., Yang, S., Chen, W.-M., Wang,
+W.-C., Xiao, G., Dang, X., Gan, C., and Han, S. AWQ:
+Activation-aware weight quantization for on-device LLM
+compression and acceleration. In MLSys, 2024.
+Liu, X., Cao, D., and Yu, K. Binarized LSTM language
+model. In NAACL, 2018a.
+9
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+Liu, Z., Wu, B., Luo, W., Yang, X., Liu, W., and Cheng,
+K.-T. Bi-Real Net: Enhancing the performance of 1-
+bit CNNs with improved representational capability and
+advanced training algorithm. In ECCV, 2018b.
+Liu, Z., Shen, Z., Savvides, M., and Cheng, K.-T. ReActNet:
+Towards precise binary neural network with generalized
+activation functions. In ECCV, 2020.
+Ma, S., Wang, H., Ma, L., Wang, L., Wang, W., Huang, S.,
+Dong, L., Wang, R., Xue, J., and Wei, F. The era of 1-bit
+LLMs: All large language models are in 1.58 bits. arXiv
+preprint arXiv:2402.17764, 2024.
+Mealy, G. H. A method for synthesizing sequential circuits.
+Bell Syst. Tech. J., 1955.
+Merity, S., Xiong, C., Bradbury, J., and Socher, R. Pointer
+sentinel mixture models. In ICLR, 2017.
+Nagel, M., Fournarakis, M., Amjad, R. A., Bondarenko,
+Y., van Baalen, M., and Blankevoort, T. A white pa-
+per on neural network quantization.
+arXiv preprint
+arXiv:2106.08295, 2021.
+Pasti, C., Karag¨oz, T., Nowak, F., Svete, A., Boumasmoud,
+R., and Cotterell, R. An L* algorithm for deterministic
+weighted regular languages. In EMNLP, 2024.
+Peng, B., Alcaide, E., Anthony, Q., et al. RWKV: Reinvent-
+ing RNNs for the transformer era. In Findings of ACL:
+EMNLP, 2023.
+Pope, R., Douglas, S., Chowdhery, A., Devlin, J., Bradbury,
+J., Levskaya, A., Heek, J., Xiao, K., Agrawal, S., and
+Dean, J. Efficiently scaling transformer inference. In
+MLSys, 2023.
+Qin, H., Ding, Y., Zhang, M., Yan, Q., Liu, A., Dang, Q.,
+Liu, Z., and Liu, X. BiBERT: Accurate fully binarized
+BERT. In ICLR, 2022.
+Rabin, M. O. and Scott, D. Finite automata and their deci-
+sion problems. IBM J. Res. Dev., 1959.
+Radford, A., Wu, J., Child, R., Luan, D., Amodei, D., and
+Sutskever, I. Language models are unsupervised multitask
+learners. Technical report, OpenAI, 2019.
+Rastegari, M., Ordonez, V., Redmon, J., and Farhadi, A.
+XNOR-Net: ImageNet classification using binary convo-
+lutional neural networks. In ECCV, 2016.
+Shalizi, C. R. and Crutchfield, J. P. Computational mechan-
+ics: Pattern and prediction, structure and simplicity. J.
+Stat. Phys., 2001.
+Shannon, C. E. A mathematical theory of communication.
+Bell Syst. Tech. J., 1948.
+Sun, Y., Li, X., Dalal, K., Xu, J., Vikram, A., Zhang, G.,
+Dubois, Y., Chen, X., Wang, X., Koyejo, S., Hashimoto,
+T., and Guestrin, C. Learning to (learn at test time): RNNs
+with expressive hidden states. In ICML, 2025.
+Svete, A. and Cotterell, R. Recurrent neural language mod-
+els as probabilistic finite-state automata.
+In EMNLP,
+2023.
+Svete, A., Nowak, F., Sahabdeen, A. M., and Cotterell, R.
+Lower bounds on the expressivity of recurrent neural
+language models. In NAACL, 2024.
+Tseng, A., Chee, J., Sun, Q., Kuleshov, V., and De Sa, C.
+QuIP#: Even better LLM quantization with Hadamard
+incoherence and lattice codebooks. In ICML, 2024.
+Vaswani, A., Shazeer, N., Parmar, N., Uszkoreit, J., Jones,
+L., Gomez, A. N., Kaiser, L., and Polosukhin, I. Attention
+is all you need. In NeurIPS, 2017.
+Wang, H., Ma, S., Dong, L., Huang, S., Wang, H., Ma, L.,
+Yang, F., Wang, R., Wu, Y., and Wei, F. BitNet: Scaling 1-
+bit transformers for large language models. arXiv preprint
+arXiv:2310.11453, 2023.
+Yang, S., Wang, B., Shen, Y., Panda, R., and Kim, Y. Gated
+linear attention transformers with hardware-efficient train-
+ing. In ICML, 2024.
+Yang, Z., Dai, Z., Salakhutdinov, R., and Cohen, W. W.
+Breaking the softmax bottleneck: A high-rank RNN lan-
+guage model. In ICLR, 2018.
+Yu, J., Park, J., Park, S., Kim, M., Lee, S., Lee, D. H., and
+Choi, J. NN-LUT: Neural approximation of non-linear
+operations for efficient transformer inference. In DAC,
+2022.
+Zaheer, M., Guruganesh, G., Dubey, K. A., Ainslie, J., Al-
+berti, C., Ontanon, S., Pham, P., Ravula, A., Wang, Q.,
+Yang, L., and Ahmed, A. Big bird: Transformers for
+longer sequences. In NeurIPS, 2020.
+Zeng, Z., Goodman, R. M., and Smyth, P. Discrete recurrent
+neural networks for grammatical inference. IEEE Trans.
+Neural Netw., 1994.
+Zhang, Y., Zhang, Z., and Lew, Ł. PokeBNN: A binary
+pursuit of lightweight accuracy. In CVPR, 2022.
+Zhu, R.-J., Zhang, Y., Sifferman, E., Sheaves, T., Wang,
+Y., Richmond, D., Zhou, P., and Eshraghian, J. K. Scal-
+able MatMul-free language modeling. arXiv preprint
+arXiv:2406.02528, 2024.
+10
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+A. Resource Accounting and Exact Integer Execution
+A.1. Stored Parameters, State, and Affordable Width
+For an L-layer model, the shared codebook contains V H binary entries, and each layer contains H initial-state entries and
+six H × H binary transition matrices, giving (4). The same codebook serves input lookup and output projection. Dimension
+headers, fixed rational scales, rounding specifications, and any packing padding belong to deployment overhead. Dense
+connections are fixed by the architecture, so their indices need not be stored individually.
+The persistent state uses bH bits in a coordinatewise representation. Peak working storage also includes gates, candidates,
+intermediate projections, integer accumulators, and readout buffers. It depends on the evaluation schedule; for example,
+projections can be fused or evaluated in blocks to reuse temporary buffers. Peak-memory accounting includes these buffers
+as well as the persistent state.
+To make the width comparison precise, let B be the budget available for learned parameters after implementation overhead.
+For an L-layer model whose entries all use p bits, the largest affordable width is
+Hp(B) =
+$p
+(V + L)2 + 24LB/p −(V + L)
+12L
+%
+.
+(12)
+This follows by solving p
+ V H + L(6H2 + H)
+
+≤B for H. The binary architecture uses p = 1. When 6LH ≪V + L for
+both models, Hp ≃B/
+ p(V +L)
+
+and the width ratio is approximately p. When 6LH ≫V +L for both, Hp ≃
+p
+B/(6Lp)
+and the ratio is approximately √p. These approximations ignore integer rounding and describe parameter affordability. An
+expanded width changes persistent state storage (bH bits, with b = ⌈log2(2Q + 1)⌉) and packed computation according to
+(18).
+A.2. Exact Packed Evaluation of Binary-Weight Projections
+For a, ω ∈{−1, +1}D, their packed bit encodings ¯a, ¯ω satisfy
+a⊤ω = 2 popcount(XNOR(¯a, ¯ω)) −D.
+(13)
+This is an exact binary inner product (Rastegari et al., 2016). For a length-H projection, let w be the number of bits
+processed by a packed logical instruction and write L = ⌈H/w⌉. All operations on the final partial word are masked to its
+valid coordinates. Binary input projections use (13), requiring one XNOR and population count per word.
+For the multi-level discrete configuration, set b = ⌈log2(2Q + 1)⌉. Every ai ∈{−Q, . . . , Q} has an exact b-bit two’s-
+complement representation
+ai =
+b−2
+X
+ℓ=0
+2ℓβiℓ−2b−1βi,b−1,
+βiℓ∈{0, 1}.
+(14)
+Let P encode the positive entries of ω, and let Bℓencode the ℓth activation plane. The signed plane sum is
+dℓ=
+H
+X
+i=1
+ωiβiℓ= popcount(Bℓ& P) −popcount(Bℓ& ¬P),
+(15)
+where each population count denotes the sum over all L masked words. Consequently,
+a⊤ω =
+b−2
+X
+ℓ=0
+2ℓdℓ−2b−1db−1.
+(16)
+Equations (15)–(16) give an exact implementation using two AND–population-count operations per plane and word,
+followed by shifts and signed additions. In particular, a 0/1 activation plane is treated as such; it is not substituted into the
+bipolar XNOR identity. This construction requires no cached sums of weight rows and no additional learned coefficients.
+There are 3H length-H projections of the binary token embedding, 3H projections of the previous discrete state, and V
+projections of the updated state for the tied readout. A direct implementation therefore uses
+Npc =
+
+3H + 2b(3H + V )
+
+L
+(17)
+11
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+population counts, together with a comparable number of packed logical operations and reductions. Plane reconstruction
+costs O(b(3H + V )) scalar shifts and additions. Converting the state between coordinate and packed-plane layouts costs at
+most O(bH) bit operations, which is included in this term. The elementwise gate and state updates require O(H) integer
+arithmetic, rounding, and clipping operations. Thus an explicit implementation has primitive count
+O
+
+[3H + b(3H + V )]
+H
+w
+
++ b(3H + V ) + H
+
+.
+(18)
+This expression counts packed logical instructions and sufficiently wide integer operations; it is not a bound on elapsed time
+or on one-bit circuit complexity. The integer widths needed for exactness are specified below. If an intermediate exceeds
+the available machine integer width, its multiword implementation must be included in the execution cost. Probability
+normalization and sampling are separate from this count.
+The Boolean variant and its resource counts are given in Section B.2.
+A.3. Sufficient Integer Widths and Exact Rounded Division
+The following bounds apply to the integer transition in Section 3.3, with binary matrix entries and Q ≥1. For layers above
+the first, both input and recurrent vectors lie in [−Q, Q]H; replacing A below by 2HQ covers their gate and candidate
+preactivations. The state-product and readout bounds are unchanged. Define A = H(Q + 1). Each input projection has
+magnitude at most H, each state projection and vocabulary score has magnitude at most HQ, and each gate preactivation
+has magnitude at most A. The reset product has magnitude at most HQ2; division by Q and nearest-integer rounding leave
+magnitude at most HQ. The candidate preactivation therefore also has magnitude at most A.
+For a single coordinate of the memory update,
+zh + (Q −z)n
+ ≤z|h| + (Q −z)|n| ≤Q2,
+0 ≤z ≤Q.
+(19)
+Each of its two products also has magnitude at most Q2. Thus the normalized and rounded state remains in [−Q, Q]. When
+evaluating (16), a conservative bound on every partial sum is H(2b −1), even though the final dot product is bounded by
+HQ.
+Fixed rational scaling constants in the discrete maps may require wider intermediates than the projections themselves. Write
+Bg = u/v and S = c/d for fixed positive integers u, v, c, d. The ratios before rounding can be evaluated exactly as
+(a + Bg)Q
+2Bg
+= Q(va + u)
+2u
+,
+a
+S = da
+c .
+(20)
+For |a| ≤A, their numerators have magnitudes at most Q(vA + u) and dA, respectively. For example, the single bound
+Dmax = max
+
+H(2b −1), A, HQ2, Q(vA + u), dA, 2u, c, Q
+	
+(21)
+is sufficient for the explicitly described projection, gate, candidate, and state computations. A signed integer width of
+kacc = 1 + ⌈log2(Dmax + 1)⌉
+(22)
+can represent all integers in [−Dmax, Dmax]. The scale numerators and denominators are fixed deployment metadata; their
+representation and arithmetic widths belong in the resource accounting.
+To evaluate R(N/D) with D > 0, compute the quotient and remainder of |N| by D, compare the remainder r with
+D −r, and apply the declared tie rule before restoring the sign. This implements exact nearest-integer rounding without
+floating-point arithmetic or an overflow-prone doubled-remainder comparison. A sign-dependent tie convention can be
+applied using the original sign of N. Constant division can use a native integer instruction or an exact specialized algorithm.
+It reduces to a shift only for appropriate power-of-two denominators and rounding semantics; in particular, division by
+Q = 127 is not a bit shift.
+A.4. Energy Accounting
+Fix a hardware implementation and an execution schedule. In an additive resource model, a step costs
+Estep = ememD +
+X
+a
+eaNa + Edec.
+(23)
+12
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+The quantities D and Na account for the recurrent core, elementwise state/gate updates, score projection, and layout
+conversion. Primitive types distinguish logical/counting operations, integer operations at their actual widths, and floating-
+point or special-function operations when present. The unified full-forward arithmetic energy reported in Figure 3a,
+Section D, and Section F isolates the complete arithmetic term P
+a eaNa up to the logit output (excluding memory
+traffic ememD and post-logit normalization/sampling Edec uniformly across all models). Subtracting the costs of two
+implementations compares their traffic, primitive arithmetic, and decoding contributions. Multiple core memory levels can
+be handled by replacing ememD with P
+ℓeℓDℓ. Counts and coefficients include any multiword arithmetic used to realize
+the stated integer operations.
+For Nfetch learned coefficients read from a common memory level at matched tensor shapes and access schedules, tightly
+packed binary storage moves Nfetch parameter bits, whereas p-bit storage moves pNfetch. Cache reuse, word padding,
+activations, and changes of width determine the full traffic D. The additive model gives an energy comparison; actual
+latency depends on the overlap of computation and memory transfers as well as the throughput of the kernels.
+13
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+B. Discrete Transition and Surrogate Details
+B.1. Closure and Exact Keep/Write Paths
+Fix θ, the discrete map constants, and the rounding convention. For each input token, the codebook determines xt. The
+binary-weight projections, gate maps, and rounding operations then determine zt, rt, and nt uniquely. The candidate
+and state-update maps have range S = {−Q, . . . , Q}, so ht ∈SH whenever ht−1 ∈SH. Induction from the fixed h0
+establishes a deterministic trajectory in a state space of size (2Q + 1)H.
+For each integer s ∈S, nearest-integer rounding returns s and clipping leaves it unchanged. Hence UQ(s) = s. Substituting
+zt,j = Q into (7) therefore returns ht−1,j exactly, and substituting zt,j = 0 returns nt,j.
+B.2. Boolean-Memory Variant
+The same selective-memory design also admits a Boolean variant with state space HB = {0, 1}H and a binary initial state
+h0 ∈HB. It retains the binary codebook and transition matrices in (3) and the input code xt = E[ut]. Stored bits enter the
+recurrent projections and readout through the bipolar recoding ρ(h) = 2h −1. Define the elementwise threshold
+χ(a) = 1[a > 0].
+(24)
+The complete transition is
+zt = χ(xtWxz + ρ(ht−1)Whz) ,
+(25)
+rt = χ(xtWxr + ρ(ht−1)Whr) ,
+(26)
+nt = χ
+ xtWxn + rt ⊙
+ ρ(ht−1)Whn
+
+,
+(27)
+ht = zt ⊙ht−1 + (1 −zt) ⊙nt
+= mux(zt, ht−1, nt),
+(28)
+st = ρ(ht)E⊤.
+(29)
+All gates and candidates are Boolean. Each update selects either the old bit or the candidate bit, so the recurrence is
+deterministic and closed on HB without interpolation rounding. This variant changes both the state alphabet and the
+projection encoding; the main integer model at Q = 1 has the three-level alphabet {−1, 0, 1}.
+Boolean memory has 2H nominal states and uses H persistent bits. Learned-parameter storage follows (4). Since xt and
+ρ(ht) are bipolar, all (6H + V ) length-H projections per token use the exact XNOR–population-count identity in (13). The
+packed projection cost is O((6H + V )⌈H/w⌉), together with gate comparisons and Boolean selection. The probability
+decoder and STE training follow Section 3.4; the affine recoding ρ(h) = 2h −1 has derivative 2 during backpropagation.
+B.3. STE Gradient
+Vectorize the latent parameters as P, and let pt be the next-token probability vector from (10). Let JSTE
+t
+denote the Jacobian
+of st with respect to P obtained by substituting each surrogate derivative in (11) and applying the chain rule through the
+recurrent computation. For a one-hot target vector ey, the update is
+∇STE
+P
+L =
+X
+t
+ JSTE
+t
+⊤pt −eut+1
+TLM
+.
+(30)
+The prediction-error vector is computed from the hard automaton’s scores. Each surrogate derivative is evaluated at the
+inputs encountered in the hard forward pass, and backpropagation through time includes dependencies across recurrent
+steps. This is a prescribed surrogate update for the discrete operators, not the ordinary derivative of the piecewise-constant
+hard parameterization.
+14
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+C. Experimental Protocol and Model Configurations
+Data and target accounting.
+All reported comparisons reuse a common token stream within each dataset. Training
+samples length-128 windows and counts 127 next-token targets per window. Exact target counts are listed in Table 5; they
+count cumulative training tokens, including repeats, rather than distinct tokens. Validation uses the full prepared validation
+stream at length 128, with 5,712,638 targets for TinyStories and 333,857 for WikiText-103. Reported NLL values are tied to
+these dataset-specific vocabularies. Model initialization uses seed 1 and random-window sampling uses data seed 1234.
+Table 5. Training quotas. Each optimizer step predicts 127B targets for batch size B. Models within a setting share the same target count.
+Storage (Mbit)
+Targets
+Model group
+Batch
+Steps
+Exact targets
+8
+2M
+All
+8
+1,968
+1,999,488
+32
+8M
+All
+8
+7,874
+7,999,984
+32
+20M
+BitState, MatMul-free, Mamba-3, Bin. Norm.
+8
+19,680
+19,994,880
+32
+20M
+Transformer, BitNet, GRU, SSM, PTQ
+16
+9,840
+19,994,880
+32
+40M
+BitState, MatMul-free, Mamba-3, Bin. Norm.
+8
+39,370
+39,999,920
+32
+40M
+Transformer, BitNet, GRU, SSM, PTQ
+16
+19,685
+39,999,920
+128
+32M
+All
+8
+31,496
+31,999,936
+Parameter storage.
+The experimental GRUs use a tied vocabulary codebook, six transition matrices per layer, and a
+learned binary initial state per layer, giving binary parameter storage Pbits = V H + L(6H2 + H) as in (4) (Section A.1).
+State precision is counted separately from parameters. The recurrent state takes integer values in {−127, . . . , 127}. Reported
+byte-state and packed-parameter counts reflect the deployment storage layout, while reference PyTorch evaluation executes
+the exact integer transition using Boolean and int32 tensors.
+For BitNet, reported storage includes low-bit projection weights, floating-point embeddings and output heads, and scaling
+parameters. For BitNet b1.58, ternary weights are accounted for at 1.58 bits per weight in the 8-Mbit setting and log2 3 bits
+per weight in the 32- and 128-Mbit settings; floating-point tensors are counted at FP16 precision. Both represent idealized
+coding costs, and QAT validation is evaluated prior to an FP16 storage round trip of the floating-point tensors. PTQ storage
+instead counts the packed payload including group scales and padding, using symmetric weight-only quantization with group
+size 128 for 8- and 4-bit models (with 1-bit PTQ at 8 Mbit included in Section D as an extreme-compression reference).
+For the four-block baselines (Table 8), MatMul-free LM counts 2 bits per ternary projection and untied vocabulary-head
+weight (n(4d2 + 3dm) + V d entries) plus 16 bits (FP16) per input-embedding entry, RMSNorm weight, forget lower bound,
+and per-matrix scale (V d + n(9d + m) + 2d + 6n + 1 entries, where n = 4, d is model width, m is FFN width, and V is
+vocabulary size); Mamba-3 SISO counts 32 bits (FP32) for every independent parameter with tied input/output embeddings
+(V d+d+n(Id+2d2+3dm+2d+2K+2HK+2H) parameters, where H = 2d/16 is the number of SISO value heads, K =
+128 is state dimension, and I = 4d + 2K + 3H + K/4); and Binary Normalized LM counts 1 bit per independent parameter
+across the token embedding, C = 128 learned position table, causal attention and 2d-wide FFN projections and biases,
+two-layer decoding MLP (widths a, b), and untied vocabulary head ((V +C)d+2d+n(8d2+7d)+da+ab+bV +a+b+V
+bits).
+Tokenization and vocabulary construction.
+We start from GPT-2’s byte-level BPE tokenizer (Radford et al., 2019)
+and construct a compact vocabulary capped at 5,000 tokens to limit the parameters allocated to embeddings under tight
+storage budgets. Vocabulary pruning is performed exclusively on the training split of each dataset: we prune unused token
+types while retaining all merge dependencies of observed tokens, all byte symbols, and EOS, preserving segmentation on
+the training split and lossless UTF-8 coverage. Retained merges keep their original order, and token IDs are reassigned
+contiguously with EOS last. The resulting vocabularies contain 4,842 tokens for TinyStories and 4,932 for WikiText-103.
+The prepared training/validation streams contain 567,386,686/5,712,639 tokens for TinyStories and 157,892,577/333,858
+for WikiText-103, including EOS. Within each dataset, all models share the same tokenizer, splits, and token streams under
+a common preprocessing protocol.
+Baseline architectures and quantization.
+All baselines, including PTQ source models, are trained from scratch on the
+same dataset-specific training stream and organized into three groups:
+• Float (full precision). Parameters and arithmetic use FP32 by default, including PTQ source training and dequantized
+reference evaluation: (i) Transformer (Radford et al., 2019), a causal Transformer with GELU, LayerNorm, learned
+15
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+positional embeddings, tied input/output embeddings, and no dropout; (ii) GRU (Cho et al., 2014), a two-layer reset-
+after GRU with sigmoid gates, tanh candidates, zero initial states, tied embeddings, standard biases, and no dropout
+or additional normalization; (iii) SSM, a custom matrix-state control related to linear attention (Katharopoulos et al.,
+2020; Yang et al., 2024) with two residual pre-LayerNorm layers, four heads, key dimension 16, per-head updates
+Mt = ftMt−1 + (1 −ft)ktv⊤
+t , query-based reads, and a tied vocabulary head; and (iv) Mamba-3 SISO (Lahoti et al.,
+2026), a four-block single-input single-output state-space model with RMSNorm, exponential-trapezoidal state updates,
+input-dependent rotations over half the K = 128 state dimensions, shared normalized B/C, SSM expansion factor 2 with
+value-head width 16, gated MLP, and tied embeddings (evaluated in the equivalent PyTorch window form).
+• Quantization-aware training (QAT). BitNet 1-bit (Wang et al., 2023) and BitNet b1.58 (Ma et al., 2024) use RoPE,
+RMSNorm, SwiGLU, per-token symmetric 8-bit activation quantization in BitLinear layers, and floating-point token
+embeddings and vocabulary output heads (BitNet 1-bit uses binary attention/FFN projection weights, whereas BitNet
+b1.58 uses ternary projection weights in {−1, 0, 1} with a per-matrix absolute-mean scale: 1.58 bits/weight at 8 Mbit and
+log2 3 bits/weight at 32 and 128 Mbit). MatMul-free LM (Zhu et al., 2024) uses four HGRNBit MLGRU blocks with
+per-layer forget lower bounds, RMSNorm, SwiGLU, and an untied ternary vocabulary head; BitLinear layers use absmean
+ternary weights (2 bits/weight) and per-token symmetric 8-bit activation quantization. Binary Normalized LM (Cabral
+et al., 2025) applies 0/1 mean-threshold STE binarization to token and 128-position embeddings, projections, biases, a
+two-layer GELU decoding MLP, and an untied vocabulary head across four causal attention blocks (head dimension 32,
+FFN width 2d, affine-free normalization).
+• Post-training quantization (PTQ). We compress FP32 Transformer source models (Radford et al., 2019; Nagel et al.,
+2021) after they complete the matched training quota without further optimization, training a separate source architecture
+sized for each target compressed budget: PTQ 16-bit casts matrix weights and floating-point vectors to FP16; PTQ 8-bit
+applies symmetric uniform weight-only quantization to all matrices (including the tied embedding) in groups of 128
+weights along each matrix’s last dimension, with an FP16 absolute-maximum scale per group and FP16 small vectors;
+and PTQ 4-bit applies the same groupwise scheme with 4-bit weight codes while retaining the group size and FP16
+scale/vector storage of PTQ 8-bit.
+Model architectures and training hyperparameters.
+Table 6 summarizes the BitState architectures and surrogate
+hyperparameters. All use two layers, Q = 127, a tanh(P/τ) latent-parameter surrogate, and code/weight/initial-state
+latent-parameter temperatures τ of 0.12/0.18/0.12. Gate, candidate, and state surrogates are sigmoid, tanh, and identity,
+respectively. The candidate and gate surrogate temperatures are denoted A and G, and the probability decoder temperature
+is TLM. A nonzero clipping ratio k projects each latent parameter to [−kτ, kτ]; zero denotes no such projection. Discrete
+state-map constants and training surrogate temperatures are distinct hyperparameters.
+Table 6. BitState architectures and surrogate hyperparameters. All models use AdamW with β = (0.9, 0.999), gradient clipping at 5, and
+cosine learning-rate decay without warmup; weight decay (WD) is listed per setting.
+Dataset
+Mbit / targets
+H
+S
+Bg
+A
+G
+TLM
+k
+WD
+TinyStories
+8 / 2M
+639
+46
+85
+4956.66
+55.099
+37.265
+0
+0.1
+32 / 8M
+1443
+69
+128
+7448.55
+82.800
+56.000
+0
+0.1
+32 / 20M
+1443
+69
+128
+7448.55
+82.800
+56.000
+0
+0.04
+32 / 40M
+1443
+69
+128
+7448.55
+82.800
+56.000
+0
+0.02
+128 / 32M
+3070
+101
+192
+10902.95
+96.000
+93.333
+3
+0.025
+WikiText-103
+8 / 2M
+636
+46
+85
+4945.01
+54.970
+37.178
+0
+0.1
+32 / 8M
+1440
+69
+128
+7440.80
+82.714
+55.942
+0
+0.1
+32 / 20M
+1440
+69
+128
+7440.80
+82.714
+55.942
+0
+0.04
+32 / 40M
+1440
+69
+128
+7440.80
+82.714
+55.942
+0
+0.02
+128 / 32M
+3066
+101
+192
+10868.67
+120.693
+81.713
+0
+0.025
+The BitState models in Table 6 start at learning rate 0.006 and follow a cosine schedule without warmup to 0.006 · 2−16 =
+9.16 × 10−8. At 32 Mbit with 20M and 40M targets, BitState, MatMul-free LM, Mamba-3 SISO, and Binary Normalized
+LM use batch size 8 (19,680 and 39,370 optimizer steps, respectively), whereas the other baselines use batch size 16 for
+the same total target counts (Table 5). We train BitState without dropout and keep discrete map constants and surrogate
+temperatures fixed throughout training.
+Table 8 lists the architecture dimensions and peak learning rates for all baselines across 8, 32, and 128 Mbit. The standard
+FP32 baselines (Transformer, GRU, SSM), BitNet models, and PTQ source Transformers use AdamW (β = (0.9, 0.95),
+16
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+gradient clipping at 1), a 1% linear warmup, and cosine decay to 0.1× peak LR with weight decay 0.1, except the 128-Mbit
+BitNet models which use a cosine floor of 0.5× peak LR and set weight decay to 0 in the second half of training. Ternary
+BitState uses AdamW (β = (0.9, 0.999), weight decay 0.02, gradient clipping at 5), peak LR 0.006 without warmup, and
+step decay (halving every 1,000, 4,000, and 8,000 steps at 8, 32, and 128 Mbit, respectively).
+MatMul-free LM, Mamba-3 SISO, and Binary Normalized LM (Table 8) use BF16 autocast with FP32 master weights,
+seeds 1/1234/4321, batch 8 across all five settings, AdamW (β = (0.9, 0.95), ε = 10−8, gradient clipping at 1), 1% linear
+warmup from 0.01× peak LR, cosine decay to 0.1× peak LR, and weight decay 0.1 on ≥2D parameters (0 for Binary
+Normalized LM).
+Unified full-forward arithmetic energy accounting.
+To compare all architectures on an identical operator scope, we
+evaluate the arithmetic term P
+a eaNa for a batch-one, T = 128-token forward pass producing all V logits at every position.
+Every model includes (i) its core linear projections, sequence mixing (causal attention, matrix/trapezoidal SSM, or recurrent
+cell), and vocabulary readout under its idealized native precision assuming offline pre-quantized weights, and (ii) all runtime
+elementwise activations, normalizations, gating, residual additions, causal attention softmax, and online per-token activation
+quantization/rescaling. Memory traffic, packing/indexing overhead, and post-logit sampling softmax are excluded uniformly
+across all models.
+We adopt consistent 7 nm unit energies (Table 7) scaled from Horowitz (2014); Zhang et al. (2022); Wang et al. (2023):
+1-bit addition 0.000875 pJ (= INT8 ADD/8), integer additions linear in bit width (0.007/0.014/0.028 pJ for 8/16/32-bit),
+integer multiplications (0.07/0.28/1.09 pJ for 8/16/32-bit), FP16 arithmetic (0.16/0.34 pJ), FP32 arithmetic (0.38/1.31 pJ),
+and 13.52 pJ (= 8×FP32 MAC) per FP32 transcendental or variable division (exp, div, rsqrt). Under optimal per-token
+reciprocal hoisting, each normalization incurs 3D FP32 multiplications, 1D (RMSNorm) or 3D (LayerNorm) FP32
+additions, and one rsqrt; each online symmetric INT8 activation quantization/rescaling uses one reciprocal per token plus
+elementwise FP32 scaling, comparison, and rounding.
+• BitState and discrete recurrent variants: Core XNOR/bit-plane reductions (Section F.2) plus exact-bit-width integer
+elementwise transitions totaling 5.585 pJ per (t, l, j) coordinate for Q = 127 (4 Barrett 32-bit constant divisions, 2 INT16
+reset/state products/divisions, 2 INT8 interpolation products, 17 INT32 adds, 2 INT16 adds, 3 INT8 adds; 0.169 pJ for
+Boolean threshold/mux), requiring zero floating-point operations.
+• BitNet and MatMul-free LM: BitNet uses idealized INT8 projection additions, FP16 attention, and FP16 readout, plus
+FP32 RMSNorm, online activation quantization/rescaling, SwiGLU, residuals, and causal softmax. Because MatMul-free
+LM implements ternary weights as 2-bit projections without custom unstructured zero-skipping hardware (Zhu et al.,
+2024), its 25 BitLinear projections (including the untied ternary head) are priced as 2-bit integer bit-plane additions
+(2×0.007 = 0.014 pJ per reduction) alongside its 38 RMSNorms, 25 online activation quantizers/rescalers, FP32 MLGRU
+recurrence/gating, and SwiGLU. (Even under two optimistic sensitivity relaxations—pricing dense ternary projections at
+1 INT8 addition/subtraction and lowering exp/div/rsqrt to 4.0 pJ—MatMul-free LM still requires 7.56/25.95/90.40 µJ on
+TinyStories with 67–92% floating-point arithmetic. Under these optimistic assumptions, MatMul-free LM approaches
+or slightly undercuts BitState’s estimated arithmetic cost, but retains higher validation NLL and substantial floating-
+point computation. Thus, strict matched-budget energy dominance depends on the hardware cost assumptions, whereas
+BitState’s favorable quality–cost trade-off and floating-point-free forward computation remain.)
+• FP32, Mamba-3 SISO, Binary Normalized LM, and PTQ: FP32 Transformer, GRU, SSM, and Mamba-3 SISO include all
+core FP32 operations plus LayerNorm/RMSNorm, causal softmax, and nonlinear activations (GELU, SiLU, σ, tanh).
+Binary Normalized LM counts sparse 0/1 FP32 row additions, FP32 causal attention, LayerNorm, GELU, softmax, and
+residuals. Weight-only PTQ models are evaluated under dequantized FP32 execution; even if PTQ 16-bit is instead
+evaluated with native FP16 arithmetic (0.34/0.16 pJ), its 128-Mbit TinyStories cost remains 545.2 µJ (5.6× BitState).
+Table 7. Unified 7 nm unit arithmetic energies (pJ per primitive operation).
+Operation
+pJ
+Operation
+pJ
+1-bit ADD (INT8/8)
+0.000875
+INT8 / INT16 / INT32 MUL
+0.07 / 0.28 / 1.09
+INT8 / INT16 / INT32 ADD
+0.007 / 0.014 / 0.028
+FP16 ADD / MUL
+0.16 / 0.34
+FP32 ADD / MUL
+0.38 / 1.31
+FP32 exp, div, rsqrt
+13.52
+Selection and scope.
+Within each architecture and resource budget, configurations are selected according to validation
+NLL at the end of the prescribed training quota under matched parameter-bit and training-target budgets.
+17
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+Table 8. Baseline model dimensions and peak learning rates across storage budgets (TS / WT). Within each architecture, the 32-Mbit 8M-,
+20M-, and 40M-target settings share the same 32-Mbit shape (except ∗BitNet 1-bit on TinyStories, which uses FFN width 1616 at 20M
+and 40M targets).
+Model
+Mbit
+L
+Width d (TS / WT)
+Heads / MLP
+FFN m (TS / WT)
+Peak LR
+Float (full precision)
+Transformer
+8
+2
+41 / 41
+1
+192 / 170
+0.003
+32
+2
+125 / 125
+5
+500 / 478
+0.003
+128
+4
+240 / 240
+6
+975 / 964
+0.002
+GRU
+8
+2
+46 / 45
+—
+—
+0.003
+32
+2
+150 / 148
+—
+—
+0.003
+128
+2
+409 / 407
+—
+—
+0.002
+SSM
+8
+2
+44 / 44
+4
+—
+0.003
+32
+2
+172 / 168
+4
+—
+0.003
+128
+2
+544 / 540
+4
+—
+0.002
+Mamba-3 SISO
+8
+4
+32 / 32
+4 val.
+56 / 56
+0.003
+32
+4
+88 / 88
+11 val.
+176 / 176
+0.003
+128
+4
+224 / 224
+28 val.
+448 / 448
+0.003
+Quantization-aware training (QAT)
+BitNet 1-bit
+8
+2
+50 / 50
+1
+232 / 232
+0.0006
+32
+2
+192 / 192
+6
+1520∗/ 1136
+0.0006
+128
+2
+704 / 704
+11
+3408 / 2992
+0.0003
+BitNet b1.58
+8
+2
+50 / 48
+1
+232 / 224
+0.0006
+32
+2
+192 / 192
+6
+936 / 640
+0.0006
+128
+2
+672 / 672
+12
+2800 / 2496
+0.0003
+MatMul-free LM
+8
+4
+80 / 80
+MLGRU
+216 / 216
+0.0006
+32
+4
+272 / 272
+MLGRU
+728 / 728
+0.0006
+128
+4
+784 / 776
+MLGRU
+2088 / 2072
+0.0006
+Binary Norm. LM
+8
+4
+256 / 256
+8; 1376→672
+512 / 512
+0.0001
+32
+4
+608 / 608
+19; 3232→1632
+1216 / 1216
+0.0001
+128
+4
+1408 / 1408
+44; 7520→3744
+2816 / 2816
+0.0001
+Post-training quantization (PTQ source Transformers)
+PTQ 16-bit
+8
+2
+72 / 72
+1
+336 / 304
+0.00357
+32
+2
+208 / 208
+4
+736 / 704
+0.00252
+128
+4
+352 / 352
+8
+1504 / 1488
+0.00178
+PTQ 8-bit
+8
+2
+104 / 104
+2
+480 / 448
+0.00317
+32
+2
+272 / 272
+4
+992 / 944
+0.00227
+128
+4
+512 / 512
+8
+2176 / 2176
+0.00151
+PTQ 4-bit
+8
+2
+152 / 136
+2
+512 / 512
+0.00283 / 0.00292
+32
+2
+448 / 448
+7
+1792 / 1744
+0.00184
+128
+4
+704 / 704
+11
+3168 / 3152
+0.00129
+PTQ 1-bit
+8
+2
+424 / 424
+8
+1536 / 1488
+0.00190
+Discrete recurrent variant
+Ternary BitState
+8
+2
+533 / 531
+—
+—
+0.006
+32
+2
+1175 / —
+—
+—
+0.006
+128
+2
+2469 / —
+—
+—
+0.006
+18
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+D. Complete Result Tables
+The benchmark tables cover the three main storage budgets and two additional 32-Mbit training quotas. Each NLL and its
+corresponding energy estimate use the same model configuration. Bold marks the lowest NLL in each column. Ternary
+BitState uses ideal storage coding. Dashes denote settings not evaluated. Energy estimates use the unified 7 nm full-
+forward arithmetic model (Section C), covering core projections, attention/recurrence, readout, and all runtime activations,
+normalizations, gating, and online activation quantization/rescaling for a batch-one, 128-token all-logit pass. BitState
+achieves the lowest NLL among the tabulated models in nine of the ten comparisons. On TinyStories at 32 Mbit / 40M
+targets, PTQ 4-bit reaches 1.9044 versus 1.9060 for BitState (at 60× higher arithmetic energy). Note that PTQ baselines are
+excluded from the main-text training-budget sweep (Figure 3b) because their FP32 source models possess substantially more
+parameter capacity during training before post-hoc compression, giving them an inherent advantage when absorbing larger
+training budgets. Table 13 further decomposes 128-Mbit arithmetic energy into core projections/mixing versus runtime
+activation and normalization overhead alongside each model’s floating-point share.
+8
+32
+64
+96
+128
+Counted parameter storage (Mbit)
+2
+3
+4
+Validation NLL
+TinyStories
+8
+32
+64
+96
+128
+Counted parameter storage (Mbit)
+4
+5
+6
+Validation NLL
+WikiText-103
+BitState (ours)
+BitNet b1.58
+BitNet 1-bit
+MatMul-free LM
+Binary Norm. LM
+PTQ 16-bit
+PTQ 8-bit
+PTQ 4-bit
+Transformer
+GRU
+SSM
+Mamba-3 SISO
+Figure 7. Validation NLL versus parameter storage under the fixed 32:8 storage/target ratio. Lines connect evaluated configurations of
+each model family at 8/32/128 Mbit and 2/8/32M targets. PTQ sizes refer to compressed deployment payloads.
+Table 9. TinyStories validation NLL (nats per target). Headers give Mbit / millions of training targets. Dashes denote settings not
+evaluated.
+Model
+8 / 2
+32 / 8
+32 / 20
+32 / 40
+128 / 32
+BitState
+2.6543
+2.1241
+1.9817
+1.9060
+1.7689
+BitNet 1-bit
+3.8121
+2.5361
+2.2940
+2.1963
+2.0896
+BitNet b1.58
+3.6162
+2.4544
+2.2429
+2.1159
+1.9104
+MatMul-free LM
+3.3191
+2.4083
+2.2666
+2.1662
+1.8494
+Binary Normalized LM
+4.0771
+2.9174
+2.5592
+2.3423
+2.0641
+Transformer
+3.4055
+2.4505
+2.2289
+2.1491
+1.9478
+GRU
+4.1760
+2.7277
+2.5230
+2.4153
+2.1554
+SSM
+3.3784
+2.5372
+2.3569
+2.3018
+2.1693
+Mamba-3 SISO
+3.2296
+2.3395
+2.1907
+2.1448
+1.8663
+PTQ 16-bit
+3.1607
+2.3336
+2.0949
+1.9955
+1.8708
+PTQ 8-bit
+2.9700
+2.2833
+2.0396
+1.9360
+1.8553
+PTQ 4-bit
+3.5287
+2.3532
+2.0016
+1.9044
+2.2838
+PTQ 1-bit
+8.4776
+—
+—
+—
+—
+Ternary BitState
+2.7358
+2.2100
+—
+—
+1.7979
+19
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+Table 10. TinyStories unified full-forward arithmetic energy (µJ per 128-token all-logit pass). Headers give Mbit / millions of training
+targets. Energy estimates correspond to the evaluated configurations in Table 9 under the unified protocol of Section C; dashes denote
+settings not evaluated.
+Model
+8 / 2
+32 / 8
+32 / 20
+32 / 40
+128 / 32
+BitState
+7.106
+25.798
+25.798
+25.798
+96.847
+BitNet 1-bit
+18.977
+80.891
+81.852
+81.852
+284.219
+BitNet b1.58
+18.951
+74.647
+74.634
+74.621
+260.915
+MatMul-free LM
+12.628
+45.363
+45.363
+45.363
+163.464
+Binary Normalized LM
+210.952
+777.963
+808.838
+830.925
+3318.273
+Transformer
+56.703
+224.632
+224.632
+224.632
+902.897
+GRU
+54.454
+218.594
+218.594
+218.594
+871.419
+SSM
+51.001
+218.987
+218.987
+218.987
+868.139
+Mamba-3 SISO
+81.472
+278.476
+278.476
+278.476
+1034.628
+PTQ 16-bit
+112.379
+444.365
+444.365
+444.365
+1783.874
+PTQ 8-bit
+181.247
+671.467
+671.467
+671.467
+3471.698
+PTQ 4-bit
+280.017
+1554.093
+1554.093
+1554.093
+6453.017
+PTQ 1-bit
+1358.316
+—
+—
+—
+—
+Ternary BitState
+4.816
+15.702
+—
+—
+50.438
+Table 11. WikiText-103 validation NLL (nats per target). Headers give Mbit / millions of training targets. Dashes denote settings not
+evaluated.
+Model
+8 / 2
+32 / 8
+32 / 20
+32 / 40
+128 / 32
+BitState
+4.4805
+3.8280
+3.6380
+3.5386
+3.3508
+BitNet 1-bit
+5.6608
+4.2882
+4.0128
+3.9160
+3.6439
+BitNet b1.58
+5.5897
+4.2475
+3.9716
+3.8575
+3.5865
+MatMul-free LM
+5.2817
+4.1165
+3.9518
+3.8544
+3.4655
+Binary Normalized LM
+5.8870
+4.8503
+4.5140
+4.2657
+3.9473
+Transformer
+5.2440
+4.3530
+4.0051
+3.8768
+3.6537
+GRU
+5.8187
+4.5473
+4.2462
+4.1082
+3.8730
+SSM
+5.2727
+4.2762
+4.0659
+4.0224
+3.8735
+Mamba-3 SISO
+5.1197
+4.1978
+4.0325
+3.9903
+3.6096
+PTQ 16-bit
+5.0689
+4.2048
+3.7896
+3.6650
+3.5587
+PTQ 8-bit
+5.1263
+4.2601
+3.7125
+3.5772
+3.7054
+PTQ 4-bit
+5.4839
+4.6694
+3.7549
+3.5779
+4.4974
+PTQ 1-bit
+9.2935
+—
+—
+—
+—
+Ternary BitState
+4.5471
+—
+—
+—
+—
+Table 12. WikiText-103 unified full-forward arithmetic energy (µJ per 128-token all-logit pass). Headers give Mbit / millions of training
+targets. Energy estimates correspond to the evaluated configurations in Table 11 under the unified protocol of Section C; dashes denote
+settings not evaluated.
+Model
+8 / 2
+32 / 8
+32 / 20
+32 / 40
+128 / 32
+BitState
+7.108
+25.824
+25.824
+25.824
+96.865
+BitNet 1-bit
+19.263
+78.148
+78.148
+78.148
+282.960
+BitNet b1.58
+18.485
+72.882
+72.874
+72.863
+261.260
+MatMul-free LM
+12.656
+45.422
+45.422
+45.422
+161.606
+Binary Normalized LM
+213.038
+779.844
+786.062
+794.017
+3239.276
+Transformer
+56.532
+224.498
+224.498
+224.498
+902.813
+GRU
+54.020
+217.785
+217.785
+217.785
+872.963
+SSM
+51.853
+216.574
+216.574
+216.574
+870.394
+Mamba-3 SISO
+82.090
+280.185
+280.185
+280.185
+1038.985
+PTQ 16-bit
+111.515
+442.383
+442.383
+442.383
+1780.709
+PTQ 8-bit
+180.120
+665.059
+665.059
+665.059
+3481.662
+PTQ 4-bit
+249.900
+1543.803
+1543.803
+1543.803
+6446.958
+PTQ 1-bit
+1348.555
+—
+—
+—
+—
+Ternary BitState
+4.855
+—
+—
+—
+—
+20
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+Table 13. Arithmetic energy breakdown at 128 Mbit / 32M targets on TinyStories (µJ per 128-token pass). “Core” covers linear projections,
+attention/recurrence, and readout; “Runtime act.” covers elementwise gating/updates, norms, nonlinearities, causal softmax, and online
+activation quantization/rescaling.
+Model
+Core (µJ)
+Runtime act. (µJ)
+Total (µJ)
+FP share
+BitState
+92.458
+4.389
+96.847
+0.0%
+Ternary BitState
+46.908
+3.530
+50.438
+0.0%
+MatMul-free LM
+59.561
+103.902
+163.464
+63.6%
+BitNet b1.58
+228.164
+32.752
+260.915
+96.6%
+BitNet 1-bit
+246.061
+38.158
+284.219
+94.2%
+SSM
+866.997
+1.142
+868.139
+100.0%
+GRU
+862.156
+9.263
+871.419
+100.0%
+Transformer
+881.701
+21.196
+902.897
+100.0%
+Mamba-3 SISO
+1019.095
+15.533
+1034.628
+100.0%
+PTQ 16-bit
+1751.962
+31.912
+1783.874
+100.0%
+PTQ 8-bit
+3427.422
+44.276
+3471.698
+100.0%
+Binary Normalized LM
+3191.630
+126.643
+3318.273
+100.0%
+PTQ 4-bit
+6389.160
+63.856
+6453.017
+100.0%
+21
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+E. Context-Length Evaluation
+Checkpoints and evaluation windows.
+We evaluate the 32-Mbit / 8M-target models for BitState, FP32 GRU, FP32
+matrix SSM, Mamba-3 SISO, MatMul-free LM, BitNet b1.58, and FP32/FP16 RoPE Transformers. The RoPE Transformers
+provide positional-encoding controls alongside the learned-position Transformer used in the main storage comparison. The
+BitNet checkpoint uses training batch 8 and a cosine learning-rate floor of 0.1 times the peak rate. All models were trained
+on 128-token windows, giving at most 127 input tokens for a next-token prediction.
+For evaluation, we traverse the full validation stream with 1,025-token windows and stride 1,024, retaining a final partial
+window. Adjacent windows share one boundary token, and every validation target is scored once. States are reset at each
+window start; position p uses a prefix of p input tokens to predict the next token. Thus p ≥128 evaluates lengths beyond the
+training horizon. We increase only the inference length limit, keeping weights, RoPE frequencies, quantization, and output
+temperatures unchanged. This evaluation covers 5,712,638 TinyStories targets and 333,857 WikiText-103 targets. Individual
+positions contain 5,578–5,579 and 326–327 targets, respectively.
+Aggregation and interpretation.
+Let Sp be the summed negative log-likelihood and Np the target count at position p.
+The mean for positions a through b is
+NLL[a,b] =
+Pb
+p=a Sp
+Pb
+p=a Np
+.
+The curves in Figure 3c use consecutive 32-position bins, and Table 14 uses the four listed segments of the same evaluation
+windows. Each position scores a different set of targets, so these aggregates describe predictive stability with sequence
+position. The 128-token validation windows in the main tables use different reset boundaries and therefore give different
+NLLs from the first segment here.
+Table 14. Token-weighted validation NLL by prefix-length segment in the 1,025-token evaluation windows. All checkpoints use the
+32-Mbit / 8M-target setting. Positions 128–1,024 exceed the training context range. Bold marks the lowest NLL in each dataset and
+segment.
+Model
+1–127
+128–256
+257–512
+513–1,024
+TinyStories
+BitState
+2.120096
+2.060073
+2.062350
+2.055910
+FP32 GRU
+2.725704
+2.698555
+2.695887
+2.689412
+FP32 matrix SSM
+2.533954
+2.483490
+2.481572
+2.474806
+Mamba-3 SISO
+2.336871
+2.255803
+2.255692
+2.248495
+MatMul-free LM
+2.406562
+2.352106
+2.353228
+2.346779
+BitNet b1.58
+2.452191
+2.529590
+2.875640
+3.290841
+RoPE Transformer (FP32)
+2.431577
+3.102711
+3.736514
+3.956066
+RoPE Transformer (FP16)
+2.281157
+2.804637
+3.402333
+3.660984
+WikiText-103
+BitState
+3.805603
+3.769641
+3.806126
+3.790808
+FP32 GRU
+4.514070
+4.499497
+4.544478
+4.528169
+FP32 matrix SSM
+4.243503
+4.222721
+4.272934
+4.248699
+Mamba-3 SISO
+4.170970
+4.132827
+4.172218
+4.157633
+MatMul-free LM
+4.082587
+4.061256
+4.098821
+4.081909
+BitNet b1.58
+4.221112
+4.278652
+4.483315
+4.673450
+RoPE Transformer (FP32)
+4.199885
+4.535643
+4.964245
+5.113432
+RoPE Transformer (FP16)
+4.088728
+4.584443
+5.267817
+5.903255
+22
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+F. Ablation Protocol and Complete Results
+F.1. Training Protocol
+We conduct controlled ablations on TinyStories (TS) and WikiText-103 (WT) to examine parameter precision, state
+resolution, gating structure, and continuous-state transitions. Unless noted otherwise, we train two-layer GRUs on random
+length-128 windows in batches of eight and evaluate each model on the full validation stream at the end of training. The
+8M-target ablations use 7,874 updates for 7,999,984 next-token targets, with model seed 1, training-window seed 1234, and
+evaluation seed 4321. Validation uses batch 256 and covers 5,712,638 TinyStories targets and 333,857 WikiText-103 targets.
+The shared BitState reference uses H = 1440, binary projections, Qs = 127 multi-level discrete states, and both discrete
+gates on both datasets.
+The 8M-target recipes use AdamW with weight decay 0.1 and a full cosine schedule ending at 2−16 times the peak
+learning rate (Table 15). Binary codebook, projection-weight, and initial-state latent parameters use tanh surrogates with
+temperatures of 0.12, 0.18, and 0.12, respectively. Initial states are sign(P) ∈{−1, +1} and the codebook remains tied and
+binary. We use STE for discrete operations. Tabulated storage refers to the packed parameter payload in decimal Mbit.
+Table 15. Training and scale recipes for the 8M-target ablations. S is the candidate divisor, Bg the gate bound, A the candidate surrogate
+temperature, G the gate surrogate temperature, and TLM the readout temperature. Paired entries give TinyStories / WikiText-103.
+Recipe
+Peak LR Warmup Grad. clip
+S
+Bg
+A
+G
+TLM
+Default
+0.006
+0
+5
+69
+128
+7440.803
+82.714
+55.942
+Width-scaled (ternary)
+0.006
+0
+5
+59 109 / 110
+6371.923
+70.832
+47.906
+Width-scaled (4-bit)
+0.006
+0
+5
+50
+93 5430.455 / 5426.914 60.366 / 60.327 40.827 / 40.801
+Small-state (Qs ≤1)
+0.0015
+157
+1
+69
+128
+58.589
+82.714
+55.942
+Small-state (Qs = 7)
+0.0015
+157
+1
+69
+128
+410.123
+82.714
+55.942
+Stabilized
+0.0015
+157
+1 128
+256
+13803.229
+165.428
+55.942
+F.2. Forward Arithmetic Energy
+We apply the same unified 7 nm full-forward arithmetic cost model (Section C and Table 7) as in Figure 3a for a batch-one
+pass over T = 128 tokens producing all V logits at each position, E = Ecore + Eelem. At width H with L = 2 layers, let
+g ∈{2, 3} denote the number of projection groups per branch (g = 3 for a full GRU, g = 2 with one gate removed). The
+reduction counts for the first layer’s binary-input projections, the remaining projections, and the tied codebook readout are
+N1 = TgH(H −1),
+Ns = (2L −1)N1,
+Nh = TV (H −1).
+(31)
+Binary-input reductions cost c1 = 0.000875 pJ per addition, and remaining projections cost ca = bc1 for discrete states of
+minimum encoding width b = ⌈log2(2Qs + 1)⌉(b = 1 for Boolean states) or ca = 0.38 pJ for FP32 states. Using native
+p-bit bit-plane arithmetic for quantized weights (and scaling ternary projection counts by measured nonzero densities ρ1, ρs
+from Table 18), core projection-and-readout energy in µJ is
+Ecore, int(p) = 10−6
+p(c1N1 + caNs) + caNh
+
+,
+(32)
+Ecore, ternary = 10−6
+c1ρ1N1 + ca(ρsNs + Nh)
+
+,
+(33)
+Ecore, FP32 = 10−6
+1.31(2TLgH2) + 0.38(N1 + Ns) + caNh
+
+.
+(34)
+For the elementwise term Eelem = 10−6TLH · eelem, exact-bit-width integer gating and state updates (Section C)
+cost eelem = 5.585 pJ per coordinate-step for a full BitState cell (3.858 pJ without the update gate, 2.929 pJ without
+the reset gate, and 0.169 pJ for Boolean threshold/mux). The 2-, 3-, and 4-bit weight variants include an additional
+T · 2 · 6H · 1.31 · 10−6 µJ for their per-matrix FP32 projection scales. Continuous-state FP32 GRU updates cost 2σ +
+tanh +3 FP32 MUL + 5 FP32 ADD (63.70 pJ per coordinate-step), and binary-weight integer cells with forward sigmoid
+gates cost 2σ + 4 FP32 MUL + 2 FP32 ADD + 1 INT32 MUL + 6 INT32 ADD (62.13 pJ per coordinate-step). Memory
+traffic, bit packing, and post-logit sampling softmax remain excluded across all models.
+F.3. Continuous and Integer Transitions Across Budgets
+We compare the binary-weight continuous-state model with BitState at 8, 32, and 128 Mbit, using 2M, 8M, and 32M
+training targets, respectively. At 32 Mbit, both models share width H = 1440 under the Default recipe (Table 21). At 8 and
+23
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+128 Mbit, the continuous models use row-padded binary payloads and follow the training quotas and optimizer settings in
+Tables 5 and 6, with transition scales adjusted by the square root of width. Latent parameters use clipping at 128 Mbit on
+TinyStories, with the same ratio of 3 as the integer reference. The other 8- and 128-Mbit continuous runs use unclipped
+latent parameters. For the 128-Mbit integer models, we report the full-stream validation NLL at the final training step.
+FP32 projections and floating-point gate/state updates dominate the continuous models’ arithmetic cost in Table 16, yielding
+a 48–51× energy overhead relative to BitState across all three storage budgets.
+Table 16. Continuous-state and BitState validation NLL and unified full-forward arithmetic energy across storage budgets. E is estimated
+forward arithmetic energy in µJ. Parameter payloads and energy use the actual width of each model.
+Width H
+Stored Mbit
+NLL
+E (µJ)
+Budget
+Transition
+TS
+WT
+TS
+WT
+TS
+WT
+TS
+WT
+8 Mbit
+Integer
+639
+636
+7.995168
+7.991976
+2.6543
+4.4805
+7.106
+7.108
+Continuous
+638
+632
+8.000000
+7.911376
+2.5970
+4.4530
+342.517
+340.395
+32 Mbit
+Integer (ref.)
+1440
+1440
+31.858560
+31.988160
+2.1274
+3.8282
+25.708
+25.824
+Continuous
+1440
+1440
+31.858560
+31.988160
+2.0617
+3.7619
+1279.325
+1285.624
+128 Mbit
+Integer
+3070
+3066
+127.969880
+127.931916
+1.7689
+3.3508
+96.847
+96.865
+Continuous
+3068
+3064
+127.979520
+127.774928
+1.7178
+3.2785
+4914.098
+4915.730
+F.4. Projection Precision
+The primary storage sweep compares binary, compact ternary, 2-bit, and 3-bit projections under a 32-Mbit cap (Table 2).
+These models share the Default recipe, Qs = 127 discrete states, and both gates. Binary weights use row-wise bit packing.
+Compact ternary weights use {−1, 0, +1} and pack five base-3 digits per byte, costing 1.6 bits per weight in complete blocks
+plus row padding. The 2-bit and 3-bit formats use evenly spaced levels from −1 to +1 and include one FP32 scale each.
+The supplementary 2-bit-code ternary and 4-bit variants use the width-dependent Width-scaled (ternary) and Width-scaled
+(4-bit) recipes, respectively. The 4-bit format uses 15 symmetric values {k/7 : k = −7, . . . , 7}.
+Table 17 evaluates all projection formats under unified native low-bit arithmetic (with zero skipping for ternary weights
+using the measured densities in Table 18). Even under optimistic bit-plane hardware, storage-matched 2-, 3-, and 4-bit
+variants require virtually identical forward energy to 1-bit BitState (25.7–27.0 µJ) at consistently higher validation NLL; at
+matched width (H = 1440), 4-bit weights still cost 3.1× as much arithmetic energy as BitState (80.8 µJ). Evaluating the 2-,
+3-, and 4-bit projections via unoptimized FP32-dequantized matrix multiplications instead raises their arithmetic energy to
+1.5–5.4 mJ.
+Table 17. Projection precision at matched storage and matched width under unified native low-bit arithmetic. All rows use discrete states
+with Qs = 127. Binary (ref.) is the shared 8M-target BitState reference.
+Width H
+Stored Mbit
+NLL
+E (µJ)
+Projection
+TS
+WT
+TS
+WT
+TS
+WT
+TS
+WT
+Matched storage (≤32 Mbit), Default
+Binary (ref.)
+1440
+1440
+31.858560
+31.988160
+2.1274
+3.8282
+25.708
+25.824
+Ternary (compact)
+1170
+1167
+31.979424
+31.978400
+2.1536
+3.8662
+13.737
+13.931
+2-bit
+1056
+1056
+31.878560
+31.973600
+2.1749
+3.8937
+26.928
+27.013
+3-bit
+877
+875
+31.961920
+31.977952
+2.2361
+3.9957
+26.179
+26.146
+Matched storage (≤32 Mbit), Width-scaled
+Ternary (2-bit codes)
+1056
+1056
+31.878528
+31.973568
+2.1671
+3.8804
+11.540
+11.641
+4-bit
+767
+766
+31.994912
+31.953632
+2.2323
+3.9687
+25.704
+25.706
+Matched width (H = 1440), Default
+Ternary (2-bit codes)
+1440
+1440
+56.741760
+56.871360
+2.1029
+3.7999
+18.050
+18.720
+4-bit
+1440
+1440
+106.508192
+106.637792
+2.0915
+3.7890
+80.824
+80.940
+24
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+Table 18. Nonzero weight fractions used for ternary projection energy. Subscripts 1 and s denote the first-layer binary-input projections
+and the remaining projections, respectively.
+TinyStories
+WikiText-103
+Variant
+ρ1
+ρs
+ρ1
+ρs
+Compact ternary (≤32 Mbit, Default)
+0.732147
+0.603447
+0.744940
+0.616896
+2-bit ternary (≤32 Mbit, Width-scaled)
+0.711675
+0.577343
+0.695989
+0.579800
+2-bit ternary (H = 1440, Default)
+0.672387
+0.555369
+0.699437
+0.587383
+F.5. Discrete State Range
+The state sweep uses binary weights, H = 1440, and both gates. Candidates and updated states use the same alphabet. Both
+Qs = 127 and Qs = 511 share the Default recipe in Table 15, whereas the Small-state recipes adjust the candidate surrogate
+temperature A to the smaller state ranges and use a lower peak learning rate, warmup, and tighter gradient clipping. The gate
+alphabet remains {0, . . . , 127} while the candidate and memory alphabet varies with Qs. Thus this sweep separates state
+resolution from gate precision, extending the common-Q presentation in Section 3.3. The energy model uses the minimum
+encoding widths in Table 19.
+Table 19. State range at fixed width and parameter storage. Bits per state coordinate refer to the minimum encoding width. The integer
+evaluation uses int32 tensors.
+NLL
+E (µJ)
+Alphabet
+Levels
+Bits
+TS
+WT
+TS
+WT
+Recipe
+Boolean
+2
+1
+2.4916
+4.2198
+3.628
+3.642
+Small-state (Qs ≤1)
+Qs = 1
+3
+2
+2.4936
+4.2040
+8.493
+8.522
+Small-state (Qs ≤1)
+Qs = 7
+15
+4
+2.2741
+3.9964
+14.232
+14.290
+Small-state (Qs = 7)
+Qs = 127 (ref.)
+255
+8
+2.1274
+3.8282
+25.708
+25.824
+Default
+Qs = 511
+1,023
+10
+2.1185
+3.8202
+31.446
+31.591
+Default
+F.6. Update and Reset Gates
+The cell always writes the candidate without the update gate and keeps the full recurrent contribution without the reset gate.
+The fixed-width WikiText-103 no-reset model uses the Stabilized recipe; the other fixed-width models use the Default recipe.
+At matched width, removing either gate saves about a quarter of the estimated arithmetic energy. The storage-matched cells
+use nearly as much energy as the full cell once widened (Table 20).
+The Stabilized comparison uses its own full-cell result, 2.3829/4.1786, as the reference for both reduced cells. At matched
+storage, removing the update gate increases NLL by 0.2648/0.0071 and removing the reset gate by 0.0837/0.1286. Under
+the Default recipe, removing the update gate at matched storage increases NLL by 0.3380/0.2385 relative to the Default
+full-cell reference. These comparisons keep each training recipe within its own block.
+F.7. Projection and Transition Controls
+We cross FP32 and binary projection weights with continuous and integer transitions at fixed width and at matched storage
+(Table 21). All variants share a two-layer, bias-free reset-after topology with both gates, a tied binary codebook, and binary
+initial-state parameters. FP32 projection weights are initialized with standard deviation 1 to match the variance of binary
+weights, and all configurations use the Default recipe and scales.
+The continuous-state variants use continuous candidates and hidden states in [−127, 127] with sigmoid gates, whereas the
+discrete-state variants use discrete states in {−127, . . . , 127} with discrete gates by default. For gate preactivation a, the
+normalized gate functions are
+gsigmoid(a) = σ(a/G),
+G ≃82.713885,
+(35)
+ghard(a) =
+1
+127 clip[0,127]
+
+round
+127(a + 128)
+256
+
+.
+(36)
+The binary-weight discrete-state variant with sigmoid gates uses the same forward sigmoid as the continuous-state models
+25
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+Table 20. Gate removal at matched width and matched storage. The Stabilized block uses its own full-cell result as the reference. The last
+row shares the matched-width Default full-cell reference.
+Width H
+Stored Mbit
+NLL
+E (µJ)
+Cell
+TS
+WT
+TS
+WT
+TS
+WT
+TS
+WT
+Matched width (H = 1440), Default (WT no-reset: Stabilized)
+Full cell (ref.)
+1440
+1440
+31.858560
+31.988160
+2.1274
+3.8282
+25.708
+25.824
+No update gate
+1440
+1440
+23.564160
+23.693760
+2.4553
+4.0863
+19.269
+19.385
+No reset gate
+1440
+1440
+23.564160
+23.693760
+2.2911
+4.4427
+18.927
+19.043
+Matched storage (≤32 Mbit), Stabilized
+Full cell
+1440
+1440
+31.858560
+31.988160
+2.3829
+4.1786
+25.708
+25.824
+No update gate
+1720
+1712
+31.998880
+31.894560
+2.6477
+4.1857
+25.714
+25.656
+No reset gate
+1720
+1712
+31.998880
+31.894560
+2.4666
+4.3072
+25.305
+25.248
+Matched storage (≤32 Mbit), Default
+No update gate
+1720
+1712
+31.998880
+31.894560
+2.4654
+4.0668
+25.714
+25.656
+while retaining rounded reset products, candidates, and state updates. The hard gate uses the sigmoid as a surrogate in
+backpropagation. Under unified full-forward accounting, replacing BitState’s discrete gates with FP32 sigmoids increases
+forward arithmetic energy by 1.8× (25.7 to 46.5 µJ on TinyStories) without consistent predictive gains.
+Table 21. Projection and transition controls at matched width (H = 1440) and at matched storage (≤32 Mbit). The storage comparison
+contrasts the two H = 282 FP32 models against the three H = 1440 binary-weight models. Binary (ref.) / Integer / Hard is the shared
+BitState reference.
+Stored Mbit
+NLL
+E (µJ)
+Projection
+State
+Gates
+H
+TS
+WT
+TS
+WT
+TS
+WT
+FP32
+FP32
+Sigmoid
+1440
+803.237760
+803.367360
+2.3068
+4.0413
+5753.413
+5759.712
+Binary
+FP32
+Sigmoid
+1440
+31.858560
+31.988160
+2.0617
+3.7619
+1279.325
+1285.624
+FP32
+Integer
+Hard
+1440
+803.237760
+803.367360
+2.2446
+3.9737
+5390.195
+5390.311
+Binary (ref.)
+Integer
+Hard
+1440
+31.858560
+31.988160
+2.1274
+3.8282
+25.708
+25.824
+Binary
+Integer
+Sigmoid
+1440
+31.858560
+31.988160
+2.1227
+3.8400
+46.541
+46.657
+FP32
+FP32
+Sigmoid
+282
+31.932288
+31.958208
+3.0412
+4.8627
+278.833
+280.064
+FP32
+Integer
+Hard
+282
+31.932288
+31.958208
+3.8115
+5.4289
+207.889
+207.912
+At the narrower FP32 width, the continuous transition gives lower NLL on both datasets.
+26
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+G. Mechanistic Analysis Details
+G.1. Checkpoint and Metrics
+All mechanistic experiments probe the TinyStories 128-Mbit / 32M-target BitState checkpoint (H = 3070, L = 2, Q = 127,
+127,969,880 parameter bits, S = 101, Bg = 192, TLM = 93.333), trained for 31,496 steps (31,999,936 targets) to full-
+stream validation NLL 1.7689 (PPL 5.8642, accuracy 57.36%). Inputs use the shared 4,842-token pruned GPT-2 byte-level
+BPE vocabulary under exact integer forward evaluation; prefixes start from the trained binary initial states and shared
+continuations run under teacher forcing.
+For binary token embeddings Eu, Ev ∈{−1, +1}H, normalized Hamming distance is dHam(u, v) = 1
+H
+PH
+j=1 1[Eu,j̸ =
+Ev,j], with bipolar cosine similarity cos(Eu, Ev) = 1 −2dHam(u, v). Between two trajectories with layer-l discrete states
+h(l), h′(l) ∈{−Q, . . . , Q}H, we measure layer-averaged normalized L1 state distance ds(h, h′) = 1
+L
+PL
+l=1
+∥h(l)−h′(l)∥1
+2QH
+and full-vocabulary prediction Jensen–Shannon divergence JS(p, p′) in nats.
+G.2. Binary Codebook Probes
+We examine 35 space-prefixed single-token words across eight semantic categories (size, temperature, speed, color,
+movement, buildings/places, play objects, and pets), giving 595 word pairs (Figure 8, Table 22). We also compute cosine
+nearest neighbors over all 1,934 space-prefixed alphabetic tokens with frequency at least 500 in the TinyStories training
+split (Table 23).
+big
+large
+huge
+small
+little
+hot
+cold
+cool
+fast
+quick
+slow
+red
+blue
+green
+black
+white
+walk
+run
+jump
+movesit
+stand
+house
+home
+room
+school
+park
+store
+ball
+doll
+book
+game
+dog
+cat
+pet
+big
+large
+huge
+small
+little
+hot
+cold
+cool
+fast
+quick
+slow
+red
+blue
+green
+black
+white
+walk
+run
+jump
+move
+sit
+stand
+house
+home
+room
+school
+park
+store
+ball
+doll
+book
+game
+dog
+cat
+pet
+(a) Binary codebook cosine by lexical group
+0.0
+0.1
+0.2
+0.3
+Cosine
+0.30
+0.35
+0.40
+0.45
+0.50
+0.55
+Normalized Hamming distance
+Near synonym
+(n=7)
+Antonym
+(n=9)
+Same category
+(n=49)
+Cross category
+(n=530)
+Random ±1 (0.500)
+0.381
+0.420
+0.438
+0.487
+(b) Pairwise Hamming distance
+Figure 8. Complete binary codebook similarity and 595-pair Hamming distances. (a) Pairwise cosine similarity across 35 space-
+prefixed single tokens grouped by semantic category. (b) Pairwise Hamming distributions and means relative to the 0.500 random ±1
+baseline.
+Table 22. Normalized Hamming distances across 595 word pairs from 35 space-prefixed single tokens, compared with 64 random ±1
+codebooks at H = 3070.
+Pair type
+Pairs
+Mean Hamming ↓
+SD
+Near synonym
+7
+0.381
+0.036
+Antonym
+9
+0.420
+0.024
+Same category (excl. syn./ant.)
+49
+0.438
+0.031
+Cross category
+530
+0.487
+0.017
+Random ±1 reference (64 draws)
+—
+0.500
+—
+27
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+Table 23. Top-4 cosine nearest neighbors in the 1-bit codebook E ∈{−1, +1}V ×3070 among 1,934 frequent space-prefixed alphabetic
+tokens.
+Anchor
+Neighbor 1 (cos.)
+Neighbor 2 (cos.)
+Neighbor 3 (cos.)
+Neighbor 4 (cos.)
+small
+little (0.229)
+big (0.207)
+young (0.187)
+large (0.184)
+fast
+quick (0.236)
+speed (0.193)
+slow (0.162)
+quickly (0.160)
+red
+blue (0.287)
+green (0.225)
+black (0.201)
+white (0.190)
+dog
+cat (0.257)
+rat (0.180)
+human (0.175)
+Re (0.163)
+walk
+run (0.169)
+running (0.163)
+went (0.160)
+drive (0.159)
+house
+room (0.186)
+town (0.173)
+door (0.173)
+home (0.152)
+ball
+football (0.220)
+string (0.185)
+club (0.163)
+object (0.162)
+G.3. Prefix Perturbation Probes
+Eight prefix groups (size, home, speed, speech, location, seeing, sharing, temperature) each pair an
+anchor sentence with a synonym rewrite, a changed fact, a high-overlap hard negative (negation or role reversal), and
+an unrelated sentence; Table 24 gives three representative groups. Across all eight groups (Table 4, Figure 9), discrete
+state distance increases monotonically from synonyms to changed facts, hard negatives, and unrelated sentences both
+before and after the sentence-final period. In an auxiliary 64-pair matched-position control differing by a single content
+token, predictions diverge under fact-relevant queries (0.0523 vs. 0.0316 nats) while staying nearly identical on neutral
+continuations (≈0.021 nats).
+Anchor
+Synonym
+Fact change
+Hard neg.
+Unrelated
+Anchor
+Synonym
+Fact change
+Hard neg.
+Unrelated
+0.00
+1.81
+2.00
+2.56
+4.28
+1.81
+0.00
+2.33
+2.94
+4.22
+2.00
+2.33
+0.00
+3.15
+4.36
+2.56
+2.94
+3.15
+0.00
+4.46
+4.28
+4.22
+4.36
+4.46
+0.00
+(a) State L1 distance (×103)
+0
+1
+2
+3
+4
+Anchor
+Synonym
+Fact change
+Hard neg.
+Unrelated
+0.000
+0.021
+0.024
+0.026
+0.320
+0.021
+0.000
+0.031
+0.035
+0.302
+0.024
+0.031
+0.000
+0.047
+0.328
+0.026
+0.035
+0.047
+0.000
+0.331
+0.320
+0.302
+0.328
+0.331
+0.000
+(b) Prediction JS (nats)
+0.0
+0.1
+0.2
+0.3
+1
+2
+3
+4
+5
+State L1 (×103)
+0.0
+0.1
+0.2
+0.3
+0.4
+0.5
+Prediction JS (nats)
+(c) State vs. prediction divergence
+Synonym
+Fact change
+Hard neg.
+Unrelated
+Figure 9. Full pairwise state distance and prediction divergence matrices across eight prefix groups. Mean sentence-end matrices of
+(a) normalized discrete state L1 distance (×103) and (b) full-vocabulary prediction JS divergence (nats). (c) Individual pairs (faded dots)
+and group means (±1 SEM).
+Table 24. Representative sentence-prefix probe groups.
+Perturbation
+Speech
+Sharing
+Speed
+Anchor
+“Sam wanted to talk to his mom.”
+“Sara gave her friend a gift.”
+“The dog ran very fast.”
+Synonym
+“Sam wanted to speak to his mom.”
+“Sara gave her friend a present.”
+“The dog ran very quickly.”
+Changed fact
+“Sam wanted to talk to his dad.”
+“Sara gave her friend a kiss.”
+“The dog ran very slowly.”
+Hard negative
+“Sam did not want to talk to his mom.”
+“Sara got a gift from her friend.”
+“The dog could not run very fast.”
+Unrelated
+“The little dog chased a ball.”
+“The blue car went down the road.”
+“Sam looked for his book.”
+G.4. Counterfactual Recall Probes
+The recall benchmark spans eight task families—three color tasks (color ball, color car, color doll), two
+location tasks (location box, location place), name, pet, and object—with two discovery and two held-out
+counterfactual triplets (A, B, C) per family (16 triplets per split). The representative held-out ball/doll case pairs A
+(“Anna had a new ball.”), B (“Anna got a new ball.”), and C (“Anna had a new doll.”), followed by 0–3 shared distractors
+(“It was a sunny day. A bird was singing. The wind blew softly.”) and the query “Then Anna picked up the new”. Across
+0–3 distractors (Figure 10, Table 25), paraphrased histories (A/B) contract to 38.3% of their post-prefix state distance
+28
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+whereas changed-fact histories (A/C) retain 63.0%. Entity and name probes (ball/doll, Tom/Ben) maintain reliable
+bidirectional recall across distractors, whereas color attributes are more sensitive to corpus unigram priors, accounting for
+most of the drop in aggregate top-1 recall as distractor length grows (Figure 10d).
+0
+5
+10
+15
+20
+25
+30
+1.0
+1.5
+2.0
+2.5
+State L1 (×103)
+D1
+D2
+D3
+Recall query
+(a) Token-wise state distance
+Same fact, rephrased (A/B)
+Changed fact (A/C)
+0
+5
+10
+15
+20
+25
+30
+Shared BPE tokens after prefix
+0.0
+0.2
+0.4
+0.6
+Prediction JS (nats)
+0.563 nats
+0.004
+(b) Token-wise prediction divergence
+Prefix end
+Distr. end
+Query end
+40
+60
+80
+100
+% of prefix distance
+63.0%
+38.3%
+(c) Relative state contraction
+Same fact (A/B)
+Changed fact (A/C)
+0
+6.5
+13
+21.5
+Mean distractor BPE tokens
+20
+40
+60
+80
+100
+Accuracy (%)
+(d) Counterfactual recall accuracy
+2-choice (A/B/C)
+Both A & C correct
+Vocab top-1 (A/B/C)
+Figure 10. Counterfactual recall trajectories, state contraction, and accuracy across distractor lengths. (a–b) Token-by-token
+discrete state distance and next-token prediction JS divergence for the held-out ball/doll triplet across three shared distractors
+(D1--D3) and the recall query (shaded). (c) Mean relative state distance across all 16 held-out triplets from prefix end to query end.
+(d) Held-out two-choice, bidirectional (A&C), and full-vocabulary top-1 recall accuracy versus mean distractor length.
+Table 25. Counterfactual recall across 0–3 shared distractor sentences on discovery (16 triplets) and held-out (16 triplets) splits.
+Split / Distractors
+Mean distr. tokens
+2-choice (A/B/C)
+Both A&C correct
+Vocab top-1 (A/B/C)
+Mean margin (nats)
+Discovery split (16 triplets)
+0 distractors
+0.0
+75.0%
+43.8%
+56.3%
+1.726
+1 distractor
+5.5
+75.0%
+43.8%
+45.8%
+1.788
+2 distractors
+11.0
+77.1%
+43.8%
+41.7%
+1.760
+3 distractors
+21.0
+75.0%
+43.8%
+35.4%
+1.554
+Held-out split (16 triplets)
+0 distractors
+0.0
+77.1%
+50.0%
+56.3%
+1.725
+1 distractor
+6.5
+75.0%
+50.0%
+43.8%
+1.639
+2 distractors
+13.0
+68.8%
+37.5%
+33.3%
+1.605
+3 distractors
+21.5
+72.9%
+43.8%
+31.3%
+1.621
+G.5. Gate Statistics and Causal Interventions
+Figure 11 visualizes coordinate-level gate, candidate, and state trajectories across the WRITE, RETAIN, and RECALL
+phases for the top four discovery-ranked coordinates per layer in ball versus doll; Table 26 summarizes natural gate
+and state retention rates over all 16 held-out A/C contexts at one distractor. At the informative token ( ball), coordinate
+L1·2351 opens its update gate (zt = 0) to write −18 versus 0, then clamps shut (zt = Q) across the sentence-final
+period and the entire distractor sentence to preserve the state difference bit-for-bit. Across all coordinates, state invariance
+(ht = ht−1, 44.3% during retention) exceeds exact gate locking (zt = Q, 13.7%) because rounding or matching candidates
+can also leave discrete state coordinates unchanged.
+For causal interventions (Figure 12, Tables 27 and 28), coordinates are ranked per family and layer by mean discovery-split
+|hA −hC| after one distractor and applied without refitting to all 32 held-out counterfactual directions (24 baseline-correct;
+8/16 held-out pairs are baseline-correct in both directions, setting a 16/24 ceiling for full-state replacement). Random
+controls average 32 equal-sized coordinate subsets per direction.
+29
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+L1·2351
+L1·691
+L1·2657
+L1·1662
+L2·1629
+L2·2891
+L2·729
+L2·827
+WRITE
+RETAIN
+RECALL
+0.0
+0.5
+1.0
+Update z/Q
+L1·2351
+L1·691
+L1·2657
+L1·1662
+L2·1629
+L2·2891
+L2·729
+L2·827
+0.0
+0.5
+1.0
+Reset r/Q
+L1·2351
+L1·691
+L1·2657
+L1·1662
+L2·1629
+L2·2891
+L2·729
+L2·827
+−0.1
+0.0
+0.1
+Cand. n/Q
+L1·2351
+L1·691
+L1·2657
+L1·1662
+L2·1629
+L2·2891
+L2·729
+L2·827
+−0.1
+0.0
+0.1
+State h/Q
+·a
+·new
+·ball
+.
+·It
+·was
+·a
+·sun
+ny
+·day
+.
+·Then
+·An
+na
+·pick
+ed
+·up
+·the
+·new
+BPE tokens (· marks leading space; state patched before RECALL)
+L1·2351
+L1·691
+L1·2657
+L1·1662
+L2·1629
+L2·2891
+L2·729
+L2·827
+−10
+0
+10
+State A−C
+Figure 11. Coordinate-level gate, candidate, and state trajectories across WRITE, RETAIN, and RECALL. Top four discovery-ranked
+coordinates per layer on the held-out ball vs. doll probe (with donor coordinates patched prior to RECALL to illustrate downstream
+readout). At the fact token ( ball, outlined), L1·2351 opens its update gate (zt = 0) to write −18 vs. 0 and locks (zt = Q) across the
+distractor.
+−7.5 −5 −2.5 0
+2.5
+5
+7.5
+Original-fact margin (nats)
+Normal
+Target patch
+Random patch
+Full state patch
+Target write (z=0)
+Random write
+Target keep (z=Q)
+Random keep
+(a) Overall margin
+−6
+−3
+0
+3
+6
+Margin (nats)
+(b) Representative pair
+0
+20
+40
+60
+80
+100
+Full-vocab probability (%)
+Normal
+Random patch
+Target patch
+Target write
+Target keep
+(c) Next-token probability shift
+ball
+doll
+Figure 12. Per-direction counterfactual margins and probability shifts under 10% interventions (k = 307 per layer). (a) Original-
+fact margins across all 32 held-out directions (individual dots) and means (diamonds/bars). (b) Held-out ball/doll bidirectional
+margins. (c) Full-vocabulary next-token probabilities under ball→doll.
+Table 26. Natural gate and state behavior across 16 held-out A/C contexts (1 distractor, aggregated over tokens × coordinates × both
+layers).
+Phase
+Exact keep (zt = Q)
+Exact write (zt = 0)
+Unchanged (ht = ht−1)
+Unchanged with zt̸ = Q
+Write (fact token)
+10.0%
+49.5%
+41.3%
+31.3%
+Retain (distractor)
+13.7%
+45.6%
+44.3%
+30.7%
+Recall (query)
+12.8%
+44.1%
+44.2%
+31.4%
+30
+
+
+BitState: Language Modeling with Binary Parameters and Discrete States
+Table 27. Held-out counterfactual ball/doll probabilities (k = 307 per layer, after 1 distractor).
+Condition
+P(ball) (%)
+P(doll) (%)
+Normal (A: ball)
+77.28
+0.23
+Normal (C: doll)
+0.26
+78.97
+Target state patch (A ←C)
+0.36
+64.71
+Target force write zt = 0 (A)
+1.95
+1.79
+Table 28. Causal state patching and gate-clamping interventions across all 32 held-out counterfactual directions (24 baseline-correct
+directions).
+Intervention
+Coords / layer
+Mean margin (nats)
+Baseline correct →alt. wins
+No intervention
+0
++1.566
+0/24
+Targeted state patch
+8 (0.26%)
+−0.869
+12/24
+Random state patch
+8 (0.26%)
++1.531
+9/768 (1.2%)
+Targeted state patch
+307 (10%)
+−1.377
+13/24
+Random state patch
+307 (10%)
++1.253
+49/768 (6.4%)
+Full state patch
+3,070 (100%)
+−1.566
+16/24
+Targeted force write (zt = 0)
+307 (10%)
+−0.001
+10/24
+Random force write (zt = 0)
+307 (10%)
++1.414
+39/768 (5.1%)
+Targeted force keep (zt = Q)
+307 (10%)
++1.831
+1/24
+Random force keep (zt = Q)
+307 (10%)
++1.617
+27/768 (3.5%)
+31

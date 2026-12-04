@@ -1,0 +1,1866 @@
+CHALICE: Hardware-Legal Code and Scale
+Optimization for FP4 Quantization
+Hongyaoxing Gu*1, Keke Li*1, Zhuoyuan Wu*1, Hengrui Ma1, Ruilin Hu1, Jun Zhang†1, Xinle Du†1, Jie
+Zhang†1, Wei Zhang1, Yue Li1 and Mingcheng Wan1
+1Qwen Business Unit of Alibaba
+*Equal contribution.
+†Corresponding author.
+Post-training quantization (PTQ) compresses large language model weights to 4 bits, sharing one low-
+precision scale across a small block in MXFP4 and NVFP4: E8M0 for MXFP4, E4M3 plus an FP32 multiplier
+for NVFP4. That scale cannot be optimized continuously and rounded afterwards, because a new scale
+moves the boundary that decides the codes and new codes move the best scale. We present CHALICE,
+which optimizes the deployable configuration—codes, stored scales, and global multiplier—under one
+frozen quadratic objective on the layer output, for symmetric and asymmetric calibration alike. Existing
+PTQ algorithms generate candidates; one criterion accepts them. The global multiplier is solved in closed
+form per candidate, an incremental verifier scores candidates exactly at a cost quadratic in the move
+support rather than in the layer, and a coupled sweep over codes and scales returns an 𝜀-locally optimal
+configuration on a declared neighborhood. Across ten model–format blocks (three Qwen, two Llama-3.1),
+perplexity stays within 0.09 of the strongest baseline in eight, and CHALICE leads the average in four
+blocks and AIME25 in three, by up to 2.6 points on Qwen3.5-9B at NVFP4; an ablation there lowers
+calibration layer loss from 3.82 to 3.13 and WikiText-2 perplexity from 9.28 to 8.81.
+1. Introduction
+RTN artifact
+region optimum
+legal scale pair
+pair move
+contours
+0
+0
+1
+1
+2
+2
+3
+3
+4
+4
+32 weights in 2 groups, one stored scale each
+⋯
+16 weights
+⋯
+16 weights
+0
+0.5
+1
+1.5
+2
+3
+Group B
+scale
+E4M3
+code
+E2M1
+0
+0.5
+1
+1.5
+2
+3
+Group A
+scale
+E4M3
+code
+E2M1
+1.5
+1.625
+1.75
+1.875
+2
+1.75
+2
+2.25
+2.5
+2.75
+BF16 1.70
+BF16 2.30
+sA  (legal scale index)
+sB  (legal scale index)
+Figure 1 | One stored scale is a discrete coordinate.
+In each 16-weight region the BF16 optimum falls be-
+tween two adjacent E4M3 values, and that choice is the
+rounding boundary: the same 16 weights take different
+E2M1 codes. Right, two coupled regions: per-region
+descent stops at the per-region optimum (brown), one
+pair move (blue) still helps. Values illustrative.
+Quantization is a common strategy for deploying
+large language models.
+For integer formats the
+usual recipe works: solve the scale in continuous
+space, project it, and keep the deployed scale in
+FP16. MXFP4 and NVFP4 remove that freedom. One
+E8M0 scale per 32 weights, or one E4M3 scale per
+16 weights plus a single FP32 multiplier per tensor,
+is written into the artifact, so a continuous optimum
+that misses these alphabets has to be rounded onto
+them. Rotation and rescaling, the standard remedy
+for INT4 outliers [2, 24], move energy between chan-
+nels but leave the choice of legal FP4 scale to the
+quantizer: the alphabet is unchanged, and each new
+scale moves the boundary that decides the codes.
+Recently, one line of work enumerates the legal
+scales inside one microblock and refines that search
+with diagonal proxies, candidate comparison and
+format-aware initialization [7, 8, 14, 23, 34]. An-
+other keeps a within-block Hessian approximation
+that ignores the cross-region coupling [3, 27, 35]. A third still alternates codes and scales under a weight-space
+MSE [4], and a fourth learns scales end to end instead of searching them [33]. The methods differ in what they
+approximate; the difficulty is the same. Either the criterion is built for one region, or the search is replaced by
+end-to-end training, and in neither case is a discrete choice judged by the layer output the regions produce
+together.
+On native FP4 the variable is the whole quantized configuration: codes, scales, global multiplier and layout.
+Per-weight MSE inside one microblock stays easy, since the legal scales can be enumerated; the difficulty
+arXiv:2612.04850v1  [cs.LG]  3 Dec 2026
+
+
+CHALICE: Hardware-Legal Code and Scale
+Optimization for FP4 Quantization
+begins with data-aware PTQ. The objective ∥b
+𝑊𝑋𝑐−𝑌ref∥2
+𝐹has off-diagonal Hessian entries that couple different
+scale-sharing regions. We ask: can we improve accuracy without changing the native FP4 format, by
+optimizing the deployable configuration itself under one objective on the layer output, deciding its parts
+together rather than one region at a time?
+What one stored scale decides. Figure 1 shows this on a 32-weight slice of one row. In each 16-weight region
+the BF16 optimum sits between two adjacent E4M3 values, and the candidates are not interchangeable: the
+stored scale is the rounding boundary, so the same 16 weights take different E2M1 codes, and new codes move
+the best scale. A written scale is therefore one coordinate of the configuration, and a layer of 𝐾regions is a grid
+over those coordinates: descent stops at the per-region optimum, while the tilted contours still leave a lower
+configuration one pair move away. The three difficulties below are three faces of that fact.
+Three difficulties stand in the way. The NV local/global hierarchy: scoring local candidates under an outdated
+global multiplier makes candidate comparisons unreliable. Full-Hessian coupling: off-diagonal Hessian entries
+couple different scale-sharing regions, so per-block independent search is not equivalent to search on the joint
+objective. An oversized joint feasible set: legal scales, codes, and error-compensation proposals combine into
+a set that cannot be enumerated exhaustively layer-wide.
+Our approach. CHALICE answers all three inside one coupled sweep, one module per difficulty. An analytic
+global-multiplier profile (§3.1) removes the NV hierarchy: every candidate is compared under its own deployable
+multiplier. An exact incremental verifier (§3.2) keeps the full Hessian coupling and yields the conditionally
+optimal rule for a code coordinate. A coupled native-format sweep (§3.3) never enumerates the oversized joint
+set, spending its budget on coordinates, pairs and superblocks through a sparse coupling graph (Figure 5),
+with a bound on the scoring error over the retained support.
+We make three contributions:
+(1) Analytic, per-candidate computation of the deployable conditionally optimal global multiplier (Obs. 1 →
+§3.1): with codes and local scales fixed, at most the two deployable FP32 values bracketing the continuous
+optimum have to be compared, together with the format boundaries (Lemma 1, Corollary 1). One multiplier
+update per round is replaced by one comparison per candidate.
+(2) Exact incremental verification that keeps off-diagonal coupling, and joint revisiting of codes / scales (Obs. 2 →
+§3.2, §3.3): the verifier scores a move at a cost quadratic in its support and reproduces direct recomputation
+in exact arithmetic (Eqs. (7), (8)). Codes and scales are then revisited jointly under native legal constraints
+(Eq. (9)), with the scoring error over the retained support bounded (Theorem 1).
+(3) End-to-end validation on five models, from 8B to a 125B MoE: both formats, ten model–format blocks in total,
+benchmarked against GPTQ, SOAR and a legal RTN artifact (§4). CHALICE leads the accuracy average in
+four of the ten blocks, leads AIME25 in three, and stays within 0.09 PPL of the best baseline in eight.
+2. Problem Formulation and Motivation
+CHALICE has three modules: an analytic global-multiplier profile, an exact incremental verifier, and a coupled
+native-format sweep. §2.1 fixes the formulation, §2.2 derives the requirements behind the modules, and §3
+builds them.
+2.1. Problem Formulation and Configuration Space
+Problem formulation: the layer-output reconstruction objective. CHALICE optimizes the dequantized
+weight b
+𝑊of a linear layer 𝑊∈ℝ𝑚×𝑛under the artifact’s rules, so fixing b
+𝑊fixes codes, stored scales and
+global multiplier together. Error is measured on the layer output: a frozen objective adapter supplies the
+deployment-time input 𝑋𝑐∈ℝ𝑛×𝑇(𝑇tokens) and reference output 𝑌ref ∈ℝ𝑚×𝑇. The objective is the same in
+every case:
+𝐹( b
+𝑊; 𝑋𝑐, 𝑌ref) = ∥b
+𝑊𝑋𝑐−𝑌ref∥2
+𝐹.
+(1)
+All token dependence of Eq. (1) passes through three sufficient matrices:
+𝐻raw = 𝑋𝑐𝑋⊤
+𝑐,
+𝑅raw = 𝑌ref𝑋⊤
+𝑐,
+𝑐ref = ∥𝑌ref∥2
+𝐹,
+(2)
+so Eq. (1) reduces to 𝐹( b
+𝑊) = tr( b
+𝑊𝐻raw b
+𝑊⊤) −2⟨𝑅raw, b
+𝑊⟩𝐹+ 𝑐ref. Every token enters only through these three
+matrices, and the solver never touches 𝑋𝑐or 𝑌ref again.
+Deployable configuration space. Only artifact-writable values are optimized, over the 𝐾scale-sharing regions
+of a layer: b
+𝑊(𝑄, 𝑠) = Í𝐾
+𝑔=1 𝑠𝑔¯𝑄𝑔(MXFP4, 𝑠∈S𝐾
+E8M0) and b
+𝑊(𝛼, 𝛿, 𝑄) = 𝛼Í𝐾
+𝑔=1 𝛿𝑔¯𝑄𝑔(NVFP4, 𝛿∈S𝐾
+E4M3, 𝛼∈Aart),
+2
+
+
+CHALICE: Hardware-Legal Code and Scale
+Optimization for FP4 Quantization
+with 𝑄∈C𝑚×𝑛
+E2M1 the code matrix over the E2M1 (FP4) alphabet and hardware-fixed masks ¯𝑄𝑔= 𝑀𝑔⊙𝑄. The
+masks carry the layout, so the same code matrix under a different tile is a different configuration. Here
+Aart ⊂ℝ>0 is the finite set of FP32 multipliers the runtime accepts, and SE8M0, SE4M3 are the positive scale
+alphabets of the two formats (symbols: Appendix A).
+With 𝑄fixed, 𝐹is a quadratic form in the scales, 𝐹(𝑄, 𝑠) = 𝑠⊤𝑃(𝑄)𝑠−2𝑏(𝑄)⊤𝑠+ 𝑐ref:
+𝑃(𝑄)𝑔ℎ= ⟨¯𝑄𝑔𝑋𝑐, ¯𝑄ℎ𝑋𝑐⟩𝐹,
+𝑏(𝑄)𝑔= ⟨𝑌ref, ¯𝑄𝑔𝑋𝑐⟩𝐹= ⟨𝑅raw, ¯𝑄𝑔⟩𝐹.
+(3)
+Since 𝑃(𝑄) ⪰0 the relaxation is convex, and 𝑃(𝑄)𝑔ℎ≠0 marks coupled regions (Appendix B.1). With the layout
+fixed, only the code matrix and the 𝐾stored scales vary, and the feasible set is finite. The two formats lead to
+one target problem, with 𝜎(f) the scale parameters of format f ∈{MX, NV} and 𝐹standing for 𝐹(𝑄, 𝑠) (MXFP4)
+or 𝐹(𝛼, 𝛿, 𝑄) (NVFP4):
+min
+𝑄, 𝜎(f) 𝐹
+s.t.
+𝑄∈C𝑚×𝑛
+E2M1, 𝜎(MX) = 𝑠∈S𝐾
+E8M0, 𝜎(NV) = (𝛼, 𝛿) ∈Aart × S𝐾
+E4M3.
+(4)
+The runtime stores 𝛼and 𝛿as separate fields that never merge, so the global multiplier is re-derived at every
+commit rather than searched (§3.1). Only complete deployable configurations are optimized. Continuous
+scales, STE parameters, GPTQ residuals and beam logits enter only as proposals.
+2.2. Motivation
+®frz
+®¤
+B
+®¤
+A
+cref
+F(®)
+frozen for all candidates
+A (small D)
+B (large D)
+frozen ®frz  ⟶  B looks better
+own ®¤  ⟶  A is truly better
+®
+A frozen ® can reverse the ranking
+shared cref;   F = cref ¡ 2N® + D®2,   D varies per candidate
+Figure 2 | Frozen 𝛼flips the ranking. Region 𝐵
+wins at a frozen 𝛼frz, region 𝐴at its own 𝛼∗.
+Two neighbouring regions can cancel each other. Let region 𝐴
+contribute error +𝑢and region 𝐵error −𝑢: each is wrong on its
+own, yet 𝐹= ∥𝑢∥2 + ∥𝑢∥2 −2∥𝑢∥2 = 0 and the layer output is
+exact. A per-region criterion sees only its own ∥𝑢∥2 and drives
+it toward zero, so each region leaves the cancelling pair for
+its own best legal value; the cross term that absorbed both
+errors is gone and the layer error becomes the residual. Neither
+region did anything wrong: the layer objective is not the sum
+of two region objectives, and no approximation is involved. The
+next two observations test two simplifications of that score—a
+frozen global multiplier and one-region-at-a-time scoring—and
+the distance from the block-wise optimum.
+Observation 1: the conditionally optimal 𝛼is a function of the candidate, not an input to the solve. With
+(𝑄, 𝛿) fixed, the objective in 𝛼is the upward-opening quadratic 𝐹= 𝑐ref −2𝑁𝛼+ 𝐷𝛼2 (𝐷= 0: Lemma 1). The
+coefficient 𝐷is the candidate’s own output energy and changes from candidate to candidate, while 𝛼∗follows
+from (𝑁, 𝐷) alone (Eq. (5)). A frozen 𝛼frz therefore costs 𝐷(𝛼frz −𝛼∗)2 (𝑁≥0, more for 𝑁< 0, Appendix B.2),
+and two candidates far apart in 𝛼∗can swap places (Figure 2). The single-layer objective Φ (Appendix B.6) is
+essentially unchanged by the frozen multiplier (0.094% either way), while re-deriving it moves the cumulative
+loss in Table 4 from 3.43 to 3.47. The damage is to the ordering of candidates, not to one layer’s Φ.
+Observation 2: the gap is in the criterion, and neither codes nor scales are final. Table 3 puts the per-region
+solution back into the layer loss: 1.71–2.60× worse on attention and 4.69–11.92× worse on the routed path.
+Panel (a) locates the missing term (Figure 3): block decoupling sees only the main-diagonal blocks of the
+diagonally normalized Hessian 𝐶, which hold 0.68% of the off-diagonal energy; cross-region entries hold the
+other 99.32%. The gap is not a shortage of search: against the block-decoupled exhaustive-optimal baseline,
+494 of 576 comparable cells are worse (panel (c)), and the same proxy improves by 2.1% on a synthetic
+block-diagonal 𝐻raw. Legalization does not finalize the codes either: error feedback rewrites 26.1% of them,
+and revisiting codes and scales afterwards (Table 5) keeps the layer error down.
+Three requirements follow. The first observation gives one: each candidate needs its own closed-form
+optimal global scale (§3.1). The second gives the other two: scoring has to keep the full coupling at a cost
+quadratic in the move support rather than in the layer (§3.2), and codes and scales have to be revisited together
+under an auditable bound (§3.3). Within-block scoring [3, 14, 23, 27] sees 0.7% of the coupling energy. §3 is
+built to meet all three.
+3. Method
+Figure 4 gives the shape of the method: what is searched, why exact scoring is affordable, and what one round
+does. The three panels are §3.1, §3.2 and §3.3.
+3
+
+
+CHALICE: Hardware-Legal Code and Scale
+Optimization for FP4 Quantization
+0
+512
+1024
+1536
+2048
+channel j
+0
+512
+1024
+1536
+2048
+channel i
+within-block: 0.68%
+(green hairline)
+cross-block invisible:
+99.3%
+all channels | T=195,303
+(a)
+0.00
+0.05
+0.10
+|rho|
+0
+2
+4
+2048
+expert tokens Te (gate, log10)
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+ECDF over expert cells
+(b)
+8 samples (med 141)
+128 samples (med 4,218)
+99% below
+full rank
+20% below
+full rank
+10
+8
+10
+6
+10
+4
+10
+2
+F(T0): production joint (split A)
+10
+8
+10
+7
+10
+6
+10
+5
+10
+4
+10
+3
+10
+2
+F(T5a): block-decoupled (same codes
+128 calibration samples
+(c)
+gate
+down
+18.6
+26.1
+80.1
+99.1
+code drift
+% elem / blocks
+gate (288 cells)
+down (288 cells)
+Figure 3 | Block-diagonal assumptions vs. the real coupling. 𝐶: normalized Hessian, 𝐶𝑖𝑗= 𝐻𝑖𝑗/√︁
+𝐻𝑖𝑖𝐻𝑗𝑗
+(𝐻= 𝐻raw). (a) Off-diagonal energy is cross-region. (b) Gate cells below full rank. (c) Block-decoupled proxy
+vs. production; inset: code drift.
+3.1. Profiling the Deployable Global Multiplier
+Fixing (𝑄, 𝛿), let 𝑁= 𝑏(𝑄)⊤𝛿and 𝐷= 𝛿⊤𝑃(𝑄)𝛿; the layer objective then reduces to a scalar quadratic in 𝛼,
+𝐹(𝛼, 𝛿, 𝑄) = 𝑐ref −2𝑁𝛼+ 𝐷𝛼2. For 𝐷> 0 the conditional optimum in the continuous domain is
+𝛼∗(𝛿, 𝑄) = [𝑁]+
+𝐷
+,
+[𝑥]+ = max(𝑥, 0),
+(5)
+Substituting 𝛼∗gives the profiled relaxation 𝐹∗(𝛿, 𝑄) = 𝑐ref −[𝑁]2
++/𝐷of Eq. (C.1.2), used in proposals and in
+the lower bound of Lemma 3 (Appendix B.6). What the method compares is the deployable multiplier:
+𝛼∗
+art(𝛿, 𝑄) ∈arg min
+𝛼∈Aart
+ 𝑐ref −2𝑁𝛼+ 𝐷𝛼2
+.
+(6)
+Lemma 1 (Conditionally optimal global multiplier). Fix (𝑄, 𝛿). If 𝐷> 0, the unique minimizer of 𝐹over 𝛼≥0 is
+the stationary point ¯𝛼= 𝑁/𝐷for 𝑁> 0, and the boundary 𝛼= 0 for 𝑁≤0. If 𝐷= 0 then 𝑁= 0 and 𝐹is identically
+𝑐ref for every 𝛼, so all legal multipliers tie and any of them can be stored; we set 𝐹∗:= 𝑐ref (the 𝐷= 0 branch is
+proved in Appendix B.2).
+Corollary 1 (The deployable solution compares at most two candidates). Let 𝐷> 0 and ¯𝛼= 𝑁/𝐷. If ¯𝛼> 0, a
+minimizer of Eq. (6) is one of the two Aart values bracketing ¯𝛼, or the nearest legal value when ¯𝛼lies outside the
+stored range. If ¯𝛼≤0, it is min Aart. Proof in Appendix B.2.
+Corollary 1 reduces the multiplier difficulty to a comparison of at most two adjacent deployable values.
+The multiplier is restricted to the deployable Aart, unlike the joint scaled-codebook solution of [18], and both
+boundary cases occur under asymmetric targets. Each candidate is scored under its own conditionally optimal
+deployable multiplier.
+3.2. Exact Incremental Verification over the Move Support
+For the 𝑖-th output row, let b
+𝑤𝑖be the current dequantized weight row and 𝑟𝑖the corresponding row of 𝑅raw,
+and maintain the half-gradient 𝑣𝑖= b
+𝑤𝑖𝐻raw −𝑟𝑖. If a legal candidate changes this row by 𝑑∈ℝ1×𝑛, then
+Δ𝐹= 2⟨𝑑, 𝑣𝑖⟩+ 𝑑𝐻raw𝑑⊤.
+(7)
+If 𝑑is supported only on an input index set 𝑆, both terms use only (𝑣𝑖)𝑆and (𝐻raw)𝑆𝑆, so every off-diagonal entry
+among the changed positions survives and the scoring cost is 𝑂(|𝑆|2). Acceptance updates b
+𝑤𝑖←b
+𝑤𝑖+ 𝑑and
+𝑣𝑖←𝑣𝑖+𝑑𝐻raw. In exact arithmetic Eq. (7) equals direct recomputation of Eq. (1). Floating point drifts the state,
+and Theorems 2–3 need a consistently evaluated Φ, so acceptance uses the recomputed Φ (Phi(z_best),
+Appendix E) or a periodic refresh. A 2D scale tile sums over the affected rows. Proposals may keep a damped
+𝐻prop = 𝐻raw + 𝜆𝐼; the verifier always uses (𝐻raw, 𝑅raw, 𝑐ref) under one normalization.
+Profiled incremental scoring (§3.1). Let 𝑉= Í
+𝑔𝛿𝑔¯𝑄𝑔be the dequantized weight without the global factor,
+𝑁= ⟨𝑅raw, 𝑉⟩𝐹, 𝐷= ⟨𝑉𝐻raw, 𝑉⟩𝐹; a local change to 𝑉updates (𝑁, 𝐷) incrementally (Eq. (C.3.1)), and the adjacent
+deployable values are then compared by Eq. (6). Every local candidate is scored under a re-optimized legal
+4
+
+
+CHALICE: Hardware-Legal Code and Scale
+Optimization for FP4 Quantization
+(a)  Configuration and criterion
+(b)  Why exactness is affordable
+(c)  Propose, verify, commit, then repeat
+Q
+σ1
+σ2
+σ3
+E8M0 / E4M3
+z=(Q,σ)
+α=α *
+art(z)
+re-derived
+per commit
+F(c
+W)=‖c
+WXc −Yref‖2
+F
+(Hraw,Rraw,cref) frozen
+Eq.(1)̄
+α
+α *
+art: ≤2 values, O(1)
+a1
+a2
+α
+S
+O(|S|2)
+(Hraw)SS
+state: cwi, vi
+ΔF=2
+­
+d,vi
+®
++dHrawd > on S
+Eq.(7)
+GPTQ
+GPTAQ
+PiSO
+DecoupleQ
+SOAR
+Nrow
+Ncode
+σ
+σ
+σ
+σ
+σ
+σ
+Npair
+Nco
+N(z)=Nco [Npair [Nrow [Ncode
+verifier: accept only if Φ(z) falls
+Eq.(1)
+rounds
+Φ
+accept: commit the lowest error
+reject: no candidate beats z
+pruned couplings bounded (Thm. 1)
+finite termination (Thm. 2)
+return is ε-locally optimal
+codes
+scales
+init: GaugeSweep
+revisit till none helps
+Alg. 1 · Eq.(9)
+next round
+2
+4
+1
+3
+Figure 4 | CHALICE at a glance. (a) Searched configuration 𝑧(codes 𝑄, scales 𝜎); multiplier re-derived per
+commit. (b) 𝛼∗
+art closed-form; Δ𝐹exact on support 𝑆(Eq. (7)). (c) Proposals scored by one frozen verifier,
+accepted only when Φ falls (Eq. (1)).
+global field without a round of 𝛼updates, which is what turns the multiplier difficulty into an 𝑂(1) increment.
+Global fields shared across tensors accumulate (𝑁, 𝐷, 𝑐ref) over their scope (derivation in Appendix B.3).
+Exact conditional-optimal rule for a code coordinate. The same incremental state yields the exact condi-
+tionally optimal solution for a single code coordinate. Let 𝑔( 𝑗) index the region of column 𝑗, with effective
+scale 𝜎𝑗(𝑠𝑔( 𝑗) for MXFP4, 𝛼𝛿𝑔( 𝑗) for NVFP4), i.e., b
+𝑤𝑖𝑗= 𝜎𝑗𝑞𝑖𝑗, 𝑞𝑖𝑗∈CE2M1. With the rest of row 𝑖fixed, the exact
+conditionally optimal 𝑞𝑖𝑗under the frozen objective is
+𝑞∗
+𝑖𝑗= ΠC
+
+𝑞𝑖𝑗−
+𝑣𝑖𝑗
+𝜎𝑗(𝐻raw) 𝑗𝑗
+
+,
+(8)
+where ΠC is nearest rounding onto CE2M1 (saturating out of range). Each coordinate costs 𝑂(1) and adds no
+state, because it reuses the 𝑣𝑖that the verifier already maintains. The code side of the neighborhood N (𝑧) is
+then fully specified, and the certificate of Theorem 3 covers both sides. The completing-the-square derivation,
+boundary cases such as (𝐻raw) 𝑗𝑗= 0, and the difference from GPTQ’s column-wise rule are in Appendix B.3.
+3.3. Coupled Native-Format Sweep
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+dense P(Q)
+never formed: O(n2) / row
+gray: weak but not zero
+keep three
+edge classes
+symmetrized
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+declared fP: kept edges only
+O(Kk) memory; diagonals kept: fPgg = Pgg
+strong coupling
+flip-risk pair
+move barrier
+Figure 5 | Sparse coupling graph: kept edges
+between scale-sharing regions, with the dropped
+part bounded by Theorem 1.
+The full 𝑃is dense over many regions and the joint labels cannot
+be enumerated. CHALICE keeps a sparse e𝑃with three kinds
+of edge: strong normalized couplings, edges that could flip a
+decision under the current residual, and edges responsible for
+single-move barriers. Each edge moves with its transpose and
+e𝑃𝑔𝑔= 𝑃𝑔𝑔. The solve is an anytime loop over 𝑧, the legal values
+of the 𝐾regions ((𝑄, 𝑠) for MXFP4, (𝑄, 𝛿) for NVFP4), with
+the deployment parameters given by 𝛼∗
+art(𝑧) of Eq. (6). Each
+round proposes from the cheapest class and accepts by Φ(𝑧)
+recomputed from Eq. (1). One round sweeps the neighborhood
+N (𝑧) = Nco(𝑧) ∪Npair(𝑧) ∪Nrow(𝑧) ∪Ncode(𝑧),
+(9)
+namely the single-region proposal band (Nco; the stored scale moved up to 𝑟steps, 𝑟=1 in production, along
+the E4M3 / E8M0 positive tables), the scales at both ends of a retained edge (Npair), the whole-row joint
+move of the intra-row Jacobi below (Nrow(𝑧)), and single code coordinates at their conditionally optimal value
+(Eq. (8)). Every commit re-solves 𝛼, so no move follows the global multiplier direction. Initialization uses
+fixed-code GaugeSweep, which takes the minimum-norm direction 𝑢= 𝑃(𝑄)+𝑏(𝑄) (𝑃(𝑄)+: Moore–Penrose
+pseudoinverse) and keeps candidates only at rounding breakpoints (Appendix B.4). The pruned part 𝐸= 𝑃−e𝑃
+5
+
+
+CHALICE: Hardware-Legal Code and Scale
+Optimization for FP4 Quantization
+is covered by the computable bound of Theorem 1 (Appendix B.5), 𝜀≥0 is the acceptance tolerance, and
+definitions and proofs are in Appendices B.5–B.6.
+The code stage changes 𝑄, hence 𝑃(𝑄) and 𝑏(𝑄); the scale stage changes 𝜎, hence the conditionally optimal
+code of Eq. (8). Each stage invalidates the conditional optimum of the other, so the round count is a budget
+parameter (procedure and termination in Algorithm 1, Appendix E).
+Intra-row proposals, whole-row adjudication. Sequential per-region execution would recompute row
+statistics after every region moves, at one commit per region (𝐾row = 𝑛/¯𝐵). CHALICE batches by one output row
+(intra-row Jacobi): from the pre-move row statistics b𝑣𝑖(row 𝑖of 𝑉) every region proposes on (𝐻raw)𝑔𝑔, the
+lowest profiled value is taken per region, and the proposals combine into a whole-row move 𝑑row. Once 𝛼is
+re-solved, the row is re-checked by Eq. (C.3.2) and accepted or discarded as a unit, with rows still moving
+one at a time. Preparation cost then does not depend on the proposal count (Appendix C), and a whole-row
+commit is adjudicated by the same criterion as direct recomputation of Eq. (1).
+4. Evaluations
+The experiments turn the single-cell measurements of §2.2 into cross-model and cross-layer statistics, and test
+each module of §3 on its own. Every run follows the protocol below.
+4.1. Settings
+• Models: Llama-3.1-8B (Dense/Llama) [25], Qwen3.5-9B (Dense/Qwen) and Qwen3.5-35B-A3B
+(MoE/Qwen, the model of Figure 3) [30], and Qwen3.8 Flash-Next-125B [29].
+• Calibration: WikiText-2 train [26], with 𝑇∈{1024, 2048, 4096} in three tiers; symmetric uses the FP
+input and asymmetric uses 𝑋quant from quantized predecessors. Evaluation and calibration token intervals
+do not overlap.
+• Baselines: GPTQ [9] (ICLR 2023), SOAR [4] (NVFP4 joint scale optimization with deployed scale
+separation), and a legal RTN artifact with one profiled frozen multiplier. A baseline ported to FP4
+microscaling keeps its own search procedure and objective; only the verifier is replaced by Eq. (1).
+• Metrics. PPL = WikiText-2 perplexity (↓); ARC-C/ARC-E [6] and PIQA [5] are zero-shot accuracies
+(↑); HS = HellaSwag [36]; MMLU [15] is 5-shot log-likelihood (↑); AIME = AIME25 [37] (avg@64);
+GPQA = GPQA-Diamond [31] (avg@10); Avg = mean of the reported accuracy columns (ARC-C through
+GPQA); Q = Qwen, FN = Flash-Next, L = Llama, and the BF16 reference is listed once per model. Avg is
+a per-block mean—seven accuracy columns for Qwen, five for Llama-3.1-8B, four for Llama-3.1-70B.
+Table 4 cumulates three ablation stages from RTN: ScaleSolve (the legal RTN artifact—one profiled, frozen
+multiplier—upgraded with the closed-form per-region scale solve of App. B.4), GMP (the analytic multiplier
+profile of §3.1, the closed form replacing the frozen multiplier), and EIV (the exact incremental verifier of §3.2,
+shipped together with the coupled native-format sweep CNS of §3.3).
+4.2. End-to-End Main Tables
+Main Results. No single baseline dominates. CHALICE is best on Avg in four of the ten blocks—both Q3.5-9B
+blocks, Llama-8B/MX by 0.05 and Llama-70B/NV by 0.18—SOAR in three, GPTQ in the two 125B blocks and
+RTN in Q3.5-35B/NV, and nine of the ten lie within 0.36 Avg of the best baseline; the exception, 0.65 on
+Q3.5-35B/MX, is the largest deficit in the table. The two formats separate. NVFP4 is the tighter block: the four
+methods span 0.36–1.77 Avg, the best is 0.50–2.51 below BF16, and CHALICE never trails by more than 0.36
+there. MXFP4 is the looser one: the span widens to 0.42–3.02 and the gap to BF16 to 0.73–8.54, and both of
+CHALICE’s largest gains over RTN are there (3.02 on Q3.5-9B/MX, 2.49 on 125B/MX). The format sets the
+lever: MXFP4 has one E8M0 scale per 32 weights and no global field, so gains come from the scale grid and the
+codes; NVFP4 adds an FP32 multiplier re-derived per candidate, the step Table 4 prices at +0.37. PPL is no
+guide (its within-block spread averages 0.17 on Qwen and 0.55 on Llama, and the orderings cross), so the
+accuracy columns carry the comparison: CHALICE takes ARC-C in six blocks, AIME in three and MMLU in
+three, while the legal do-nothing artifact keeps PIQA in four. What separates the methods is the criterion rather
+than the search—at most 2.81% of the off-diagonal Hessian energy is within-region (Table 3) and legalization
+still rewrites 13.1–26.8% of the codes—and Table 4 prices the three modules at +0.40, +0.37 and +0.73 Avg,
+1.50 over RTN. Every Avg win is on a dense model and no dense block trails by more than 0.36, whereas both
+MoE blocks trail, on the routed rows with the weakest held-out coupling (ICC 0.65–0.70); on 125B/NV, where
+6
+
+
+CHALICE: Hardware-Legal Code and Scale
+Optimization for FP4 Quantization
+Table 1 | Qwen models. NVFP4 (NV) and MXFP4 (MX) blocks; best per block in bold.
+Model
+Fmt
+Method
+PPL
+ARC-C
+ARC-E
+HS
+PIQA
+MMLU
+AIME
+GPQA
+Avg
+Q3.5-9B
+NV
+BF16
+7.93
+55.71
+74.20
+78.03
+80.03
+69.97
+73.80
+78.64
+72.91
+RTN
+8.40
+55.97
+75.71
+76.69
+79.32
+69.81
+58.80
+73.64
+69.99
+SOAR
+8.31
+53.83
+72.60
+76.95
+79.76
+68.71
+58.54
+73.94
+69.19
+GPTQ
+8.30
+55.37
+77.39
+76.40
+80.30
+73.45
+57.40
+72.47
+70.40
+CHALICE
+8.39
+56.48
+76.09
+76.50
+80.25
+70.21
+61.35
+75.86
+70.96
+MX
+RTN
+9.13
+52.55
+74.32
+74.05
+78.40
+65.06
+26.30
+62.67
+61.91
+SOAR
+9.19
+54.09
+75.08
+74.56
+78.29
+65.09
+28.22
+65.55
+62.98
+GPTQ
+9.11
+52.98
+74.83
+74.79
+78.67
+75.32
+26.25
+67.77
+64.37
+CHALICE
+9.06
+54.77
+75.96
+74.64
+78.78
+75.09
+27.81
+67.47
+64.93
+Q3.5-35B-A3B
+NV
+BF16
+6.48
+62.03
+79.37
+82.56
+83.24
+84.86
+85.68
+83.03
+80.11
+RTN
+6.78
+58.53
+78.74
+81.21
+82.48
+83.30
+80.10
+81.52
+77.98
+SOAR
+6.86
+58.95
+79.58
+81.05
+82.31
+83.54
+79.43
+80.91
+77.97
+GPTQ
+6.86
+59.47
+78.32
+81.16
+81.88
+83.42
+78.28
+80.15
+77.53
+CHALICE
+6.86
+59.72
+78.57
+80.88
+82.04
+83.32
+78.28
+80.56
+77.62
+MX
+RTN
+7.44
+58.10
+77.94
+79.56
+80.95
+82.65
+67.65
+79.59
+75.21
+SOAR
+7.46
+60.66
+79.37
+79.79
+81.12
+82.71
+67.29
+80.30
+75.89
+GPTQ
+7.36
+58.53
+79.29
+79.80
+80.90
+82.25
+69.32
+80.10
+75.74
+CHALICE
+7.37
+59.13
+79.16
+80.30
+81.01
+82.30
+65.78
+78.98
+75.24
+Q3.8-FN-125B
+NV
+BF16
+4.50
+63.56
+79.29
+87.54
+83.84
+87.08
+88.23
+87.47
+82.43
+RTN
+5.02
+62.20
+77.48
+85.69
+82.53
+82.17
+82.65
+83.23
+79.42
+SOAR
+4.92
+61.26
+78.15
+86.04
+82.42
+83.86
+84.21
+83.88
+79.97
+GPTQ
+4.84
+62.03
+77.18
+86.07
+81.82
+83.47
+84.32
+86.51
+80.20
+CHALICE
+4.83
+60.06
+75.25
+86.23
+82.42
+84.11
+85.57
+85.25
+79.84
+MX
+RTN
+5.65
+61.94
+80.30
+84.94
+82.10
+80.62
+78.28
+85.90
+79.15
+SOAR
+5.51
+61.09
+79.54
+85.30
+81.77
+81.33
+81.61
+85.15
+79.40
+GPTQ
+5.20
+61.94
+78.36
+86.08
+81.93
+81.14
+91.97
+90.45
+81.70
+CHALICE
+5.22
+60.75
+78.57
+86.04
+82.04
+81.86
+92.86
+89.34
+81.64
+the four methods fit inside 0.78 Avg with the best 2.23 below BF16, the 0.36 deficit is confined to the two ARC
+columns. What repeats is the ranking, not any single 0.1 inside the protocol’s ±0.9-point band (§4.4).
+4.3. Layer-Level Fidelity
+The single-cell conclusions of Figure 3 are tested against whole-model distributions, and Φ is tested against
+held-out data.
+Table 3 | Whole-model coupling audit by
+projection family. Q3.5-35B-A3B (MoE),
+NVFP4. Metrics in text.
+Attention
+Routed
+Metric
+QKV in
+out
+gate/up
+down
+Within-region (%)
+0.35
+0.90
+0.69
+2.81
+Proxy penalty (×)
+1.71
+2.60
+11.92
+4.69
+Held-out ICC
+0.85
+0.86
+0.70
+0.65
+Rewritten (%)
+24.5
+26.6
+13.1
+26.8
+Table 3 audits the MoE model with four metrics, one per
+projection family. Within-region share is the off-diagonal Hes-
+sian energy inside a scale-sharing region, all that a per-region
+criterion sees. Decoupled-proxy penalty is the ratio of 𝐹for a
+block-decoupled exhaustive-optimal artifact to 𝐹for the pro-
+duction single-round solve under the true Hessian; above one,
+decoupling degrades. Held-out ICC (intraclass correlation) is
+the agreement of coupling directions between disjoint calibra-
+tion halves, and rewritten is the fraction of codes that error
+feedback changes after legalization. The within-region share
+never exceeds 3%, so the off-diagonal energy is overwhelmingly cross-region (Obs. 2). The penalty exceeds
+one on every projection, 1.71–2.60× on attention and 4.69–11.92× on the routed path, so block decoupling
+degrades under the true Hessian along both paths. The routed columns carry the weakest held-out agreement
+(ICC 0.65–0.70 against 0.85–0.86), matching their underdetermined per-expert Gram matrices: gate cells stay
+below full rank at 2048 tokens in 99% of the cases (Figure 3b), and they are the rows the end-to-end tables
+protect least well.
+7
+
+
+CHALICE: Hardware-Legal Code and Scale
+Optimization for FP4 Quantization
+Table 2 | Llama-3.1 models. Left block: 8B; right block: 70B. Metrics as in Table 1; 8B Avg over five accuracy
+columns, 70B Avg over its four zero-shot columns.
+Llama-3.1-8B
+Llama-3.1-70B
+Fmt Method
+PPL
+ARC-C
+ARC-E
+HS
+PIQA
+MMLU
+Avg
+PPL
+ARC-C
+ARC-E
+HS
+PIQA
+MMLU
+Avg
+NV
+BF16
+7.11
+55.03 79.75 79.27 80.90 68.28 72.65
+3.71
+63.22 83.75 84.64 83.73 82.11 78.84
+RTN
+7.78
+53.24 77.35 77.63 79.86 65.03 70.62
+4.431 62.62 83.08 83.82 83.13 80.33 78.16
+SOAR
+7.71
+53.58 78.78 77.43 79.10 65.86 70.95
+4.358 61.68 82.87 84.02 84.27 80.65 78.21
+GPTQ
+7.73
+51.55 77.21 76.98 79.23 64.92 69.98
+4.54
+62.79 83.54 83.72 83.29 80.56 78.34
+CHALICE
+7.76
+53.66 78.15 76.73 79.48 65.14 70.63
+4.487 63.65 83.50 83.80 83.13 80.38 78.52
+MX
+RTN
+8.79
+50.59 74.49 75.38 77.58 60.73 67.75
+7.03
+61.68 83.33 83.03 82.15 78.33 77.55
+SOAR
+8.79
+50.59 74.57 75.34 79.05 60.68 68.05
+5.128 62.20 84.09 82.95 83.13 79.16 78.09
+GPTQ
+8.84
+52.38 73.73 75.49 77.52 61.49 68.12
+5.36
+62.11 82.57 82.84 82.75 79.37 77.57
+CHALICE
+8.80
+50.42 75.71 75.44 77.96 61.33 68.17
+5.376 62.45 83.37 82.62 83.40 79.46 77.96
+4.4. Module Ablations
+Table 4 | Cumulative ablation from RTN.
+Qwen3.5-9B, NVFP4; best in bold.
+Method
+Wiki2↓
+Avg.↑
+Loss↓
+RTN
+9.283
+43.23
+3.82
++ ScaleSolve
+9.159
+43.63
+3.43
++ GMP
+9.387
+44.00
+3.47
++ EIV
+8.805
+44.73
+3.13
+GPTQ
+9.114
+43.13
+3.78
+Table 4 adds one component per row, with rung definitions
+in §4.1. ScaleSolve keeps the single frozen multiplier; from
+GMP on the gauge grid of Appendix B.4 is in use, and loss is
+measured on the calibration stream the solver reduces (Table 5
+keeps the held-out variant).
+The rungs are complementary rather than additive. Scale-
+Solve runs no search at all—one frozen multiplier and one
+closed-form solve per region—and already delivers 0.39 of the
+0.69 layer-loss reduction (3.82 to 3.13) and 0.40 of the 1.50
+Avg. EIV turns that fidelity into end-to-end accuracy: a further
+0.34 loss and 0.73 Avg, and, with the coupled sweep, the largest Wiki2 step of the ladder (0.58, to 8.805, 0.31
+under GPTQ). The division of labour is as designed: the solve supplies fidelity, the verifier the acceptance.
+GMP isolates the multiplier step and is shipped in combination, not alone. It lifts Avg to 44.00 (+0.37)
+while loss stays at 3.47, within 1.2% of the previous rung: the step changes one global constant on an artifact
+that already carries a profiled frozen multiplier, so headroom is small and the effect appears in the accuracy
+mean instead. The production row, with profile and verifier shipped together, achive the best accuracy around
+all settings.
+Table 5 | Coupling window 𝑏(Qwen3-8B,
+NVFP4); best in bold.
+𝑏
+Grp.
+Wiki2↓
+Avg.↑
+Loss↓
+16
+1
+10.1018
+42.80
+12.35
+32
+2
+10.1441
+42.67
+9.97
+64
+4
+10.1267
+43.03
+12.24
+128★
+8
+10.0948
+43.17
+10.50
+256
+16
+10.1072
+43.43
+14.14
+Coupling window. Table 5 sweeps the Hessian block size 𝑏used
+when solving group scales: 𝑏=16 is the native scale-sharing
+region, larger 𝑏couples more regions, Grp. counts coupled
+regions, and ★marks the production value. Layer loss is the
+mean relative squared error between BF16 and quantized block
+outputs over all 36 layers on 8×2048 held-out tokens, each run
+with its own quantized prefix; a global ratio, it is dominated
+by high-norm tokens.
+The sweep is not monotone: loss bottoms at 𝑏=32 (9.97),
+Avg peaks at 𝑏=256 (43.43). At 𝑏=128 Wiki2 is best (10.0948),
+loss and Avg within 0.53 and 0.26 points of their optima; without the sweep, verifier and gauge fixed, they
+read 10.0710 PPL, 42.73 Avg and 13.70% loss.
+Table 6 | Coupled-sweep budget. W2 PPL, loss
+and s/layer vs. max_sweeps; ★: production (3).
+Sweeps
+PPL
+Loss
+s/layer
+1
+10.12
+15.39%
+84
+2
+10.12
+13.53%
+164
+3 ★
+10.09
+10.50%
+235
+5
+10.13
+8.51%
+417
+8
+10.08
+7.03%
+756
+Table 6 reports the round budget. Layer loss falls mono-
+tonically with the number of sweeps, from 15.39% at one to
+7.03% at eight, but the gain does not carry over to end-to-end
+accuracy: WikiText-2 PPL spans only 0.05 across the whole
+ladder and is not monotone. Since the quantization wall clock
+grows nearly linearly with the budget (84 to 756 s per layer),
+we keep three sweeps as the production setting: 10.50% layer
+loss at 235 s, against 7.03% at 756 s for eight.
+8
+
+
+CHALICE: Hardware-Legal Code and Scale
+Optimization for FP4 Quantization
+4.5. Quantization Cost
+Table 7 | One NVFP4 pass on one H20
+(96 GB).
+Model
+Method
+s/layer
+Full
+Peak
+Q3.5-9B
+GPTQ
+43.8
+0.39
+12.17
+CHALICE
+233
+2.07
+13.52
+Q3.5-35B
+GPTQ
+715
+7.9
+4.59
+CHALICE
+2278
+25.3
+4.06
+Q3.8-125B
+GPTQ
+1701
+22.7
+7.15
+CHALICE
+5798
+77.3
+6.16
+Table 7 times one quantization pass end to end. We run the
+production pipeline single-process on one NVIDIA H20 (96 GB,
+no tensor parallelism) and record, per model, the per-layer wall
+clock, the total GPU-hours of the pass, and the peak allocation
+reached during it.
+Time. The overhead over GPTQ is a per-layer constant of 3.2–
+5.3× that does not grow with model size: a full NVFP4 pass
+on the 124.8B model costs 77 GPU·h against 23 for GPTQ. The
+ratio is largest on the dense 9B, where wide matrices make a
+GPTQ pass cheap, and falls to 3.2–3.4× on the MoE models.
+The cost is paid once, offline, and inference is unaffected.
+Memory. Peak memory follows the widest projection rather than the parameter count: the 9B dense model
+(𝑛=4096, 12288-wide MLP) is the heaviest cell at 12.2–13.5 GiB, while the 36B MoE needs 4.1–4.6 GiB.
+CHALICE exceeds GPTQ by at most 1.35 GiB (+11% at 9B) and uses 0.5–1.0 GiB less on both MoE models. The
+machine is Hopper, which has no FP4 tensor cores, so wall clock measures solver cost rather than deployed
+operator throughput.
+5. Related Work
+Native microscaling formats and legal-scale search. The MX family is defined in [32]. A scale-sharing region
+collects the positions that share one stored scale: 1×32 microblocks in MXFP4, 1×16 in NVFP4, or a 2D tile in a
+given implementation. Legal-scale search is exact inside one microblock and independent across microblocks
+in the work above. SOAR [4] comes closest to code/scale alternation: it updates the NVFP4 global and local
+scales jointly, separates a high-precision controller from the stored legal scale, and scores weight-space MSE
+under an identity input-side Hessian.
+Data-aware PTQ and error compensation. One line approximates the output error with layer-input statistics
+and propagates the residual during column-wise quantization [9]. Another alternates discrete codes with a
+continuous scale or zero-point, with a convergence analysis [13, 17]. Later work fixes codes and updates the
+continuous scale through the cross-group Hessian [19], or turns the piecewise RTN assignment versus continuous
+scale into a data-aware channel-wise scale solve interleaved with error correction [1]. Under sequential PTQ the
+current layer’s effective input already reflects prior quantization, which motivates asymmetric calibration [22];
+the reference output itself can also be refined [21]. Assignment, scale and error compensation interact in all of
+these, and none constrains the deployed scale to E8M0 / E4M3. CHALICE takes their objectives as given: the
+sequential-PTQ line decides what to approximate [9, 21, 22], and CHALICE decides how legal native FP4 weight
+parameters approximate it.
+Gradient-based scale learning and MoE calibration. FOCUS [33] trains continuous shadow variables behind
+legal E8M0 / E4M3 scales with STE and end-to-end distillation, which is QAT-style calibration; CHALICE is a
+discrete PTQ solver with no backpropagation and no optimizer state. For MoE, prior work handles inter-expert
+sampling imbalance, sparse expert calibration and routing-aware weighting [10, 16, 28]. These change how
+statistics are collected, not what is optimized: with pre-frozen per-expert sufficient statistics (𝐻𝑒, 𝑅𝑒, 𝑐𝑒) for
+expert 𝑒(the per-expert form of Eq. (2)), native legal FP4 optimization keeps the same formulation. GGUF
+K-quants [11, 12] pack codes, sub-block metadata and superblock coefficients into one hierarchical artifact,
+the same picture of low-bit PTQ as a problem over the full deployment parameters.
+6. Conclusion
+Native FP4 puts the scale inside the artifact, so the quantizer chooses among finitely many deployable configu-
+rations. CHALICE searches that set under one frozen objective: a closed-form global multiplier per candidate,
+an exact incremental verifier, a coupled sweep with a computable bound on the dropped edges. At most 2.81%
+of the coupling energy is within-region, and decoupled solving costs 1.71–2.60× on attention and 4.69–11.92×
+on the routed path. The end-to-end margin is narrower: PPL is decided within 0.1, and the ablation pays 0.04
+PPL for layer loss 15.46→12.35. One pass costs 3.2–5.3× GPTQ and at most 1.35 GiB of extra memory.
+9
+
+
+CHALICE: Hardware-Legal Code and Scale
+Optimization for FP4 Quantization
+References
+[1] Juan Amboage, Pablo Monteagudo-Lago, Ian Colbert, Giuseppe Franco, and Nicholas Fraser. Optimal
+post-training quantization scales and where to find them, 2026. URL https://arxiv.org/abs/2606.
+10890.
+[2] Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L. Croci, Bo Li, Pashmina Cameron, Martin Jaggi,
+Dan Alistarh, Torsten Hoefler, and James Hensman. QuaRot: Outlier-free 4-bit inference in rotated LLMs,
+2024. NeurIPS 2024.
+[3] Ayghri. Qwantize: Optimal quantization methods for block-scaled formats. https://github.com/
+ayghri/qwantize, 2026. Software documentation.
+[4] Chengzhu Bao, Xianglong Yan, Zhiteng Li, Guangshuo Qin, Guanghua Yu, and Yulun Zhang. Soar: Scale
+optimization for accurate reconstruction in nvfp4 quantization, 2026. URL https://arxiv.org/abs/
+2605.12245.
+[5] Yonatan Bisk, Rowan Zellers, Ronan Le Bras, Jianfeng Gao, and Yejin Choi. PIQA: Reasoning about
+physical commonsense in natural language, 2019. URL https://arxiv.org/abs/1911.11641. AAAI
+2020.
+[6] Peter Clark, Isaac Cowhey, Oren Etzioni, Tushar Khot, Ashish Sabharwal, Carissa Schoenick, and Oyvind
+Tafjord. Think you have solved question answering? a new dataset for elementary-level science questions,
+2018. URL https://arxiv.org/abs/1803.05457. ARC-Challenge / ARC-Easy.
+[7] Jack Cook, Junxian Guo, Guangxuan Xiao, Yujun Lin, Keith Wyss, Mahdi Nazemi, Asit Mishra, Carlo
+del Mundo, Tijmen Blankevoort, and Song Han. Four over six: More accurate nvfp4 quantization with
+adaptive block scaling, 2026. URL https://arxiv.org/abs/2512.02010.
+[8] Vage Egiazarian, Roberto L. Castro, Denis Kuznedelev, Andrei Panferov, Eldar Kurtic, Shubhra Pandit,
+Alexandre Marques, Mark Kurtz, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. Bridging the gap
+between promise and performance for microscaling fp4 quantization, 2026. URL https://arxiv.org/
+abs/2509.23202. ICLR 2026.
+[9] Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. Gptq: Accurate post-training quantization
+for generative pre-trained transformers, 2023. URL https://arxiv.org/abs/2210.17323. ICLR
+2023.
+[10] Zhongqian Fu, Tianyi Zhao, Ning Ding, Xianzhi Yu, Xiaosong Li, Yehui Tang, and Yunhe Wang. Eaquant:
+Enhancing post-training quantization for moe models via expert-aware optimization, 2026. URL https:
+//arxiv.org/abs/2506.13329.
+[11] ggml-org. Gguf: Gpt-generated unified format specification (k-quant superblock layout). https://
+github.com/ggml-org/gguf, 2025. Format specification.
+[12] ggml-org. llama.cpp quantization format documentation. https://github.com/ggml-org/llama.
+cpp/blob/master/tools/quantize/README.md, 2025. Software documentation.
+[13] Yi Guo, Fanliu Kong, Xiaoyang Li, Hui Li, Wei Chen, Xiaogang Tian, Jinping Cai, Yang Zhang, and Shouda
+Liu. decoupleq: Towards 2-bit post-training uniform quantization via decoupling parameters into integer
+and floating points, 2024. URL https://arxiv.org/abs/2404.12759.
+[14] Tanmaey Gupta, Hayden Prairie, Xiaoxia Wu, Reyna Abhyankar, Qingyang Wu, Austin Silveria, Pragaash
+Ponnusamy, Jue Wang, Ben Athiwaratkun, Leon Song, Tri Dao, Daniel Y. Fu, and Chris De Sa. Search
+your block floating point scales!, 2026. URL https://arxiv.org/abs/2605.12464. MLSys 2026.
+[15] Dan Hendrycks, Collin Burns, Steven Basart, Andy Zou, Mantas Mazeika, Dawn Song, and Jacob Stein-
+hardt. Measuring massive multitask language understanding, 2021. URL https://arxiv.org/abs/
+2009.03300. ICLR 2021.
+[16] Xing Hu, Zhixuan Chen, Dawei Yang, Zukang Xu, Chen Xu, Zhihang Yuan, Sifan Zhou, and Jiangyong Yu.
+Moequant: Enhancing quantization for mixture-of-experts large language models via expert-balanced
+sampling and affinity guidance, 2025. URL https://arxiv.org/abs/2505.03804. ICML 2025.
+10
+
+
+CHALICE: Hardware-Legal Code and Scale
+Optimization for FP4 Quantization
+[17] Tianjian Huang, Prajwal Singhania, Maziar Sanjabi, Pabitra Mitra, and Meisam Razaviyayn. Alternating
+direction method of multipliers for quantization, 2021. URL https://arxiv.org/abs/2009.03482.
+[18] Yerlan Idelbayev, Pavlo Molchanov, Maying Shen, Hongxu Yin, Miguel A. Carreira-Perpinan, and Jose M.
+Alvarez. Optimal quantization using scaled codebook. In Proceedings of the IEEE/CVF Conference on
+Computer Vision and Pattern Recognition (CVPR), pp. 12095–12104, June 2021.
+[19] Junhan Kim, Gukryeol Lee, Seungwoo Son, Jeewook Kim, and Yongkweon Jeon. Two-stage grid opti-
+mization for group-wise quantization of llms, 2026. URL https://arxiv.org/abs/2602.02126.
+[20] Olivier Ledoit and Michael Wolf.
+A well-conditioned estimator for large-dimensional covariance
+matrices.
+Journal of Multivariate Analysis, 88(2):365–411, Feb 2004.
+ISSN 0047-259X.
+doi:
+10.1016/s0047-259x(03)00096-4. URL http://dx.doi.org/10.1016/S0047-259X(03)00096-4.
+[21] Shuaiting Li, Juncan Deng, Kedong Xu, Rongtao Deng, Hong Gu, Minghan Jiang, Haibin Shen, and
+Kejie Huang. Rethinking residual errors in compensation-based llm quantization, 2026. URL https:
+//arxiv.org/abs/2604.07955. ICLR 2026.
+[22] Yuhang Li, Ruokai Yin, Donghyun Lee, Shiting Xiao, and Priyadarshini Panda. Gptaq: Efficient finetuning-
+free quantization for asymmetric calibration, 2025. URL https://arxiv.org/abs/2504.02692.
+ICML 2025.
+[23] Li Lin and Xiaojun Wan. Scalesweep: Accurate nvfp4 post-training quantization of llms via block scale
+initialization, 2026. URL https://arxiv.org/abs/2606.07618.
+[24] Zechun Liu, Changsheng Zhao, Igor Fedorov, Bilge Soran, Dhruv Choudhary, Raghuraman Krishnamoorthi,
+Vikas Chandra, Yuandong Tian, and Tijmen Blankevoort. SpinQuant: LLM quantization with learned
+rotations, 2024. ICLR 2025.
+[25] Llama Team, AI @ Meta. The Llama 3 herd of models, 2024. URL https://arxiv.org/abs/2407.
+21783.
+[26] Stephen Merity, Caiming Xiong, James Bradbury, and Richard Socher. Pointer sentinel mixture models,
+2016. URL https://arxiv.org/abs/1609.07843. WikiText-2 benchmark.
+[27] NVIDIA. Nvidia tensorrt model optimizer: Local-hessian weight scaling for nvfp4. https://nvidia.
+github.io/Model-Optimizer/announcements/local-hessian.html, 2026.
+Software docu-
+mentation.
+[28] Guangshuo Qin, Zhiteng Li, Zheng Chen, Weihang Zhang, Linghe Kong, and Yulun Zhang. Veq: Modality-
+adaptive quantization for moe vision-language models, 2026. URL https://arxiv.org/abs/2602.
+01037.
+[29] Zihan Qiu, Zekun Wang, Xiao Li, Yanpeng Li, Yang Xu, Yixuan Wang, Huaqing Zhang, Rui Men, Bochao
+Mao, Chengruidong Zhang, Fan Zhou, Hao Luo, Haofeng Huang, Haoran Lian, Haoyan Huang, Hongqing
+Chen, Jianwei Zhang, Jing Xu, Junjie Wang, Langshi Chen, Liangyu Wang, Linlang Jiang, Man Yuan,
+Minmin Sun, Peng Jin, Siqi Zhang, Siyu Wang, Xingzhang Ren, Yakai Wang, Yi Zhang, Yiming Dong,
+Yizhong Cao, Yubo Ma, Yunfei Mao, Bo Zheng, and Dayiheng Liu. On the design of Qwen3.8-Next
+architecture: Evaluation, efficiency, and training stability, 2026. URL https://arxiv.org/abs/2608.
+30320.
+[30] Qwen Team. Qwen3.5: Towards native multimodal agents, 2026. URL https://qwen.ai/blog?id=
+qwen3.5. Model release.
+[31] David Rein, Betty Li Hou, Asa Cooper Stickland, Jackson Petty, Richard Yuanzhe Pang, Julien Dirani,
+Julian Michael, and Samuel R. Bowman. GPQA: A graduate-level google-proof q&a benchmark, 2023.
+URL https://arxiv.org/abs/2311.12022. GPQA-Diamond.
+[32] Bita Darvish Rouhani, Ritchie Zhao, Ankit More, Mathew Hall, Alireza Khodamoradi, Summer Deng, Dhruv
+Choudhary, Marius Cornea, Eric Dellinger, Kristof Denolf, Stosic Dusan, Venmugil Elango, Maximilian
+Golub, Alexander Heinecke, Phil James-Roxby, Dharmesh Jani, Gaurav Kolhe, Martin Langhammer,
+Ada Li, Levi Melnick, Maral Mesmakhosroshahi, Andres Rodriguez, Michael Schulte, Rasoul Shafipour,
+Lei Shao, Michael Siu, Pradeep Dubey, Paulius Micikevicius, Maxim Naumov, Colin Verrilli, Ralph
+11
+
+
+CHALICE: Hardware-Legal Code and Scale
+Optimization for FP4 Quantization
+Wittig, Doug Burger, and Eric Chung. Microscaling data formats for deep learning, 2023. URL https:
+//arxiv.org/abs/2310.10537.
+[33] Xianglong Yan, Hong Liu, Chengzhu Bao, Tianao Zhang, Guanghua Yu, Jianchen Zhu, and Yulun
+Zhang. Focus: Fp4 optimization via coupled-relaxation and dual-granularity scaling, 2026. URL https:
+//arxiv.org/abs/2608.01847.
+[34] Hongyi Yao, Pu Li, Jian Cao, Xiangcheng Liu, Chenying Xie, and Bingzhang Wang. Rapq: Rescuing
+accuracy for power-of-two low-bit post-training quantization, 2022. URL https://arxiv.org/abs/
+2204.12322. IJCAI 2022.
+[35] Hao Yu, Zheng Li, Dayiheng Liu, and Jianwei Zhang. H-Scale: Hessian-Guided Scale Refinement for
+NVFP4 Sub-Byte LLM Inference, 2026. URL https://arxiv.org/abs/2608.28113.
+[36] Rowan Zellers, Ari Holtzman, Yonatan Bisk, Ali Farhadi, and Yejin Choi. HellaSwag: Can a machine really
+finish your sentence?, 2019. URL https://arxiv.org/abs/1905.07830. ACL 2019.
+[37] Yifan Zhang and Math-AI Team. American invitational mathematics examination (AIME) 2025, 2025.
+URL https://huggingface.co/datasets/math-ai/aime25. AIME25 benchmark.
+A. Notation and Conventions
+Notation table. The table lists the core symbols and where each is defined. Symbols used only locally are
+defined where they appear, and appendix equations are numbered (C.1.1) and so on.
+Table 8 | Core symbols used throughout the paper.
+Symbol
+Meaning
+Defined in
+— Data, objective, and statistics —
+𝑚, 𝑛, 𝑇
+Layer dimensions; number of calibration tokens
+§2.1
+𝑊, b
+𝑊
+Floating-point weights; their dequantized image
+§2.1
+𝑋𝑐, 𝑌ref
+Deployment input; reference output
+Eq. (1)
+𝑋quant
+Inputs from already-quantized predecessors
+§4.1
+𝐹
+Layer-output reconstruction objective
+Eq. (1)
+𝐻raw, 𝑅raw, 𝑐ref
+Sufficient statistics of Eq. (2)
+Eq. (2)
+𝑒; 𝐻𝑒, 𝑅𝑒, 𝑐𝑒, 𝑇𝑒
+MoE expert index; its statistics and token count
+App. B.1
+— Quantized configuration —
+CE2M1
+E2M1 code alphabet
+§2.1
+SE8M0, SE4M3
+Legal scale alphabets (MX / NV)
+§2.1
+Aart
+Admissible global multipliers (0 excluded)
+§2.1
+ΠC, ΠS
+Legalization: RTN with saturation
+Eq. (8), App. D
+𝐾, 𝑄
+Number of regions; the code matrix
+§2.1
+𝑀𝑔, ¯𝑄𝑔
+Region-𝑔mask; masked codes
+§2.1
+𝑠; 𝛿
+Stored scales: MX blocks / NV locals
+§2.1
+𝛼; 𝛾
+Global multiplier; stored inverse 𝛾= 1/𝛼
+§3.1, App. B.2
+𝑧; Ω
+A configuration; the feasible set
+§3.3, App. B.6
+— Quadratic form and multiplier —
+𝑃(𝑄), 𝑏(𝑄)
+Scale-space coupling matrix and linear term
+Eq. (3)
+𝑃(𝑄)+, ker 𝑃
+Pseudoinverse and null space of 𝑃(𝑄)
+App. B.2
+𝑁, 𝐷
+Linear / quadratic coefficients in 𝛼
+§3.1
+𝛼∗, 𝛼∗
+art, ¯𝛼
+Conditional optima of the multiplier
+Eq. (5), (6)
+𝐹∗
+Profiled relaxation (𝛼∗substituted back)
+Eq. (C.1.2)
+— Moves, scores, and screening —
+𝑉= Í
+𝑔𝛿𝑔¯𝑄𝑔
+Dequantized weights before 𝛼
+§3.2
+𝑖, 𝑗, 𝑔( 𝑗), 𝜎𝑗
+Indices; region of a column and its effective scale
+§3.2
+𝑥𝑗, 𝑞𝑖𝑗
+Dequantized weight 𝜎𝑗𝑞𝑖𝑗; its E2M1 code
+§3.2
+𝑞∗
+𝑖𝑗
+Exact conditionally optimal code
+Eq. (8)
+𝑣𝑖, 𝑟𝑖; 𝑟𝑠
+Half-gradient 𝑣𝑖; row 𝑟𝑖of 𝑅raw; scale-space half-gradient 𝑟𝑠
+Eq. (7), (C.5.1)
+𝑑; 𝑆
+A candidate move; the move’s support
+Eq. (7)
+Continued on the next page.
+12
+
+
+CHALICE: Hardware-Legal Code and Scale
+Optimization for FP4 Quantization
+Table 8, continued from the previous page.
+Symbol
+Meaning
+Defined in
+𝑢= 𝑃(𝑄)+𝑏(𝑄)
+Minimum-norm warm start (GaugeSweep)
+§3.3, App. B.4
+e𝑃, 𝐸
+Sparse coupling; omitted part 𝐸= 𝑃−e𝑃
+§3.3
+Δ𝐹; Δ𝐹𝑃, f
+Δ𝐹
+Objective increments: exact / sparse
+Eq. (7), (C.5.2)
+𝐴, 𝑑𝐴; D𝐴
+Active set; candidate moves submitted
+Thm. 1
+𝜌𝐴
+Screening bound on ∥𝐸𝐴𝐴∥2
+Thm. 1
+— Guarantees and complexity —
+Φ(𝑧), Φmin
+Profiled hard objective; its minimum
+App. B.6
+N (𝑧)
+Neighborhood of Theorem 3
+Eq. (9)
+V𝑖𝑔, 𝑟
+Legal proposal band; its radius
+Eq. (9)
+𝐾row, 𝐵, 𝑘, 𝐿
+Regions/row, move width, kept edges, candidates
+App. C
+Notation conventions. A few names carry more than one meaning, and the dimension of the argument
+separates them. (i) 𝑑is a weight-space vector in ℝ1×𝑛in Eq. (7) and Eq. (C.3.1), and a scale-space vector in ℝ𝐾
+in Appendix B.5. (ii) 𝑟𝑖is the 𝑖-th output row of 𝑅raw, 𝑟𝑠is the scale-space half-gradient, and the subscript-free
+𝑟is the radius of the legal proposal band. (iii) 𝐵is the input width of a move; 𝑏(𝑄) is the linear term of the
+scale-space quadratic. (iv) A lone 𝑐(Eq. (C.4.1)) is a rescaling scalar, unrelated to 𝑐ref or 𝑐𝑒. (v) In Appendix B.1,
+𝑒is an expert index in the MoE part and a weight-error vector in the counterexample. (vi) 𝐹appears as
+𝐹( b
+𝑊; 𝑋𝑐, 𝑌ref) (Eq. (1)), 𝐹( b
+𝑊) (Eq. (C.1.1)), 𝐹(𝑄, 𝑠) (§2.1) and the inline 𝐹(𝛼, 𝛿, 𝑄) of §2.1: one objective under
+four parameterizations, told apart by the dimension of the argument. Calligraphic letters C, S, A, D, N, V and
+Ω denote sets or operators, never the plain-letter quantities 𝐴, 𝐷, 𝑒or 𝐸.
+Two conventions for the sufficient statistics. The three items of Eq. (2) may be divided by 𝑇together to
+switch to a per-token average, which leaves the argmin unchanged; dividing only one of them no longer
+reproduces Eq. (1). Candidates may also be generated with the damped 𝐻prop = 𝐻raw + 𝜆𝐼(𝜆≥0, a shrinkage
+of the Ledoit–Wolf type [20]) for numerical stability. They are compared and accepted under the frozen 𝐻raw,
+so every candidate is scored by the same objective. The second convention is what Appendix B.1 leans on when
+a cold expert’s Hessian is rank deficient.
+B. Derivations and Proofs
+B.1. Algebraic Expansion of the Objective and a Coupling Counterexample
+Quadratic expansion of Eq. (1). Substituting Eq. (2) into Eq. (1) and expanding gives
+𝐹( b
+𝑊) = tr b
+𝑊𝐻raw b
+𝑊⊤ −2⟨𝑅raw, b
+𝑊⟩𝐹+ 𝑐ref.
+(C.1.1)
+The MoE expert case. §2.1 states the solver for one linear layer and its actual input; the MoE case follows
+without change. Expert bucketing adds nothing beyond expert-wise sufficient statistics: each expert 𝑒sees
+only its routed tokens, so (𝐻𝑒, 𝑅𝑒, 𝑐𝑒) follow Eq. (2) verbatim and the solver is unchanged. Because 𝐻𝑒, 𝑅𝑒
+accumulate 𝑇𝑒token terms rather than averaging them, hot experts weigh more, which matches the deployed
+total output error; averaging would target a different statistic. A rank-deficient 𝐻𝑒for a cold expert (𝑇𝑒< 𝑛)
+stalls inverse-based proposals, while acceptance (Eq. (7)) needs no 𝐻−1
+𝑒: inversion stays on the proposal side,
+which already carries 𝜆𝐼damping.
+Where the coupling comes from. Eq. (1) sums over output rows, so rows with unshared scales are strictly
+decoupled and off-diagonal coupling lies among regions within one row. Two further sources couple through
+shared variables: 2D scale tiles tie rows together, and NVFP4’s tensor-wide 𝛼aggregates all rows during
+profiling.
+The diagonal approximation cannot distinguish error-sign synergy. For a row error 𝑒= b
+𝑤−𝑤, 𝑒𝐻raw𝑒⊤=
+Í
+𝑖(𝐻raw)𝑖𝑖𝑒2
+𝑖+ 2 Í
+𝑖< 𝑗(𝐻raw)𝑖𝑗𝑒𝑖𝑒𝑗. Dropping the cross term makes the criterion invariant to the sign pattern of 𝑒:
+with unit diagonal and off-diagonal 0.9, 𝑒𝐴= [1, 1] and 𝑒𝐵= [1, −1] both score 2 diagonally but 3.8 and 0.2
+fully. This is why 𝑃(𝑄)𝑔ℎ≠0 (Eq. (3)) has to be kept.
+Profiled relaxation. Substituting 𝛼∗of Eq. (5) back into the scalar quadratic gives, for proposals and for the
+lower bound of Lemma 3,
+𝐹∗(𝛿, 𝑄) = 𝑐ref −[𝑏(𝑄)⊤𝛿]2
++
+𝛿⊤𝑃(𝑄)𝛿= 𝑐ref −[𝑁]2
++
+𝐷
+.
+(C.1.2)
+13
+
+
+CHALICE: Hardware-Legal Code and Scale
+Optimization for FP4 Quantization
+B.2. Supplementary Derivations for the Analytic Global Multiplier
+The 𝐷= 0 branch of Lemma 1. With 𝑉= Í
+𝑔𝛿𝑔¯𝑄𝑔, 𝐷= ∥𝑉𝑋𝑐∥2
+𝐹and 𝑁= ⟨𝑌ref, 𝑉𝑋𝑐⟩𝐹, so 𝐷= 0 ⇒𝑁= 0;
+Cauchy–Schwarz gives 𝑁2 ≤𝑐ref 𝐷, hence 𝐹∗≥0. Eq. (C.1.2) is 0/0 at 𝐷= 0, so we set 𝐹∗:= 𝑐ref, which keeps
+the breakpoints of Appendix B.4 finite.
+Cost of a frozen multiplier. For 𝐷> 0, 𝑁≥0, any frozen 𝛼frz pays exactly 𝐹(𝛼frz) −𝐹∗= 𝐷(𝛼frz −𝛼∗)2; for
+𝑁< 0 the gap is 𝐷𝛼2
+frz −2𝑁𝛼frz, larger still. As functions of a common 𝛼frz these gaps can cross, so a frozen
+multiplier can reverse the ranking across candidates.
+Lemma 2 (Well-posedness of the fixed-code continuous relaxation). 𝑏(𝑄)
+⊥
+ker 𝑃(𝑄); consequently
+min𝑠≥0
+ 𝑠⊤𝑃(𝑄)𝑠−2𝑏(𝑄)⊤𝑠 + 𝑐ref always has a finite minimum (possibly non-unique), and both Eq. (C.1.2) and
+the relaxation direction 𝑢= 𝑃(𝑄)+𝑏(𝑄) of Appendix B.4 (𝑃(𝑄)+ the Moore–Penrose pseudoinverse) are well posed.
+Proof. By Eq. (3), 𝑢∈ker 𝑃(𝑄) ⇒𝑏(𝑄)⊤𝑢= 0. With 𝑏= 𝑃𝑤the objective equals (𝑠−𝑤)⊤𝑃(𝑠−𝑤) −𝑤⊤𝑃𝑤+ 𝑐ref;
+along any ray 𝑣≥0 it diverges if 𝑣⊤𝑃𝑣> 0 and is constant if 𝑣∈ker 𝑃(then 𝑣⊤𝑃𝑤= 𝑏⊤𝑣= 0). No descending
+ray exists, so the minimum is finite and attained.
+□
+Proof of Corollary 1. The map 𝛼↦→𝑐ref −2𝑁𝛼+ 𝐷𝛼2 is convex on 𝛼≥0, so its minimizer over the ordered finite
+set Aart lies among the two neighbors of ¯𝛼= 𝑁/𝐷: bracketing it when interior, degenerating to the nearest
+endpoint when outside, and to min Aart when ¯𝛼≤0 (the function is then non-decreasing).
+□
+Why bracket in the 𝛼space. If the runtime stores 𝛾= 1/𝛼, convert to 𝛼before bracketing: Corollary 1 holds
+only where the objective is a convex quadratic in the searched variable, whereas 𝑔(𝛾) = 𝑐ref −2𝑁/𝛾+ 𝐷/𝛾2 is
+convex only for 𝛾≤3/(2𝛼∗), and adjacent FP32 𝛼reciprocals are not adjacent in 𝛾(extra legalization). Bracket
+in 𝛼, map back, legalize once.
+B.3. Supplementary Derivations for Exact Incremental Verification
+Profiled incremental scoring with the analytic multiplier. Let the dequantized weight without the global
+factor be 𝑉= Í
+𝑔𝛿𝑔¯𝑄𝑔, with 𝑁= ⟨𝑅raw, 𝑉⟩𝐹and 𝐷= ⟨𝑉𝐻raw, 𝑉⟩𝐹. If a local candidate changes 𝑉to 𝑉′ = 𝑉+ 𝑑,
+then
+𝑁′ = 𝑁+ ⟨𝑅raw, 𝑑⟩𝐹,
+𝐷′ = 𝐷+ 2⟨𝑉𝐻raw, 𝑑⟩𝐹+ ⟨𝑑𝐻raw, 𝑑⟩𝐹.
+(C.3.1)
+Eq. (C.3.1) gives [𝑁′]+/𝐷′, then Eq. (6) compares adjacent deployable values under the true artifact objective.
+Increments of the intra-row Jacobi. Let b𝑣𝑖, 𝑟𝑖be row 𝑖of 𝑉, 𝑅raw. For a legal move 𝑑on a single region 𝑔,
+Eq. (C.3.1) restricted to the row gives numerator ⟨𝑟𝑖, 𝑑⟩and denominator 2⟨𝑑,b𝑣𝑖𝐻raw⟩+𝑑(𝐻raw)𝑔𝑔𝑑⊤. Combining
+all regions into a whole-row move 𝑑row:
+Δ𝑁row = ⟨𝑟𝑖, 𝑑row⟩,
+Δ𝐷row = 2⟨𝑑row,b𝑣𝑖𝐻raw⟩+ 𝑑row𝐻raw(𝑑row)⊤.
+(C.3.2)
+Only Δ𝐷row needs verifying (𝑁linear); its quadratic form uses full 𝐻raw, counting all intra-row off-diagonals.
+Derivation of Eq. (8) by completing the square. Fixing the rest of row 𝑖and completing the square of
+Eq. (C.1.1) in 𝑥𝑗= b𝑤𝑖𝑗gives 𝐹𝑖= (𝐻raw) 𝑗𝑗(𝑥𝑗−𝑡𝑖𝑗)2 + const; matching with the half-gradient 𝑣𝑖𝑗of Eq. (7) yields
+𝑡𝑖𝑗= 𝑥𝑗−𝑣𝑖𝑗/(𝐻raw) 𝑗𝑗. Substituting 𝑥𝑗= 𝜎𝑗𝑞𝑖𝑗and minimizing over 𝑞𝑗∈CE2M1 gives Eq. (8) (nearest-neighbor
+since 𝜎𝑗> 0); (𝐻raw) 𝑗𝑗= 0 columns keep their code. This is a per-coordinate optimum, not a joint one.
+Difference from GPTQ. GPTQ propagates residuals forward once in Cholesky order; Eq. (8) is coordinate
+descent, recomputing the exact conditional optimum on the frozen objective. The term 𝑣𝑖𝑗/(𝜎𝑗(𝐻raw) 𝑗𝑗) is
+exactly the residual compensation that drives codes away from naive rounding.
+B.4. Fixed-Code GaugeSweep Initialization
+Under the continuous global-multiplier relaxation, with the full 𝑄fixed, Eq. (C.1.2) satisfies
+𝐹∗(𝑐𝛿, 𝑄) = 𝐹∗(𝛿, 𝑄),
+𝛼∗(𝑐𝛿, 𝑄) = 𝛼∗(𝛿, 𝑄)/𝑐,
+𝑐> 0.
+(C.4.1)
+The invariance holds only in the relaxed problem: legalizing 𝑐𝛿onto E4M3 breaks it. The direction 𝑢= 𝑃(𝑄)+𝑏(𝑄)
+(well-posed by Lemma 2) is clamped to min SE4M3 where non-positive, since ℝ𝐾
+>0 excludes those; from 𝑢> 0
+define
+𝛿(𝑐) = RoundE4M3(𝑐𝑢),
+(C.4.2)
+14
+
+
+CHALICE: Hardware-Legal Code and Scale
+Optimization for FP4 Quantization
+so 𝛿(𝑐) changes only at E4M3 rounding breakpoints; sorting and scoring them by Eq. (C.1.2) gives the exact
+optimum of this 1-D legalization orbit (size 𝑂(𝐾|SE4M3|); Appendix C), still re-ranked finally by Eq. (6).
+Two rules are enforced at construction. Saturation: RoundE4M3(𝑐𝑢) saturates at 448 and then goes non-finite,
+so the orbit is truncated there. Ties: proportional components of 𝑢flip together, so flips proceed one by one in
+ascending region index. The 𝐷= 0 case is covered by 𝐹∗:= 𝑐ref. GaugeSweep initializes at fixed codes only:
+error feedback breaks the breakpoint structure (Figure 3(c)).
+B.5. Safe Screening of the Omitted Coupling (Theorem 1)
+Using only the top-𝑘edges per region is a heuristic (𝑘in Appendix C). To make the effect of the sparsification
+auditable, fix 𝑄, abbreviate 𝑃= 𝑃(𝑄) and 𝑏= 𝑏(𝑄), let 𝐸= 𝑃−e𝑃, and maintain the half-gradient of the full
+objective in scale space,
+𝑟𝑠= 𝑃𝑠−𝑏= 1
+2∇𝑠𝐹(𝑄, 𝑠).
+(C.5.1)
+For a local move 𝑑∈ℝ𝐾of the current scale vector 𝑠, the true increment and the increment that approximates
+only the quadratic interaction term are respectively
+Δ𝐹𝑃(𝑑) = 2𝑑⊤𝑟𝑠+ 𝑑⊤𝑃𝑑,
+f
+Δ𝐹(𝑑) = 2𝑑⊤𝑟𝑠+ 𝑑⊤e𝑃𝑑.
+(C.5.2)
+Both share 𝑟𝑠from full 𝑃; only the quadratic term is approximated, the difference being 𝑑⊤
+𝐴𝐸𝐴𝐴𝑑𝐴. 𝑟𝑠updates
+incrementally (𝑂(𝐾|𝐴|)), so dense 𝑃is never materialized.
+Theorem 1 (Fixed-code safe screening). Fix the codes and maintain the half-gradient 𝑟𝑠= 𝑃𝑠−𝑏of the full
+objective. For any legal scale move 𝑑supported on a set 𝐴, if 𝑃= e𝑃+ 𝐸and 𝜌𝐴≥∥𝐸𝐴𝐴∥2, then
+Δ𝐹𝑃(𝑑) −f
+Δ𝐹(𝑑)
+ ≤𝜌𝐴∥𝑑𝐴∥2
+2.
+(C.5.3)
+Three-way adjudication: f
+Δ𝐹+ 𝜌𝐴∥𝑑𝐴∥2 < −𝜀certifies acceptance; min𝑑∈D𝐴[f
+Δ𝐹−𝜌𝐴∥𝑑𝐴∥2] ≥−𝜀over the
+submitted candidates D𝐴proves that 𝐴holds no acceptable move; every other candidate is scored exactly by
+Eq. (C.5.2). With |𝐴| ≤2 the screen costs 𝑂(1); a whole-row move (|𝐴| = 𝐾row) needs the same 𝐾2
+row entries as
+exact scoring, so it is scored exactly.
+Two properties follow. A wrong edge in the sparse graph costs recall and no more, since Eq. (1) adjudicates
+acceptance; and if screening plus exact enumeration cover N (𝑧), no acceptable improvement inside it is missed.
+The second branch excludes only Δ𝐹𝑃< −𝜀, so a true improvement with −𝜀≤Δ𝐹𝑃< 0 can be skipped, which is
+the reason Theorem 3 delivers 𝜀-local rather than local optimality.
+Scope. Eq. (C.5.3) covers fixed-code scale moves (changing 𝑄changes 𝑃, 𝑏) and MXFP4 or fixed-𝛼NV.
+A candidate that re-solves the tensor-wide 𝛼∗is non-local in effective-scale space, leaves the quadratic of
+Eq. (C.5.2), and is scored by the full (𝑁, 𝐷) machinery of §3.2. The intra-row Jacobi submission is of this kind:
+its proposals use only (𝐻raw)𝑔𝑔and the whole-row move is then re-checked by Eq. (C.3.2).
+Proof of Theorem 1. By Eq. (C.5.2), Δ𝐹𝑃(𝑑) −f
+Δ𝐹(𝑑) = 𝑑⊤(𝑃−e𝑃)𝑑= 𝑑⊤
+𝐴𝐸𝐴𝐴𝑑𝐴; the spectral-norm-induced
+inequality |𝑑⊤
+𝐴𝐸𝐴𝐴𝑑𝐴| ≤∥𝐸𝐴𝐴∥2∥𝑑𝐴∥2
+2 ≤𝜌𝐴∥𝑑𝐴∥2
+2 then gives Eq. (C.5.3).
+□
+Cheap 𝜌𝐴and the symmetry precondition. Gershgorin gives 𝜌𝐴= max𝑖∈𝐴
+Í
+𝑗∈𝐴|𝐸𝑖𝑗| only when 𝐸𝐴𝐴is symmetric
+(∥𝐸𝐴𝐴∥2 = 𝜌(𝐸𝐴𝐴)); for general matrices the row sum is not a spectral bound and one needs ∥𝐸∥2 ≤
+√︁
+∥𝐸∥1∥𝐸∥∞.
+𝑃symmetric plus symmetrized e𝑃keeps 𝐸symmetric; directed top-𝑘without symmetrizing forces the fallback.
+B.6. Properties (Theorems 2 and 3) and the Lower Bound from the Continuous Relaxation
+The feasible set Ω is finite because E2M1/E8M0/E4M3 representations are. Define Φ(𝑧) = 𝐹(𝑧) for MX and
+Φ(𝑧) = min𝛼∈Aart 𝐹(𝛼, 𝑧) for NV. The inner operation is a min rather than an argmin, so Φ is a function even
+when an argmin ties. Φmin = minΩ Φ; 𝑧𝑡= config after 𝑡-th acceptance.
+Theorem 2 (Finite termination). Every acceptance in Algorithm 1 of Appendix E satisfies Φ(𝑧𝑡+1) ≤Φ(𝑧𝑡) −𝜀,
+and the number of acceptances is finite: for 𝜀> 0 at most ⌈(Φ(𝑧0) −Φmin)/𝜀⌉, and for 𝜀= 0 at most |Ω| −1, since
+Ω is finite and Φ decreases strictly along the acceptance sequence, so no visited configuration repeats. In both cases
+the algorithm terminates in finite time.
+15
+
+
+CHALICE: Hardware-Legal Code and Scale
+Optimization for FP4 Quantization
+Theorem 3 (𝜀-local optimality on the declared neighborhood). If, before termination, the algorithm completely
+rescans the neighborhood N (𝑧) of Eq. (9) and loops until no candidate is accepted (the certificate phase of
+Algorithm 1), then the returned 𝑧satisfies Φ(𝑧) ≤Φ(𝑧′) + 𝜀for all 𝑧′ ∈N (𝑧). The four components differ in what
+a complete rescan requires. Nco, Npair and Ncode are finite sets enumerated from the Hamming structure of 𝑧, and
+when the radius 𝑟of the proposal band V𝑖𝑔is at least the alphabet size they cover all legal values. Nrow is generated
+from 𝑧by the intra-row Jacobi rule of §3.3, at most one element per output row, and a complete rescan of it reruns
+the intra-row proposals together with the whole-row re-check until zero acceptances. Each component is determined
+by 𝑧alone, so N (𝑧) is a set-valued function of the current configuration.
+Remark (scope of Theorem 3). Nco and Nrow share one proposal batch, differing only in who adjudicates (exact
+item-by-item vs whole-row submission); the certificate must still score Nco separately to cover single-region
+acceptances. Nrow ignores e𝑃(exact intra-row coupling) while Npair uses e𝑃’s edges, so Theorem 3 declares
+optimality on the sparse graph; dense-graph coverage rests on Appendix B.5.
+Proof of Theorems 2 and 3. Theorem 2: each acceptance drops Φ by ≥𝜀above Φmin; for 𝜀= 0, finite Ω plus
+strict decrease suffices. Theorem 3: zero-acceptance termination means Φ(𝑧′) ≥Φ(𝑧) −𝜀on N (𝑧), else the
+loop would continue.
+□
+Lemma 3 (Lower bound from the continuous relaxation). Fix 𝑄. For any feasible (𝛿, 𝛼), by Aart ⊂ℝ>0 ⊂ℝ≥0
+and Eq. (C.1.2),
+𝐹∗(𝛿, 𝑄) = min
+𝛼′≥0 𝐹(𝛼′, 𝛿, 𝑄) ≤
+min
+𝛼′∈Aart
+𝐹(𝛼′, 𝛿, 𝑄) = Φ(𝑧),
+(C.6.1)
+so min𝛿𝐹∗≤min𝑧Φ; relaxing 𝛿to ℝ𝐾
+≥0 (finite by Lemma 2) yields a weaker closed-form bound, and the MX case
+is analogous. The bound is fixed-code: it underlies the profiled proposals of §3.1 and has to be re-formed whenever
+𝑄changes.
+Boundaries of the guarantees. The proofs give monotone decrease per acceptance, finite termination, 𝜀-local
+optimality on the declared neighborhood, and no wrongly skipped acceptable fixed-code move (Eq. (C.5.3)).
+The guarantees do not extend to global optimality, completeness of the code proposals, monotone held-out
+loss, or batch-independent convergence. The variables are finite deployed configurations, so convergence here
+means finite termination plus discrete neighborhood optimality, not ∥∇𝐹∥→0. A global statement needs a
+tiny oracle, full small-superblock enumeration, or a closed branch-and-bound gap (Lemma 3).
+C. Complexity and Memory
+Symbols: 𝑇calibration tokens, 𝐵input width of one move, 𝐿candidates retained per block, 𝐾row regions per
+output row, ¯𝐵= 𝑛/𝐾row, 𝑘edges retained per region in e𝑃, 𝑟proposal-band radius (|V𝑖𝑔| ≤2𝑟+ 1, 𝑟= 1 in
+production). We list only the dominant terms; per-candidate bookkeeping (𝑂(1) coordinate, 𝑂(𝐿2) pair, 𝑂(𝐾|𝐴|)
+𝑟𝑠update) is omitted.
+• One-time statistics. Forming 𝐻raw, 𝑅raw costs 𝑂(𝑛2𝑇+𝑚𝑛𝑇); the initial half-gradients 𝑣𝑖= b
+𝑊𝐻raw cost 𝑂(𝑚𝑛2)
+and are maintained incrementally by Eq. (7) afterwards.
+• Per-row coupling. Forming 𝑃(𝑄), 𝑏(𝑄) for one output row costs 𝑂(𝑛2) (a single entry 𝑂(|𝑔||ℎ|)); a width-𝐵
+candidate scores in 𝑂(𝐵2) via the support restriction of Eq. (7), with no 𝑋𝑐, 𝑌ref resident.
+• Intra-row proposals. The Jacobi batch over 𝐾row regions costs 𝑂(𝑛2 + 𝐾row𝑟2 ¯𝐵2) per output row (the two
+row matvecs are shared; proposal count is low-order), and the whole-row submission one 𝑂(𝑛2) quadratic
+form.
+• Updates and verification. Accepting a width-𝐵move updates 𝑣in 𝑂(𝐵𝑛) per affected row; exact Φ recom-
+putation is 𝑂(𝑚𝑛2) by Eq. (1), or 𝑂(𝑚𝑛) reusing cached 𝑣𝑖.
+• Memory. Explicit 𝐻raw is 𝑂(𝑛2) (≈64 MiB at 𝑛= 4096, FP32) and 𝑅raw 𝑂(𝑚𝑛); row caches b
+𝑤𝑖, 𝑣𝑖are 𝑂(𝑛)
+per active row (avoiding the 𝑂(𝑚𝑇) residual); e𝑃stores 𝑂(𝐾𝑘) edges; the GaugeSweep orbit (Appendix B.4)
+has 𝑂(𝐾|SE4M3|) intervals, once at fixed-code init.
+A single-row 𝑃costs 𝑂(𝑛2), not 𝑂(𝐾2
+row): one entry already costs 𝑂( ¯𝐵2) (Eq. (3)), so all 𝐾2
+row entries sum
+to 𝑂(𝑛2), and the cheaper-looking 𝑂(𝐾2
+row) count presupposes materialized ¯𝑄𝑔𝑋𝑐, whose inner products cost
+𝑂(𝑛𝑇) each. Recomputing Φ is a trade-off: direct recomputation by Eq. (1) costs 𝑂(𝑚𝑛2), while the cached-𝑣𝑖
+route costs 𝑂(𝑚𝑛) and assumes 𝑣𝑖has not drifted, so a full refresh runs periodically. In practice we stream by
+output row or scale-sharing tile instead of materializing 𝑃(𝑄) for all rows.
+16
+
+
+CHALICE: Hardware-Legal Code and Scale
+Optimization for FP4 Quantization
+D. Implementation-Agnostic Artifact Semantics
+CHALICE does not depend on a particular codebase: an implementation needs five interfaces. They are
+(i) the legal code and scale codec of the target format with a declared rounding mode, the ΠC/ΠS of §2.1
+(round-to-nearest-even, saturation out of range, rejection of non-finite values); (ii) the frozen (𝐻raw, 𝑅raw, 𝑐ref)
+under one normalization; (iii) a proposal generator, for which any of the algorithms of Appendix 5 will do; (iv)
+the dequantization map of a complete configuration; (v) an exact verifier consistent with Eq. (1). A generator
+such as GPTQ or GPTAQ brings its own damped statistics; the acceptance objective stays out of its reach.
+Legalization is part of the semantics, so a candidate is accepted only after it is fully legalized, and a global
+field shared across tensors or layers aggregates 𝑁, 𝐷over the same scope (the 𝑁, 𝐷of §3.1). When the runtime
+stores the NV global multiplier as the inverse field 𝛾= 1/𝛼, convert it to 𝛼before bracketing by Corollary 1: the
+objective is convex in 𝛾only near the optimum, and the reciprocals of two adjacent FP32 𝛼values are generally
+not adjacent representable 𝛾values (Appendix B.2).
+E. Full Pseudocode of Algorithm 1 and the Three Required Guards
+Algorithm 1: the CHALICE coupled sweep. Inputs: the frozen statistics (𝐻raw, 𝑅raw, 𝑐ref), a legal initial
+quantization configuration 𝑧0, a deterministic candidate order, and the acceptance tolerance 𝜀. The conventions
+for 𝑧, Φ, and 𝜀are in §3.3.
+In the pseudocode, CanonicalizeAndProfileArtifact(z0) means three steps: legalize the initial
+parameters per the ΠC/ΠS of §2.1; if the runtime stores the NV global multiplier as an inverse field, first
+convert it to the effective 𝛼defined in §2.1; then re-profile per Eq. (6). Candidates(z) is always a finite
+subset of the N (𝑧) of Eq. (9).
+Algorithm 1 CHALICE coupled sweep.
+1: 𝑧←CanonicalizeAndProfileArtifact(𝑧0) {NV profiled by Eq. (6); see the conventions above}
+2: Φ ←ExactFrozenQuadraticObjective(𝑧) {direct recomputation of Eq. (1)}
+3: repeat
+4:
+𝑎𝑐𝑐𝑒𝑝𝑡𝑒𝑑←false {one sweep}
+5:
+build / update the declared neighborhood N(𝑧) by Eq. (9)
+6:
+for each finite proposal batch Candidates(𝑧) ⊆N(𝑧) in deterministic order do
+7:
+legalize every proposal by ΠC/ΠS (§2.1)
+8:
+for NV, profile the deployable global field by Eq. (6) {analytic multiplier}
+9:
+score every candidate with the same frozen quadratic objective {incremental verifier; Eqs. (7)–(8)}
+10:
+𝑧best ←deterministic argmin over the candidates and the current configuration
+11:
+if Φ(𝑧best) < Φ(𝑧) −𝜀then
+12:
+𝑧←𝑧best
+13:
+update the verifier state incrementally by Eqs. (7)–(8) {with periodic exact refresh by Eq. (1)}
+14:
+𝑎𝑐𝑐𝑒𝑝𝑡𝑒𝑑←true
+15:
+end if
+16:
+end for
+17:
+𝑧cand ←refresh codes (GPTQ / GPTAQ / PiSO / DecoupleQ proposal) and re-legalize {†}
+18:
+for NV, profile the deployable global field of 𝑧cand by Eq. (6)
+19:
+if Φ(𝑧cand) < Φ(𝑧) −𝜀then
+20:
+𝑧←𝑧cand
+21:
+update the verifier state incrementally by Eqs. (7)–(8)
+22:
+𝑎𝑐𝑐𝑒𝑝𝑡𝑒𝑑←true
+23:
+else
+24:
+discard 𝑧cand
+25:
+end if
+26: until 𝑎𝑐𝑐𝑒𝑝𝑡𝑒𝑑is false or the external budget is exhausted
+27: if a neighborhood-optimality certificate is requested then
+28:
+repeat
+29:
+enumerate N(𝑧) exhaustively, score under Eq. (1) / Eq. (6) {must loop until zero acceptances, or the certificate does not hold
+for the returned 𝑧}
+30:
+accept any 𝑧′ ∈N(𝑧) with Φ(𝑧′) < Φ(𝑧) −𝜀
+31:
+until no candidate is accepted
+32: end if
+33: return the packed quantized configuration and its directly recomputed objective
+Three details of the pseudocode are needed for the guarantees of Appendix B.6. (i) The guarded code refresh
+17
+
+
+CHALICE: Hardware-Legal Code and Scale
+Optimization for FP4 Quantization
+(†): the refresh comes from an external generator whose internal surrogate disagrees with the frozen objective,
+so its output stays a candidate until Eq. (1) adjudicates it; without the guard, a sweep in which no scale move
+was accepted would return that unvalidated configuration, Φ could rise, and the monotonicity premise of
+Theorem 2 would fail. (ii) The certificate phase is a repeat–until loop, not a single enumeration: once the
+rescan accepts a move, 𝑧has changed and the certificate has to hold anew. (iii) The verifier state moves by exact
+increments (Eqs. (7)–(8)), so an acceptance costs one incremental update, while Phi(z_best) is recomputed
+directly by Eq. (1) to absorb the floating-point drift noted in §3.2.
+18

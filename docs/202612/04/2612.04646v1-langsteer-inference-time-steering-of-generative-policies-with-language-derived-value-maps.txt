@@ -1,0 +1,1163 @@
+LANGSTEER: Inference-Time Steering of Generative Policies
+with Language-Derived Value Maps
+Michal Lewkowicz, Aryan Naveen, Nick Walker, Nicholas Roy, and Andreea Bobu
+Abstract— A robot helping a person in unstructured envi-
+ronments must adapt the same skill to many situations to align
+with the person’s directed preference. Natural language is an
+intuitive interface for this kind of guidance, yet the dominant
+approach to language-conditioned manipulation fuses semantic
+interpretation with motion generation into a single learned
+model. Such a model must cover a combinatorial space of scene
+constraints and phrasings, and adapting to new situations or
+wordings typically requires retraining or fine-tuning the policy.
+Our key insight is that semantic task specification and low-
+level motion generation should be decoupled, so that resolving
+an instruction against the scene happens outside the policy
+and does not compromise action generation. We introduce
+LANGSTEER, an inference-time steering framework that uses
+a vision-language model to convert each instruction into a
+set of value maps over the 3D scene, and injects gradients
+of those maps into the policy’s denoising loop. On CALVIN,
+across both π0.5 and 3DDA, LANGSTEER stays within at most
+3.1 percentage points of its unperturbed success rate under
+four systematic instruction perturbations, while the language-
+conditioned baseline loses up to 50.4 points and falls as low as
+16.3% on the hardest axis. Additional experiments demonstrate
+LANGSTEER’s ability to satisfy scene-grounded spatial and
+rotational preferences in simulation and on real hardware. Code
+is available at github.com/MIT-CLEAR-Lab/LangSteer.
+I. INTRODUCTION
+Modern robot policies can execute a remarkable range
+of manipulation tasks [1]–[3], but deploying these policies
+in human environments requires adapting to the specific
+situation or person being helped. Consider Fig. 1, where the
+human asks the robot to put away the wine glass, adding
+that the cabinet is full. The robot may already know how to
+place a glass in the cabinet or on the wine rack. But with the
+cabinet full, only one placement is valid, and determining this
+requires interpreting the scene and the instruction together.
+The policy has already learned several modes—or distinct
+executions—for this task; the challenge is determining which
+mode the human intends in the current scene.
+Many generative robot policies, including language-
+conditioned diffusion policies and vision-language-action
+models (VLAs), tackle this issue by conditioning action
+generation on a learned embedding of the instruction, fused
+with the scene observations [1], [3]–[7]. This coupling works
+This research was supported in part by the National Science Foundation
+Graduate Research Fellowship Program under Grant No. 2141064, and in
+part by PEGATRON Corporation under the 2026–2030 MIT-PEGATRON
+Prometheus Research Collaboration Program. Any opinions, findings, and
+conclusions or recommendations expressed in this material are those of the
+author(s) and do not necessarily reflect the views of the National Science
+Foundation or the other sponsors acknowledged in this work.
+The authors are with the Computer Science and Artificial Intelligence
+Laboratory (CSAIL), Massachusetts Institute of Technology, Cambridge,
+MA, USA. Corresponding author: michal01@mit.edu
+well when the instruction-scene pairing matches the training
+distribution, but is brittle in the real world [8], [9]. People
+paraphrase, add irrelevant detail, or omit information they
+find obvious [10]–[12], and any phrasing the policy did not
+see during training can degrade performance unpredictably.
+When this happens, the policy has no way to separate
+a failure to understand the instruction from a failure to
+execute the skill: both are buried in the same action model.
+The usual fix is to collect more language-annotated expert
+demonstrations and retrain or fine-tune the policy [3], which
+does not scale to the combinatorial ways of describing the
+situations an environment presents and the ways people
+naturally express their preferences.
+The underlying issue is that understanding what a person
+wants and knowing how to move are different problems,
+but language-conditioned policies try to solve them both
+with the same model. Our key insight is that semantic
+task specification and low-level motion generation should be
+decoupled. Grounding an instruction requires reasoning over
+the current scene, the objects in it, and the constraints the
+person may leave implicit; generating the motion requires
+staying within the contact-rich behaviors the policy learned.
+By separating these two roles, the robot can ground the
+instruction against the scene’s constraints, without having to
+retrain the policy or compromise its learned skills.
+We introduce LANGSTEER, an inference-time steering
+framework that separates language understanding from mo-
+tion generation. Alongside the policy’s native language in-
+put, LANGSTEER uses a vision-language model (VLM) to
+write short programs that construct spatial value maps and
+orientation targets from the instruction and detected object
+geometry. These maps encode where the robot should move,
+what to avoid, and which orientations it should prefer. The
+robot then steers the pretrained policy by injecting gradients
+of those value maps into the policy’s denoising process
+through classifier guidance. The pretrained policy supplies
+contact-rich motion, the value maps supply scene-grounded
+semantic structure, and the base policy’s weights remain
+unchanged at deployment time. Existing steering methods
+use user-provided signals like goal images [13] or hand-
+specified costs [14], or derive rewards from language using
+scene keypoints [15]. LANGSTEER instead generates dense
+spatial value maps from the instruction and scene geometry,
+providing an automatic interface for expressing preferences.
+Our contributions are threefold: (1) an evaluation of how
+instruction distillation and steering affect robustness to lan-
+guage variation, showing that LANGSTEER remains within
+3.1 percentage points of its unperturbed success rate under
+arXiv:2612.04646v1  [cs.RO]  2 Dec 2026
+
+
+The cabinet is full. 
+Can you put away 
+the wine glass? 
+Watch out for the vase!
+Fig. 1.
+The base policy supports two valid placements for the wine glass (left): upright in the cabinet or inverted on the rack. From the user’s instruction,
+LANGSTEER derives a target orientation, an affordance region, and an avoidance region (right), and steers the frozen policy toward the desired mode.
+four systematic instruction perturbations, while the language-
+conditioned baseline drops by up to 50.4 percentage points;
+(2) a language-derived steering interface that combines dense
+positional value maps with orientation targets to express
+scene-grounded preferences; and (3) demonstrations of this
+interface with a real perception pipeline on a Franka ma-
+nipulator. Additional simulation experiments examine the
+steering representation by comparing it with keypoint-based
+guidance. Together, these experiments show that dense 3D
+value maps enable inference-time steering of fixed robot
+policies toward scene-grounded intent without retraining.
+II. RELATED WORK
+Language-Conditioned Generative Policies for Manip-
+ulation. Language-conditioned diffusion policies condition
+action generation on a scene observation and a sentence
+embedding, establishing a learned visuomotor backbone for
+language-conditioned manipulation [4], [5]. VLM-backed
+VLAs extend this design by sharing a pretrained vision-
+language model with the action head, producing generalist
+policies whose scene reasoning and instruction understanding
+reside in the same parameters [1]–[3], [6], [7], [16], [17]. In
+both cases the instruction interface is entangled with the pol-
+icy weights: the parameters that generate contact-rich motion
+also interpret the instruction, so the mapping from instruction
+to action is fixed at training time and degrades on phrasings
+absent from the training distribution. LANGSTEER retains
+the visuomotor backbone and native language interface of
+such a policy, supplying scene-grounded guidance from an
+external module at inference time.
+LLM-Generated Spatial Representations. A separate line
+of work places language understanding outside the policy,
+in an explicit and inspectable spatial representation over the
+scene. An LLM translates the instruction into a structure
+the controller consumes directly, ranging from 3D voxel
+value maps to executable scene-API programs to relational
+keypoint constraints [18]–[21]. Because an instruction and its
+paraphrases yield the same spatial structure, these methods
+are robust to variation in phrasing. Their limitation lies in
+the downstream controller: the representation is consumed by
+sampling-based planning [18], optimization [20], or scripted
+primitives [19], [21], none of which recover the contact-rich
+behavior of a learned visuomotor policy. LANGSTEER adopts
+this value-map representation and applies it as a steering
+signal for a generative policy.
+Classifier Guidance. Inference-time steering injects the lan-
+guage signal into a frozen policy’s denoising loop without re-
+training it, adapting classifier guidance [22] and its training-
+free generalizations [23], [24] from image generation to
+robot diffusion policies. Methods that use inference-time
+steering differ mainly in the steering signal they admit.
+Some methods [13] use goal images which require a fresh
+visual exemplar for each task, while energy- and cost-
+based steering [14], [25] require the user to hand-specify
+every term. VLS [15] is the first to steer with language,
+using a VLM to derive rewards over semantically grounded
+keypoints. Because these keypoints anchor the reward to a
+sparse set of scene locations, the signal cannot express fine-
+grained preferences over how a trajectory moves through the
+scene or how it interacts with an object. LANGSTEER instead
+derives a continuous 3D value map from the instruction,
+expressing intent as a dense field over workspace coordinates
+rather than at a handful of keypoints.
+III. METHOD
+We consider generative robot policies that iteratively trans-
+form noise into action trajectories, including diffusion and
+flow-matching policies. For a given scene and task instruc-
+tion, these policies can represent several modes—families
+of trajectories corresponding to distinct executions, such as
+placing a wine glass upright on a shelf or inverted on a rack.
+Given a user instruction ℓ, our goal is to steer the policy
+towards an execution that satisfies ℓin the current scene,
+using its learned skills without changing its weights.
+LANGSTEER uses a VLM, which we call the composer,
+to interpret ℓtogether with the scene and express the in-
+ferred preferences geometrically. The composer writes short
+programs that query object bounding boxes and construct
+an affordance map V+, an avoidance map V−, and a target
+orientation Vr ∈SO(3). These define a trajectory cost whose
+gradient guides the policy’s iterative sampling process. For
+exposition, we focus here on denoising diffusion probabilistic
+models (DDPM) [26], where guidance enters the denoising
+loop as a correction to the predicted noise. We also apply
+the value map to flow-matching policies in our experiments,
+where guidance instead corrects the predicted velocity.
+A. Steering with Value Maps
+Preliminaries. The robot observes its environment at each
+control step t through posed RGB-D cameras that yield a 3D
+point cloud Pt ∈RN×3 and the robot’s pose qt, collected as
+
+
+Inference Time Steering
+slider
+cabinet
+drawer
+switch
+button
+slider
+cabinet
+drawer
+switch
+button
+“put the block 
+in the cabinet”
+Pretraining
+Inputs
+2. Stage Decomposition
+STAGE 2
+1. Reasoning
+on table
+in cabinet
+Perception
+slider
+drawer
+red block blue block
+COMPOSER
+cabinet = parse_obj(”cabinet”)
+affordance_map[cabinet.bbox] = 1
+ret_val = smooth(affordance_map)
+red_block = parse_obj(”red_block”)
+affordance_map[red_block.bbox] = 1
+ret_val = smooth(affordance_map)
+STAGE 1
+OBJECT
+block    drawer    door
+SKILL
+pull    push    grasp
+block
+grasp
+block
+place
+Stage Switcher
+RGB + Bounding Boxes
+Semantic Bounding Boxes
+Fig. 2.
+LANGSTEER architecture. The VLM composer takes the instruction ℓand a scene snapshot with 3D bounding boxes, decomposes the task
+into stages, and generates short programs that construct stage-specific value maps. At each stage, the map gradient steers the pretrained policy toward the
+desired behavior; a stage switcher then advances execution to the next subtask.
+ot = (Pt, qt). The robot’s goal is to complete a task for a
+person in the environment, specified as a natural-language
+instruction ℓat the start of the task. The robot acts via
+a pretrained diffusion policy πϕ(τt:t+H | ot, c), where c
+denotes its native language conditioning [4]. The policy gen-
+erates an end-effector trajectory τt:t+H = (at, . . . , at+H),
+with each action ak ∈RD encoding a 6-DoF pose and a
+gripper command. The diffusion policy consists of a network
+ϵϕ(τ i, i | ot, c) that is trained to estimate the Gaussian noise
+added to a demonstration. At inference time, we follow the
+DDPM formulation [26] to sample a clean trajectory: starting
+from Gaussian noise τ T ∼N(0, I) of matching shape, the
+learned noise predictor ϵϕ(τ i, i | ot, c) refines τ i across
+diffusion steps i = T, T−1, . . . , 1 into a clean trajectory τ 0.
+Decoupling
+Language
+from
+the
+Policy.
+Language-
+conditioned policies set c to an encoding of ℓ, training a
+single learned mapping from the instruction and the scene
+to a trajectory. This couples two demands on the same
+parameters: resolving what an open-ended instruction means
+against the scene, and generating the motion that satisfies
+it. In LANGSTEER, we separate these roles by processing
+the original ℓexternally into value maps that ground the
+instruction in the scene. Conditioning the policy on the full
+instruction can still bias it toward an execution that competes
+with the scene-grounded steering signal. To reduce this in-
+terference, we examine the use of instruction distillation: the
+VLM composer rewrites ℓinto a short instruction ℓdistill that
+retains the requested skill and the object class. The rewrite
+can omit instance-specific attributes and spatial qualifiers:
+for example, “pick up the red block on the left of the table”
+becomes “pick up the block.” The resulting instruction can be
+inherently ambiguous when several instances of that object
+class are present. When distillation is used, c encodes ℓdistill;
+otherwise, it encodes ℓ. In both cases, the composer uses
+the original instruction and scene to specify the intended
+instance and execution through the value maps. Instruction
+distillation is performed at inference time and is optional.
+Since removing details can also discard useful conditioning,
+we evaluate distillation and steering independently, including
+steering with the original instruction.
+The VLM Composer. Identifying the desired mode often
+requires reasoning about context beyond the instruction. In
+the example in Fig. 2 with a red block on the table and a blue
+block in the cabinet, given “Put the block in the cabinet”,
+the user is likely referring to the red block, even though their
+instruction isn’t explicit about it. VLMs trained on internet-
+scale data carry common-sense priors over objects, scenes,
+and the everyday inferences people make, so we use our
+VLM composer to resolve the task specification in a similar
+way. The composer reads ℓ, an RGB snapshot of the scene,
+and a set of 3D bounding boxes for objects in the workspace,
+each labeled with its semantic class. The snapshot grounds
+the composer’s language in the scene, and the bounding
+boxes give ℓ’s referents concrete geometry to attach to.
+
+
+From these inputs, the VLM writes short programs that
+generate the value maps, referencing the bounding boxes
+by name and using whichever one is relevant. We run the
+programs against the current scene to produce (V+, V−, Vr),
+and re-run them whenever the scene changes so the maps
+stay current with the workspace. Because the maps are built
+by code, they are inspectable and dynamic. And because
+perception is separate from the policy, the composer can
+also ground value maps on any object the perception pipeline
+detects, including ones the policy was never trained on.
+Constructing Value Maps. Each value map encodes one
+kind of constraint over the scene, and a single map can fuse
+contributions from any number of objects that impose that
+kind of constraint. The affordance map V+ : W →[0, 1] over
+a discretized workspace W ⊂R3 marks regions the end-
+effector should move toward, with higher values denoting
+stronger attraction. The avoidance map V−: W →[0, 1]
+marks regions it should keep clear of, with higher values
+denoting stronger repulsion. The rotation target Vr ∈SO(3)
+guides the end-effector’s orientation to a target whenever
+needed, and is absent otherwise. We combine the positional
+maps into a scalar cost field Cpos : W →R over the
+workspace, evaluated at a point x ∈W as
+Cpos(x) = 1 −¯V+(x) + λa ¯V−(x),
+(1)
+where ¯V+, ¯V−are the min-max normalized affordance and
+avoidance maps, and λa trades them off. For orientation,
+Vr pulls each waypoint toward a per-waypoint target on the
+geodesic between its current forecast ˆRk and Vr. We con-
+struct this target with spherical linear interpolation (SLERP),
+R⋆
+k = SLERP( ˆRk, Vr, αk), with αk ramping along the
+horizon so early waypoints turn only slightly and later ones
+approach Vr. We measure deviation from this target in the
+6D rotation representation ρ the policy operates in,
+Crot,k(R) = 1
+2
+ρ(R) −ρ(R⋆
+k)
+2,
+(2)
+which yields the rotation gradient as the residual ρ( ˆRk) −
+ρ(R⋆
+k). Targeting a nearby point on the geodesic rather than
+Vr itself keeps each step’s rotation correction within the
+policy’s training distribution.
+Forecasting the Clean Trajectory. At diffusion step i, the
+intermediate trajectory τ i still contains noise, so the value
+map won’t give a reliable cost estimate. Therefore, at each
+step, we forecast the clean trajectory the policy is converging
+toward, ˆτ 0, and evaluate the value map costs on that estimate.
+Tweedie’s formula [27] gives this forecast in closed form
+as the posterior mean of τ 0 conditioned on the current τ i,
+ˆτ 0 = (τ i −√1 −¯αi ϵϕ(τ i, i | ot, c))/√¯αi, where ¯αi is
+the cumulative noise schedule. We invert the base policy’s
+input normalization to map these waypoints back to world
+coordinates, then read the value-map costs at each one.
+Value-Map Gradient Steering. We define a trajectory-level
+cost and inject its gradient into the denoising loop. We use
+k to denote denoising progress, with k = 1 corresponding
+to the initial noise distribution and k = 0 to the clean
+action trajectory; for diffusion models, k corresponds to the
+discrete denoising index (normalized to [0, 1]), while for flow
+matching it is continuous. Given the forecasted trajectory ˆτ 0,
+the total cost is
+Ctotal(ˆτ 0) =
+t+H
+X
+k=t
+h
+Cpos(ˆpk) + λr Crot,k( ˆRk)
+i
+,
+(3)
+where ˆpk and ˆRk are the world-frame position and rotation
+of the k-th forecasted waypoint, and λr weighs orientation
+against position. We apply a classifier-guidance correction to
+the noise predictor,
+ˆϵ = ϵϕ(τ i, i | ot, c) + η s(i)
+√¯αi
+√1 −¯αi
+∇ˆτ 0Ctotal(ˆτ 0)
+(4)
+with guidance strength η > 0 and the Tweedie Jacobian
+factor converting the ˆτ 0-space gradient into ϵ-space. Because
+3D Diffuser Actor denoises position and rotation through
+separate noise heads, we route the rotational component of
+∇ˆτ 0Ctotal through the rotation head with the Jacobian factor
+of its own schedule, and pass ˆϵ to the standard DDPM
+update in place of ϵϕ. Early in denoising, the forecast ˆτ 0
+can be inaccurate, so we optionally disable guidance for
+diffusion steps above a threshold. Within the guided window,
+a linear schedule s(i) ∈[smin, 1] decays the strength to smin
+at i = 0. This reduces the steering correction during the
+final denoising steps, allowing the base policy to refine the
+trajectory with less external guidance.
+B. Implementation Details
+Policy Architecture. We implement LANGSTEER on 3D
+Diffuser Actor [4], a conditional DDPM with separate po-
+sition and rotation noise schedules that conditions on a
+CLIP [28] text embedding of the instruction, as well as
+a VLA architecture, π0.5 [2]. For CALVIN, we train the
+3DDA architecture and fine-tune π0.5 on a mixture of specific
+descriptions and ambiguous instructions that omit identifying
+details for tasks with multiple valid executions. The check-
+points retain their native language pathways and are shared
+by all four evaluation conditions. Instruction distillation and
+value-map steering act only at inference time, with no further
+changes to policy parameters.
+Value Map Construction. The composer is OpenAI’s GPT-
+5.4-mini [29], a vision-language model that we prompt with
+the instruction, an overhead RGB snapshot of the scene,
+and a set of labeled 3D bounding boxes. We expose the
+perception module to the composer as a small Python API,
+paired with helper routines that write values into an empty
+workspace voxel grid. For each value map, the composer
+returns a program that queries the named objects it needs
+and uses these routines to populate sparse voxel assignments,
+which we smooth into the continuous fields V+ and V−.
+Steering. We precompute ∇Cpos on the voxel grid at the
+start of each stage, so the position term at each waypoint
+reduces to a single trilinear lookup. The rotation term is
+the closed-form residual to the per-waypoint SLERP target.
+Position and rotation carry independent Jacobian factors
+that follow their respective noise schedules, scaled-linear for
+position and squared-cosine for rotation. Guidance acts on
+
+
+0
+20
+40
+60
+80
+100
+Overall (34)
+Push (7)
+Lift (9)
+Place (4)
+Open/Close (4)
+Switch (4)
+Rotate (6)
+P0 P1 P2 P3 P4
+0
+20
+40
+60
+80
+100
+P0 P1 P2 P3 P4
+P0 P1 P2 P3 P4
+P0 P1 P2 P3 P4
+P0 P1 P2 P3 P4
+P0 P1 P2 P3 P4
+P0 P1 P2 P3 P4
+3DDA
+π0.5
+Success Rate (%)
+Language Perturbation
+Base
+Distilled
+LangSteer (w/out Distillation)
+LangSteer (w/ Distillation)
+Fig. 3.
+Success rate across language perturbations P0–P4 for 34 CALVIN tasks, grouped by task type. The top row shows 3D Diffuser Actor (3DDA)
+augmented with LANGSTEER, while the bottom row shows π0.5 augmented with LANGSTEER. Columns report results overall and for each task group.
+whichever channels the composer marks active for the stage,
+and the gripper channel uses the unmodified noise prediction.
+Multi-stage Tasks. The composer can decompose multi-step
+instructions into a sequence of stages, each with its own
+value-map programs. “Put the block in the slider” becomes
+a grasp stage followed by a place stage. A stage transition
+fires once the end-effector reaches the basin of the value map
+from the previous stage, after which we re-run the composer
+against the updated scene to emit the next (V+, V−, Vr).
+IV. EXPERIMENTAL RESULTS
+We investigate three questions about guiding learned ma-
+nipulation skills with language, motivating the LANGSTEER
+model. Q1: How should language information be divided
+between policy conditioning and external steering? Q2: How
+should the language guidance be represented for effective
+steering towards scene-grounded preferences? Q3: Does
+LANGSTEER work with real perception and control? We
+study Q1 on the CALVIN benchmark [30], using systematic
+changes in wording and underspecification. Q2 compares
+steering representations across six custom Isaac Sim [31]
+scenarios. We evaluate Q3 on a real Franka manipulator.
+A. Dividing Language between Conditioning and Steering
+Evaluation Setup. To answer Q1, we evaluate how instruc-
+tion distillation and language-based steering contribute to
+task execution on the CALVIN benchmark [30]. CALVIN is
+a tabletop manipulation environment with 34 tasks spanning
+block manipulation, articulated objects, and state changes.
+The benchmark itself does not stress the language interface
+beyond the original annotations, so we construct a perturba-
+tion experiment over the same task set. We evaluate each
+task individually, with 30 trials per task, condition, and
+perturbation, and report success pooled over trials.
+We compare the original instructions (P0) with four types
+of perturbation: [P1] Synonym substitution replaces action
+verbs or object descriptors with synonyms while preserving
+sentence structure; [P2] Syntactic restructuring reorders
+the sentence while preserving its semantics (e.g., “push the
+red block left” →“move the red block toward the left
+side of the table”); [P3] Verbose overspecification adds
+irrelevant detail; [P4] Scene-grounded underspecification
+removes disambiguating detail that must be recovered from
+the workspace (e.g., “move the block left” when several
+blocks are present). P1–P3 preserve the instruction’s meaning
+while changing how it is expressed. For P4, we use starting
+scenes in which the omitted details can be resolved from
+scene context, making the intended execution unambiguous.
+We vary distillation and steering independently using the
+same frozen checkpoint, which lets us measure the effect of
+simplifying the policy’s language input and the benefit of
+adding value-map guidance.
+Base is the frozen policy with native language condi-
+tioning and no steering. Distilled receives the short skill
+instruction described in Sec. III-A through the same lan-
+guage pathway, without steering. Base + steering retains
+the original policy input and adds value-map guidance,
+isolating the contribution of the steering gradient. Distilled +
+steering, the full LANGSTEER configuration, combines the
+distilled policy input with value-map steering. In both steered
+conditions, the composer receives the original instruction and
+scene context. We test 3D DIFFUSER ACTOR, a language-
+conditioned policy [4], and π0.5, a VLM-backbone policy [2].
+Results. Fig. 3 shows that the benefits of distillation and
+steering depend on the instruction. LANGSTEER on 3DDA
+holds within 3.1 percentage points of its unperturbed success
+rate across all four perturbations. On P0, steering improves
+success from 65.8% for Base to 80.9% for Base + steering,
+while Distilled and LANGSTEER achieve 60.2% and 77.2%,
+respectively. Base + steering also has the highest aggregate
+success under mild paraphrase (P1) and restructuring (P2).
+The full framework has the highest aggregate success once
+the instruction drifts further from the original annotations
+(P3, P4). These results show that distillation is trading some
+performance on clear instructions for robustness under larger
+language changes. With steering enabled, distillation lowers
+success by up to 3.7 percentage points across P0, P1, and
+P2, but raises it by 8.4 points on P3 and 37.7 points on P4.
+This is consistent with distillation discarding some useful
+details on P0–P2 while reducing the influence of verbose or
+underspecified wording on P3–P4. The same effect is seen
+with the π0.5 backbone.
+The benefit of distillation becomes apparent under ver-
+
+
+TABLE I
+TASK COMPLETION WITH PREFERENCE SATISFACTION IN ISAAC SIM ENVIRONMENTS.
+Explicit intent
+Implicit intent
+Bowl
+placement
+goal
+Mug
+placement
+goal
+Laptop
+kitting
+goal
+Toolboard
+alignment
+rotation
+Stovetop
+avoidance
+path constraint
+Wine
+racking
+rotation + goal
+LangSteer
+Overall
+37/40
+28/30
+19/20
+18/20
+39/40
+14/20
+Left
+9/10
+Left
+9/10
+Left
+10/10
+Vertical
+8/10
+Top left
+9/10
+Shelf
+8/10
+Right
+8/10
+Center
+9/10
+Right
+9/10
+Rotated
+10/10
+Top right
+10/10
+Rack
+6/10
+Top
+10/10
+Right
+10/10
+Bottom left
+10/10
+Behind
+10/10
+Bottom right
+10/10
+VLS
+Overall
+14/40
+21/30
+17/20
+8/20
+16/40
+3/20
+Left
+0/10
+Left
+5/10
+Left
+8/10
+Vertical
+8/10
+Top left
+8/10
+Shelf
+3/10
+Right
+0/10
+Center
+8/10
+Right
+9/10
+Rotated
+0/10
+Top right
+6/10
+Rack
+0/10
+Top
+10/10
+Right
+8/10
+Bottom left
+2/10
+Behind
+4/10
+Bottom right
+0/10
+Base
+Overall
+12/40
+5/30
+7/20
+7/20
+23/40
+5/20
+Left
+3/10
+Left
+0/10
+Left
+7/10
+Vertical
+7/10
+Top left
+10/10
+Shelf
+5/10
+Right
+2/10
+Center
+5/10
+Right
+0/10
+Rotated
+0/10
+Top right
+8/10
+Rack
+0/10
+Top
+4/10
+Right
+0/10
+Bottom left
+4/10
+Behind
+3/10
+Bottom right
+1/10
+π0.5
+Overall
+1/40
+8/30
+4/20
+3/20
+18/40
+1/20
+Left
+0/10
+Left
+0/10
+Left
+4/10
+Vertical
+3/10
+Top left
+8/10
+Shelf
+1/10
+Right
+0/10
+Center
+8/10
+Right
+0/10
+Rotated
+0/10
+Top right
+8/10
+Rack
+0/10
+Top
+1/10
+Right
+0/10
+Bottom left
+2/10
+Behind
+0/10
+Bottom right
+0/10
+bose overspecification (P3) with the 3DDA backbone. Base
+success falls from 65.8% on P0 to 45.1% on P3, with the
+steepest drops on Open/Close and Place. The instruction’s
+meaning has not changed, but the policy is sensitive to its
+phrasing. Distilled achieves 57.5% and Base + steering
+achieves 67.5%, indicating that either intervention reduces
+sensitivity to added detail. Combining them, however, yields
+75.9% for LANGSTEER. A smaller but similar effect is
+observed with π0.5 as Distilled + steering yields the highest
+success rate of 91.4% on P3. Since different instructions with
+the same meaning (e.g., “Put the block in the slider” and
+“gently slide the small red block into the slider compart-
+ment”) can resolve to equivalent value maps when grounded
+against the scene, this result shows that external guidance is
+more effective in such cases.
+Scene-grounded underspecification (P4) leads to the
+largest differences between language allocations. 3DDA
+Base has a 16.3% success rate and LANGSTEER with distil-
+lation recovers an average of 74.0% on the same instructions,
+a 57.7-point margin. For π0.5, the largest margin in success
+rate is also between Base and LANGSTEER with distillation
+on P4. These results support conditioning the policy on
+the distilled instruction and supplying scene-specific intent
+through external guidance.
+B. Steering Representations for Scene-Grounded Preferences
+Evaluation Setup. To answer Q2, we next examine how
+the steering representation can satisfy spatial and rotational
+preferences and resolve requests whose intended execution
+depends on the scene context and geometry.
+Our central comparison is with VLS [15], which generates
+differentiable reward programs anchored to scene keypoints.
+LANGSTEER instead constructs dense 3D affordance and
+avoidance maps together with orientation targets. We also
+consider naively “steering” via native language conditioning,
+where the base 3DDA and π0.5 policies use CLIP-style and
+VLM-based language embeddings, respectively. We evaluate
+these steering approaches across six tasks in NVIDIA Isaac
+Sim [31] with a Franka Panda arm, comparing 3DDA with
+LANGSTEER, 3DDA with VLS, unsteered 3DDA, and π0.5.
+Both 3DDA and π0.5 are trained with task-level language
+annotations, such as “put away the wine glass” and “place
+the bowl” that identify the task while leaving execution
+preference unspecified. Within each scene, LANGSTEER,
+VLS, and Base share one 3DDA checkpoint. At evaluation,
+all four methods receive the same instruction through their
+native language interfaces, without instruction distillation.
+We adapt VLS’s released prompting strategy; VLS combines
+reward-gradient guidance with RBF proposal repulsion and
+Feynman–Kac resampling, whereas LANGSTEER applies the
+value-map update in Eq. 4. The success reported in Table I
+requires both task completion and preference satisfaction.
+Tasks. Our tasks (Tab. I) are divided by whether the instruc-
+tion states the person’s intent (explicit) or the robot must
+infer it from the scene (implicit). The explicit-intent tasks
+test goal-based steering with dense positional maps. Bowl
+placement names one of four regions relative to the cutting
+board, and Mug placement names one of three shelf regions.
+The implicit-intent tasks add one representational require-
+
+
+ment at a time for a total of 4 tasks ordered by complexity.
+In the laptop kitting scenario, the robot is given a scene
+with 2 laptop packages and must infer which package needs
+a charging cable to complete the set. Toolboard alignment
+leaves the required tool orientation to be inferred from the
+tools already on the board. Stovetop avoidance asks the
+robot not to pass over the lit burner; identifying that burner
+from the scene determines the avoidance volume. Finally,
+Wine racking requires the robot to infer from shelf clutter
+whether the glass belongs upright on the shelf or inverted in
+the rack. The rack execution is the most compositional case:
+its mode requires both a positional affordance map and a
+compatible rotation target.
+Results. Explicit goals. VLS performs well when a prefer-
+ence can be grounded to a scene keypoint. It achieves 21/30
+on Mug placement compared with 28/30 for LANGSTEER,
+and its successes cover all three shelf regions. Base 3DDA
+and π0.5 succeed only in the center condition. Bowl exposes
+the limitation of representing a goal region relative to a
+single keypoint. VLS achieves 14/40 overall and 0/10 in both
+the left and right conditions. In the inspected failures, its
+reward offsets the cutting-board center but leaves the target
+suspended above the table, so the robot approaches without
+setting down the bowl. LANGSTEER constructs the requested
+region on the supporting table and achieves 37/40. Dense
+positional maps can therefore encode both the relation and
+the geometry of a valid placement surface.
+Scene-grounded goals. Laptop kitting tests the same po-
+sitional guidance when the destination is implicit. Both
+composers identify the laptop missing its charger: VLS
+reaches 17/20 and LANGSTEER reaches 19/20. Both steer-
+ing methods recover the right-side execution that unsteered
+3DDA misses, with 9/10 successes each compared with 0/10.
+Scene-grounded rotations. Toolboard alignment makes the
+implicit preference rotational. Both methods achieve 8/10
+when the required tool orientation matches the policy’s verti-
+cal mode. When the other tools imply the rotated orientation,
+LANGSTEER’s rotation target recovers 10/10 trials, while
+VLS, unsteered 3DDA, and π0.5 each achieve 0/10. This
+shows that locating the correct board region alone does not
+specify which orientation mode the policy should execute.
+Scene-grounded path constraints. Stovetop avoidance re-
+quires guidance along the trajectory rather than only at its
+endpoint. LANGSTEER represents the volume above the ac-
+tive burner in V−and succeeds in 39/40 trials. The evaluated
+VLS interface has no equivalent mechanism for generating
+a volumetric avoidance constraint and reaches 16/40.
+Composed position and rotation. Wine racking is the final,
+most constrained setting. The scene determines whether the
+glass should be placed upright on the shelf or inverted in
+the rack, and the latter mode couples rack location with
+inverted end-effector orientation. In the inspected rack trials,
+VLS selects the appropriate positional keypoint but does
+not elicit the inverted mode. LANGSTEER composes the
+positional map with a rotation target, reaching 6/10 on rack
+placement versus 0/10 for VLS and both unsteered policies.
+On shelf placement, it achieves 8/10 compared with 3/10 for
+VLS. Across both conditions, the totals are 14/20 and 3/20,
+respectively, showing that LANGSTEER effectively grounds
+spatial and scene-dependent preferences.
+C. Real-World Evaluation
+Evaluation Setup. To answer Q3, we evaluate LANGSTEER
+on a Franka manipulator using a third-person ZED camera
+for perception. We use SAM3 [32] to extract object bounding
+boxes and a VLM to synthesize a workspace value map
+conditioned on the task description. We consider two tasks
+shown in Fig. 4: (1) “put away the tool,” which requires
+inferring the preferred tool-alignment orientation; and (2)
+“put the mug in the empty bowl,” which requires identifying
+the occupied bowl and steering the policy to the other bowl.
+Tool Alignment 
+Mug in empty bowl
+Fig. 4.
+Real-world evaluation of LANGSTEER for tool alignment and bowl
+placement. We visualize correct and incorrect mode selection.
+TABLE II
+REAL-WORLD TASK SUCCESS RATES WITH LANGSTEER
+Task / condition
+Mode Sel. Success Exec. Fail.
+Bowl placement
+3DDA
+10/20
+7/20
+3/20
+3DDA + LangSteer
+20/20
+16/20
+4/20
+Tool alignment
+3DDA
+10/20
+10/20
+0/20
+3DDA + LangSteer
+20/20
+18/20
+2/20
+Results. Table II demonstrates that LANGSTEER transfers
+effectively to real hardware and enables task-relevant mode
+selection that the unsteered 3DDA policy fails to capture.
+Across both tasks, LANGSTEER correctly identifies the ap-
+propriate execution mode in all 20 trials, compared to only
+10/20 trials with 3DDA alone due to mode collapse (as seen
+in Section IV-B). This improved mode selection translates
+to substantially higher task success, increasing completion
+from 35% to 80% for bowl placement and from 50% to
+90% for tool alignment. Note that 3DDA+LANGSTEER had
+100% mode selection in both tasks; however, execution
+failures with the underlying policy, such as objects slip-
+ping out or premature releases, caused occasional execution
+failures. These results suggest that language-guided steering
+can recover task-specific preferences and intent that are
+not represented by the unsteered policy, while remaining
+effective under real-world perception and execution.
+Qualitative Evaluation. We additionally deploy LANG-
+STEER on the more complex wine racking task shown in
+Fig. 1. By leveraging both rotation and positional steering,
+we can control the base policy to put away the wine glass in
+the desired mode while preserving the underlying dexterity
+and corrective maneuvers.
+
+
+V. CONCLUSIONS
+LANGSTEER separates semantic interpretation from mo-
+tion generation by lifting each instruction into a set of 3D
+value maps over the scene and steering a frozen visuo-
+motor policy through the gradient of the value maps. The
+framework doesn’t modify the policy’s parameters or native
+language interface, and supplies an explicit, inspectable
+spatial structure that the composer recomputes against each
+new scene. On CALVIN, value maps grounded in detected
+objects preserve task success under systematic phrasing
+perturbations. Across the six Isaac scenes, LANGSTEER has a
+91% success rate in satisfying spatial preferences, compared
+to the next-highest success rate 46% for VLS.
+Limitations. LANGSTEER’s performance is ultimately
+bounded by the base policy’s existing modes: if the person
+wants a behavior not covered in training, steering won’t be
+able to generate that. Stage switching is a second limitation:
+we trigger transitions between contact-rich stages with a
+grasp gate and a proximity heuristic, which is not a principled
+solution to deciding when we are in a valid starting state to
+begin the next skill. Additionally, the composer’s value maps
+ground only as accurately as the bounding boxes it receives
+and the code the VLM generates, so perception errors and
+hallucinations can propagate into mode selection. Finally, our
+preliminary distillation technique uses templated language
+based on the object/action of interest at each stage, which
+can degrade performance on well-specified language (as
+seen in Section IV-A); future work will explore distillation
+techniques that avoid this trade-off.
+REFERENCES
+[1] D. Ghosh et al., “Octo: An open-source generalist robot policy,”
+in
+Proc.
+Robot.:
+Sci.
+Syst.
+(RSS),
+2024.
+[Online].
+Available:
+https://doi.org/10.15607/RSS.2024.XX.090
+[2] Physical Intelligence et al., “π0.5: a vision-language-action model
+with open-world generalization,” CoRR, vol. abs/2504.16054, 2025.
+[Online]. Available: https://doi.org/10.48550/arXiv.2504.16054
+[3] M. J. Kim et al., “Openvla: An open-source vision-language-action
+model,” in Proc. Conf. Robot Learn. (CoRL), ser. Proceedings of
+Machine Learning Research. PMLR, 2024, pp. 2679–2713. [Online].
+Available: https://proceedings.mlr.press/v270/kim25c.html
+[4] T. Ke, N. Gkanatsios, and K. Fragkiadaki, “3d diffuser actor:
+Policy diffusion with 3d scene representations,” in Proc. Conf.
+Robot
+Learn.
+(CoRL),
+ser.
+Proceedings
+of
+Machine
+Learning
+Research.
+PMLR,
+2024,
+pp.
+1949–1974.
+[Online].
+Available:
+https://proceedings.mlr.press/v270/ke25a.html
+[5] C.
+Chi
+et
+al.,
+“Diffusion
+policy:
+Visuomotor
+policy
+learning
+via action diffusion,” Int. J. Robotics Res., vol. 44, no. 10-11,
+pp. 1684–1704, 2025. [Online]. Available: https://doi.org/10.1177/
+02783649241273668
+[6] K. Black et al., “π0: A vision-language-action flow model for general
+robot control,” CoRR, vol. abs/2410.24164, 2024. [Online]. Available:
+https://doi.org/10.48550/arXiv.2410.24164
+[7] S. Liu et al., “RDT-1B: a diffusion foundation model for bimanual
+manipulation,”
+in
+Proc.
+Int.
+Conf.
+Learn.
+Represent.
+(ICLR).
+OpenReview.net, 2025. [Online]. Available: https://openreview.net/
+forum?id=yAzN4tz7oI
+[8] M. Jia et al., “Learning efficient and robust language-conditioned
+manipulation using textual-visual relevancy and equivariant language
+mapping,” IEEE Robotics Autom. Lett., vol. 10, no. 8, pp. 8204–8211,
+2025. [Online]. Available: https://doi.org/10.1109/LRA.2025.3583614
+[9] J. Guo et al., “On robustness of vision-language-action model
+against multi-modal perturbations,” CoRR, vol. abs/2510.00037, 2025.
+[Online]. Available: https://doi.org/10.48550/arXiv.2510.00037
+[10] H. H. Clark and D. Wilkes-Gibbs, “Referring as a collaborative
+process,” Cognition, vol. 22, no. 1, pp. 1–39, 1986. [Online]. Available:
+https://www.sciencedirect.com/science/article/pii/0010027786900107
+[11] E. Chisari, J. O. von Hartz, F. Despinoy, and A. Valada, “Robotic
+task ambiguity resolution via natural language interaction,” in
+Proc. IEEE/RSJ Int. Conf. Intell. Robots Syst. (IROS).
+IEEE,
+2025, pp. 14 821–14 827. [Online]. Available: https://doi.org/10.1109/
+IROS60139.2025.11247661
+[12] A. Peng et al., “Preference-conditioned language-guided abstraction,”
+in Proc. ACM/IEEE Int. Conf. Human-Robot Interact. (HRI).
+ACM,
+2024,
+pp.
+572–581.
+[Online].
+Available:
+https://doi.org/10.1145/
+3610977.3634930
+[13] M.
+Du
+and
+S.
+Song,
+“Dynaguide:
+Steering
+diffusion
+polices
+with active dynamic guidance,” CoRR, vol. abs/2506.13922, 2025.
+[Online]. Available: https://doi.org/10.48550/arXiv.2506.13922
+[14] Y. Wang et al., “Inference-time policy steering through human
+interactions,” in Proc. IEEE Int. Conf. Robot. Autom. (ICRA).
+IEEE,
+2025, pp. 15 626–15 633. [Online]. Available: https://doi.org/10.1109/
+ICRA55743.2025.11127931
+[15] S. Liu, I. S. Singh, Y. Xu, J. Duan, and R. Krishna, “VLS:
+steering
+pretrained
+robot
+policies
+via
+vision-language
+models,”
+CoRR,
+vol.
+abs/2602.03973,
+2026.
+[Online].
+Available:
+https:
+//doi.org/10.48550/arXiv.2602.03973
+[16] Z. Xian, N. Gkanatsios, T. Gervet, T. Ke, and K. Fragkiadaki,
+“Chaineddiffuser: Unifying trajectory diffusion and keypose prediction
+for robotic manipulation,” in Proc. Conf. Robot Learn. (CoRL),
+ser. Proceedings of Machine Learning Research.
+PMLR, 2023, pp.
+2323–2339. [Online]. Available: https://proceedings.mlr.press/v229/
+xian23a.html
+[17] J. Bjorck et al., “GR00T N1: an open foundation model for generalist
+humanoid robots,” CoRR, vol. abs/2503.14734, 2025. [Online].
+Available: https://doi.org/10.48550/arXiv.2503.14734
+[18] W. Huang, C. Wang, R. Zhang, Y. Li, J. Wu, and L. Fei-Fei, “Voxposer:
+Composable 3d value maps for robotic manipulation with language
+models,” in Proc. Conf. Robot Learn. (CoRL), ser. Proceedings of
+Machine Learning Research.
+PMLR, 2023, pp. 540–562. [Online].
+Available: https://proceedings.mlr.press/v229/huang23b.html
+[19] J. Liang et al., “Code as policies: Language model programs
+for embodied control,” in Proc. IEEE Int. Conf. Robot. Autom.
+(ICRA).
+IEEE, 2023, pp. 9493–9500. [Online]. Available: https:
+//doi.org/10.1109/ICRA48891.2023.10160591
+[20] W. Huang, C. Wang, Y. Li, R. Zhang, and L. Fei-Fei, “Rekep: Spatio-
+temporal reasoning of relational keypoint constraints for robotic
+manipulation,” in Proc. Conf. Robot Learn. (CoRL), ser. Proceedings
+of Machine Learning Research.
+PMLR, 2024, pp. 4573–4602.
+[Online]. Available: https://proceedings.mlr.press/v270/huang25g.html
+[21] F. Liu, K. Fang, P. Abbeel, and S. Levine, “MOKA: open-vocabulary
+robotic manipulation through mark-based visual prompting,” CoRR,
+vol. abs/2403.03174, 2024. [Online]. Available: https://doi.org/10.
+48550/arXiv.2403.03174
+[22] P. Dhariwal and A. Q. Nichol, “Diffusion models beat gans on image
+synthesis,” in Adv. Neural Inf. Process. Syst. 34 (NeurIPS), 2021, pp.
+8780–8794. [Online]. Available: https://proceedings.neurips.cc/paper/
+2021/hash/49ad23d1ec9fa4bd8d77d02681df5cfa-Abstract.html
+[23] A. Bansal et al., “Universal guidance for diffusion models,” in
+Proc. Int. Conf. Learn. Represent. (ICLR).
+OpenReview.net, 2024.
+[Online]. Available: https://openreview.net/forum?id=pzpWBbnwiJ
+[24] J. Yu, Y. Wang, C. Zhao, B. Ghanem, and J. Zhang, “Freedom:
+Training-free energy-guided conditional diffusion model,” in Proc.
+IEEE/CVF Int. Conf. Comput. Vis. (ICCV).
+IEEE, 2023, pp. 23 117–
+23 127. [Online]. Available: https://doi.org/10.1109/ICCV51070.2023.
+02118
+[25] Y. Song et al., “Omniguide: Universal guidance fields for enhancing
+generalist robot policies,” CoRR, vol. abs/2603.10052, 2026. [Online].
+Available: https://doi.org/10.48550/arXiv.2603.10052
+[26] J. Ho, A. Jain, and P. Abbeel, “Denoising diffusion probabilistic
+models,” in Adv. Neural Inf. Process. Syst. 33 (NeurIPS), 2020.
+[Online].
+Available:
+https://proceedings.neurips.cc/paper/2020/hash/
+4c5bcfec8584af0d967f1ab10179ca4b-Abstract.html
+[27] B. Efron, “Tweedie’s formula and selection bias,” Journal of the
+American Statistical Asciation, vol. 106, no. 496, pp. 1602–1614,
+2011. [Online]. Available: http://www.jstor.org/stable/23239562
+[28] A. Radford et al., “Learning transferable visual models from natural
+language supervision,” in Proc. Int. Conf. Mach. Learn. (ICML),
+ser. Proceedings of Machine Learning Research.
+PMLR, 2021, pp.
+
+
+8748–8763. [Online]. Available: http://proceedings.mlr.press/v139/
+radford21a.html
+[29] OpenAI, “GPT-5.4-mini,” OpenAI, 2026, large language model.
+[Online]. Available: https://chatgpt.com
+[30] O. Mees, L. Hermann, E. Rosete-Beas, and W. Burgard, “CALVIN:
+A benchmark for language-conditioned policy learning for long-
+horizon robot manipulation tasks,” IEEE Robotics Autom. Lett.,
+vol. 7, no. 3, pp. 7327–7334, 2022. [Online]. Available: https:
+//doi.org/10.1109/LRA.2022.3180108
+[31] NVIDIA,
+“Isaac
+Sim.”
+[Online].
+Available:
+https://github.com/
+isaac-sim/IsaacSim
+[32] N. Carion et al., “Sam 3: Segment anything with concepts,” 2025.
+[Online]. Available: https://arxiv.org/abs/2511.16719

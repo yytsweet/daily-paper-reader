@@ -1,0 +1,1504 @@
+Flow2Act: Learning to Act through Geometrically
+Grounded Motion Anticipation
+Lijun Guo1,∗, Haoyu Zhao2,3,∗, Xianda Guo1,‡, Chengwei Wu4, Yetong Zeng2,3, Chenglong Zhang5,
+Qian Zhou1, Zhongyu Li2,3,†, Hua Zou1,†
+1Wuhan University, 2Hong Kong Embodied AI Lab, 3The Chinese University of Hong Kong,
+4Beihang University, 5Nanjing University
+∗Equal contribution, ‡Project Lead, †Co-corresponding authors
+Successful manipulation requires understanding scene geometry and anticipating how scene points will
+move during interaction. Action imitation supervises robot commands, but does not explicitly shape
+the vision-language-action (VLA) model’s representations of these spatial and temporal relationships.
+We present Flow2Act, a framework that uses geometrically grounded motion anticipation to condition
+action generation. Within a pretrained VLA, learnable future queries integrate current visual features
+with sparse observations from previous replanning steps. A frozen geometry teacher grounds the
+visual features via distillation, while paired 2D trajectories and relative-scale 3D displacement targets
+supervise the queries to anticipate where current scene anchors will move over the action horizon. The
+same query representations condition the native action generator through their layer-wise key-value
+states, providing a shared pathway for motion prediction and control. At deployment, Flow2Act
+uses only RGB observations, robot states, and decision history, without teacher networks and dense
+prediction heads. Evaluations across four pretrained VLA backbones and three simulation benchmarks
+show aggregate success gains over the corresponding base policies, complemented by experiments on
+six real-world manipulation tasks.
+https://shawnricardo.github.io/Flow2Act.github.io/
+https://github.com/ShawnRicardo/Flow2Act
+https://huggingface.co/ShawnRicardo/Flow2Act-HF
+https://modelscope.cn/models/ShawnRicardo/Flow2Act-MS
+1
+Introduction
+Vision-language-action (VLA) models transfer semantic knowledge from large-scale vision-language pretraining
+to robot control (Kim et al., 2024; Black et al., 2024; Intelligence et al., 2025; Zhao et al., 2026d; Brown et al.,
+2020; Hoffmann et al., 2022; Kaplan et al., 2020; Bjorck et al., 2025; Cai et al., 2026). Successful manipulation,
+however, requires more than recognizing objects and interpreting instructions: the robot must relate the
+scene’s current geometry to how its contents will move during interaction (Zhao et al., 2025, 2026b,c,a). When
+closing a drawer, for example, similar gripper motions can leave the drawer stationary or move it along its rails,
+depending on the gripper’s position relative to the drawer front and whether contact has been established.
+Action imitation supervises the robot command, while leaving the geometry and scene motion only indirectly
+constrained. This distinction matters when changes in object layouts, viewpoints, or robot initial states
+weaken appearance correlations learned from demonstrations.
+Recent work explores complementary ways to enhance the spatial and temporal representations of VLA models,
+as summarized in Tab. 1. Spatially grounded policies incorporate depth or point clouds (Li et al., 2026a; Qu
+et al., 2025), or transfer geometric knowledge into visual features through training-time supervision (Li et al.,
+2026b). While these approaches improve spatial awareness without requiring explicit geometric inputs at
+deployment, static geometric supervision alone does not explicitly characterize how scene points evolve during
+physical interactions. Predictive policies introduce temporal supervision through future images, videos, or
+latent representations (Zhao et al., 2026d; Shen et al., 2026; Miao et al., 2026; Wu et al., 2026), while memory-
+arXiv:2611.39834v1  [cs.CV]  29 Nov 2026
+
+
+RGB-only deployment
+Geometry-aware
+History-conditioned
+Future-state
+Point-level 3D
+Action-coupled
+Paired 2D/3D Motion
+✓
+✗
+✗
+✗
+✗
+✗
+✗
+π0.5 (Intelligence et al., 2025)
+✗
+✓
+✗
+✗
+✗
+✗
+✗
+PointVLA (Li et al., 2026a)
+✗
+✓
+✗
+✓
+✗
+✗
+✗
+3D-VLA (Zhen et al., 2024)
+✓
+✗
+✓
+✗
+✗
+✗
+✗
+MemoryVLA (Shi et al., 2026b)
+✓
+✗
+✗
+✓
+✗
+✗
+✗
+GR-2 (Cheang et al., 2024)
+✓
+✓
+✓
+✓
+✓
+✓
+✗
+FlowVLA (Go et al., 2026)
+✓
+✓
+✓
+✓
+✗
+✗
+✗
+InternW0-∆(Miao et al., 2026)
+✓
+✓
+✗
+✗
+✗
+✗
+✗
+ROCKET (Sun et al., 2026)
+✓
+✓
+✓
+✓
+✓
+✓
+✓
+Flow2Act
+Table 1 Comparison with representative methods. Columns indicate: RGB-only input at inference; geometry-aware
+representations; use of past decision-step observations; anticipation of future states; point-level 3D displacement
+supervision; predictive features that directly condition the action generator; and paired 2D trajectory and 3D
+displacement supervision.
+based policies use historical observations to inform action generation (Shi et al., 2026b,a). More directly,
+Pri4R (Kim et al., 2026) and FlowVLA (Go et al., 2026) supervise future 3D point motion, demonstrating
+the effectiveness of explicit motion targets for policy learning. Such supervision ties future motion to scene
+points and provides spatial and temporal cues for action generation. These advances motivate combining
+complementary evidence for motion anticipation: current geometry provides spatial context, while recent
+history reveals changes that a single observation cannot resolve. We investigate how to integrate this evidence
+into predictive representations for action generation:
+How can a pretrained VLA combine current geometry and recent interaction history into future-motion
+representations that directly condition action generation, without explicit 3D inputs at deployment?
+Our hypothesis is that representations trained to anticipate scene-point motion can provide useful conditioning
+for action generation. Anchoring predictions to current scene points gives the supervision an explicit spatial
+and temporal reference: which points move, and when and where they move over the action horizon. We use
+the same representations for motion prediction and action conditioning, so that the action generator can draw
+on features explicitly trained to anticipate scene changes.
+We introduce Flow2Act, a framework that implements this predictive interface through learnable future
+queries within pretrained VLA policies. Each query corresponds to a future offset in the action horizon and
+integrates current visual features with sparse historical context. We train the future-query representations to
+predict the motion of current-image anchors over the action horizon. To ground this motion anticipation in
+scene geometry, static geometry distillation aligns the VLM’s visual representations with hierarchical features
+from a frozen 3D teacher (Lin et al., 2025). A sparse historical memory further supplies past visual features
+and robot states sampled at the policy’s replanning cadence. Offline Track4World (Lu et al., 2026) provide
+2D trajectory targets, which are lifted using the teacher-estimated geometry to obtain paired, relative-scale
+3D displacement targets. The same query representations condition the native action generator via their
+layer-wise key-value states. Future observations are used only to construct training targets. At deployment,
+the future queries and action conditioning remain active, while teacher networks and dense prediction heads
+are removed. Our contributions are as follows:
+• We introduce Flow2Act, a framework in which future-query representations within a pretrained VLA
+receive geometrically grounded scene-motion supervision and directly condition the action generator.
+• We develop paired 2D and relative-scale 3D displacement supervision for current-image anchors across
+the action horizon, where motion anticipation is informed by static geometry distillation and sparse
+decision history.
+
+
+• We evaluate the framework across 4 pretrained VLA backbones on 3 simulation benchmarks, together
+with 6 real-world manipulation tasks, demonstrating aggregate improvements over the corresponding
+base policies.
+2
+Related Work
+2.1
+3D Geometry for VLA
+VLA policies (Kim et al., 2024; Black et al., 2024; Intelligence et al., 2025; Zhao et al., 2026d; Bjorck et al.,
+2025; Cai et al., 2026) benefit from vision-language pretraining, but precise manipulation also depends on
+spatial relations that are not explicit in ordinary image features. A first family supplies geometry as an
+additional input at deployment time (Qu et al., 2025; Zhen et al., 2024). PointVLA (Li et al., 2026a) injects
+point-cloud features into a pretrained action model, while BridgeVLA (Li et al., 2026c) projects point clouds
+into multiple image views and predicts actions as 2D heatmaps in the projected views. These designs differ in
+how geometric information is obtained and presented to the policy at inference.
+A separate line of work uses geometry as supervision rather than an additional deployment input (Zhao et al.,
+2026e). Spatial Forcing (Li et al., 2026b) aligns intermediate VLA features with a pretrained 3D model (Wang
+et al., 2025), and ROCKET (Sun et al., 2026) extends this idea to multiple layers using a shared projector.
+Our geometry objective likewise distills from a frozen teacher (Lin et al., 2025), but uses a single adapter
+shared across layers. Geometry supervision constrains where points are, while the motion objectives constrain
+how they move.
+2.2
+Future Motion and Temporal Context
+VLA models pair a VLM backbone with a lightweight action expert that decodes action chunks from the
+backbone’s hidden states (Black et al., 2024; Bjorck et al., 2025; Intelligence et al., 2025). The question is
+what additional predictive signal, if any, should condition this expert beyond the current observation. One line
+predicts future appearance or video latents (Liao et al., 2026; Zhang et al., 2026). For instance, GR-2 (Cheang
+et al., 2024) and VideoVLA (Shen et al., 2026) couple video prediction with action learning.
+A more compact alternative predicts motion directly: optical flow or 2D point trajectories (Zhong et al., 2026;
+Chen et al., 2026; Li et al., 2026d; Bharadhwaj et al., 2024; Zheng et al., 2025), or 3D point tracks (Qian et al.,
+2026; Wang et al., 2026b; Xiong et al., 2026; Gao et al., 2026). However, these methods typically require
+a separate motion expert or decoder (Wang et al., 2026b; Xiong et al., 2026), match query representations
+to teacher features rather than supervising explicit outputs (Wang et al., 2026a; Miao et al., 2026), or rely
+on temporally dense tracks expressed in a world-centric frame (Kim et al., 2026; Go et al., 2026). Our
+future queries avoid all three: they reside in the VLM’s causal sequence, are supervised by paired 2D and
+relative-scale 3D displacements of current-image anchors, and condition the native action expert through
+layer-wise key–value states without additional modules or teachers at inference.
+History provides information that a single observation cannot reveal (Lin et al., 2026; Ding et al., 2026).
+MemoryVLA (Shi et al., 2026b) and MemoryVLA++ (Shi et al., 2026a) retrieve past features from a memory
+bank, while Temporal Forcing (Ding et al., 2026) compresses history into tokens and aligns them with causal
+4D features to supervise what the history should retain. We instead use history to inform what the future
+queries predict: sparse observations from prior replanning decisions are placed directly in the VLM sequence,
+and future queries attend to them through native causal self-attention in a single forward pass.
+3
+Method
+As illustrated in Fig. 1, Flow2Act couples motion anticipation with action generation through learnable
+future queries in a shared VLM. At control step t, the queries combine visual features shaped by geometry
+distillation with sparse historical memory to predict future 2D and 3D point displacements. The resulting
+query representations condition the native action model.
+
+
+Understanding Expert Layer i+1
+Understanding Expert Layer i
+Text Tokenizer
+Robot States
+Vision Encoder
+Learnable 
+Future Queries
+Visual
+Observations
+Robot States
+d*(k−M) d*(k−2) d*(k−1)
+Sparse Historical Memory Bank
+“Put the blue block in the box 
+and the green block on the plate.”
+Depth Head
+2D/3D 
+Displacements Head
+DA3
+Track4World
+Action Expert
+Noised Actions
+Robot Actions
+Read
+Figure 1
+Overview of Flow2Act.
+The VLM integrates current visual-language observations with sparse historical
+observations and robot states through learnable future queries.
+DA3 and Track4World provide geometric and
+motion supervision during training, respectively. The resulting future representations predict current-anchor 2D/3D
+displacements and condition the Action Expert for robot action generation. Teacher models and dense motion prediction
+heads are removed at inference. Red arrows denote training-time distillation from DA3 (geometry) and Track4World
+(motion).
+3.1
+Predicting Future Motion within the VLM
+Future queries. For an N-step action horizon, we introduce learnable queries Q = [q1; . . . ; qN] ∈RN×d, where
+d is the VLM hidden width and query h corresponds to time t + h. Given context Xt comprising the current
+image–language prefix, robot state, and available decision history, we obtain
+Ft = VLMQ([Xt; Q]) ,
+(1)
+where VLMQ extracts the final normalized hidden states at the query positions, yielding Ft = [ft,1; . . . ; ft,N].
+Under native causal attention, query h attends to Xt and query positions 1, . . . , h. All query representations
+are computed in a single VLM forward pass.
+Motion readout. For a current main-view anchor p = (x, y) in image-pixel coordinates, let gt(p) be the final
+main-view VLM feature after channel projection and bilinear resampling at p, and e(p) its spatial encoding.
+We combine these features with the future-query representation through a projection WF that matches the
+visual feature width:
+ut,h(p) = R(gt(p) + ft,hWF + e(p)) ,
+bdt,h(p) = H2D(ut,h(p)) ,
+bδt,h(p) = H3D(ut,h(p)) .
+(2)
+The readout R consists of LayerNorm, a linear layer, and GELU. Two linear heads predict normalized 2D
+image-plane displacements and relative-scale 3D displacements, respectively. The readout and both heads are
+shared across anchors and future offsets.
+Paired motion supervision. We supervise both readouts using paired targets constructed from Track4World (Lu
+et al., 2026) correspondences. Let q∗
+t,h(p) denote the correspondence of anchor p at time t + h. For image
+width W and height H, the normalized 2D displacement target is
+d∗
+t,h(p) = diag(W −1, H−1)
+ q∗
+t,h(p) −p
+
+.
+(3)
+For 3D supervision, let Pt(p) and Pt+h→t(q) denote the current and transformed future points, respectively.
+
+
+The relative-scale 3D displacement target is
+δ∗
+t,h(p) =
+Pt+h→t
+
+q∗
+t,h(p)
+
+−Pt(p)
+rt
+,
+(4)
+where rt is the median valid depth of the current main view obtained from the same Track4World reconstruction.
+This normalization expresses displacement relative to the current scene depth. The paired 2D and 3D
+displacements targets correspond to the same anchor and future offset, with all displacements measured from
+the current observation rather than between consecutive future frames.
+Training objectives. We train the two readouts using
+L2D =
+D
+SmoothL1
+
+bd, d∗E
+balanced ,
+(5)
+L3D =
+D
+SmoothL1
+
+bδ, δ∗E
+valid .
+(6)
+The 2D loss balances the mean losses of moving and low-motion anchors, while the 3D loss averages over
+valid targets. Validity is assessed independently for each target type and future offset, preserving valid 2D
+supervision when the corresponding 3D target is invalid.
+3.2
+Grounding the VLM in 3D Geometry
+The motion objectives in Sec. 3.1 supervise future point displacements through motion readouts, but do
+not directly align intermediate VLM visual features with geometric targets. To provide a complementary
+constraint on current scene structure, we introduce static geometry distillation, which aligns the VLM’s visual
+representations with features from a pretrained 3D foundation model (Wang et al., 2025; Lin et al., 2025).
+Specifically, we use frozen DA3 (Lin et al., 2025) as the geometry teacher. During policy training, DA3 jointly
+encodes the current camera views to produce hierarchical geometric features. For each selected student–teacher
+layer pair, an adapter A, shared across layers and camera views, maps student visual tokens into the teacher
+feature space. The corresponding teacher features are downsampled to the student token grid for spatial
+alignment within each view. We then minimize the cosine distance between the projected student features
+and their aligned teacher targets:
+Lgeo = mean
+
+1 −cos
+ A(zVLM), ezDA3
+,
+(7)
+where zVLM denotes a student visual token and ezDA3 its spatially aligned teacher target from the paired
+layer. This feature-level objective complements displacement supervision by explicitly grounding the visual
+representations used for motion anticipation. Future queries attend to these student representations through
+the VLM’s native self-attention, allowing the distilled geometric information to inform motion anticipation.
+The adapter is used solely to compute Lgeo; neither its outputs nor the teacher features are supplied as inputs
+to the future queries or motion readouts.
+3.3
+Enhancing Motion Learning with Historical Context
+A single observation may not fully reveal ongoing motion or recent interaction changes. We therefore equip
+future queries with sparse historical context, providing temporal evidence for predicting the future motion of
+current-image anchors.
+Let oτ = (I1:V
+τ
+, sτ) denote the multi-view RGB observations and robot state at control step τ, and let dk
+denote the control step of the k-th replanning decision. At t = dk, we maintain a first-in, first-out (FIFO)
+buffer of the M preceding decision observations:
+Mk =
+ odk−1, . . . , odk−M
+
+.
+(8)
+For complete execution windows of length E, these observations occur at t−E, . . . , t−ME. During training, we
+sample history from the same demonstration episode at the deployment decision interval, masking unavailable
+
+
+Table 2 Benchmark policy settings. N and E denote the action and execution horizons, respectively.
+Backbone
+Benchmarks
+N
+E
+Action formulation
+GR00T-N1.7
+LIBERO, Plus
+16
+8
+Discrete tokens
+π0.5
+LIBERO, Plus, RoboTwin
+50
+10
+Flow-matching continuous
+Xiaomi-Robotics-0
+LIBERO, Plus
+50
+10
+Continuous delta-EEF
+LingBot-VLA 2.0
+RoboTwin
+25
+5
+Continuous delta-EEF
+observations. At inference, the buffer is updated only at replanning decisions and cleared at episode boundaries
+or resets.
+Historical token construction. Historical images are re-encoded using the shared VLM, with gradients stopped
+through this feature-extraction pass. The extracted visual tokens are mapped into the VLM token space using
+a trainable memory projection, augmented with spatial, camera, and temporal encodings, and combined with
+the corresponding historical robot-state tokens. For historical observation j, the visual memory tokens are:
+mj,c,p = Wm LN(Fj,c,p) + bm + ep + ec + ej,
+(9)
+where Fj,c,p denotes the extracted visual feature at spatial position p from camera c, Wm and bm are the
+shared projection parameters, and ep, ec, and ej encode spatial position, camera identity, and observation
+age, respectively. These visual and robot-state tokens form the historical context Bt. The memory projection
+and shared VLM remain trainable through the main forward pass.
+Integration with future queries. Let Xcur
+t
+denote the native current image–language prefix and es(st) the
+current-state projection. The context in Eq. (1) is:
+Xt = [Xcur
+t
+; Bt; es(st)] .
+(10)
+Future queries attend to the current prefix, historical context, and current robot state through the VLM’s
+native causal self-attention. Current-prefix representations do not directly attend to historical context in
+this forward pass. The history-conditioned queries retain the same motion-readout and action-conditioning
+interfaces, allowing historical context to inform both future motion prediction and action generation.
+3.4
+Joint Training and Inference
+The native action model is conditioned on the layer-wise VLM key–value states of the current image–language
+prefix and future queries. We jointly optimize the native action loss with geometric and motion supervision:
+L = Laction + λgeoLgeo + λ2DL2D + λ3DL3D.
+(11)
+Teacher outputs and future observations are training-only.
+4
+Experiments
+4.1
+Implementation Details
+Training. We initialize each backbone from its publicly released pretrained checkpoint. For each training
+benchmark, we jointly fine-tune a single policy across all tasks, retaining the backbone’s native action
+formulation and generator. The training objective combines the native action loss with paired 2D/3D motion
+supervision derived from Track4World trajectories (Lu et al., 2026) and static geometry distillation from a
+frozen DA3 teacher (Lin et al., 2025). Motion prediction spans the same N-step horizon as action generation,
+and historical observations are sampled at the deployment replanning cadence determined by the execution
+horizon E. Training hyperparameters and evaluation protocols are provided in Secs. A.1 and B, respectively.
+Evaluation protocol. At each decision step the policy predicts N actions and executes up to the first E before
+replanning. Inference uses only the student policy and its decision history; teacher networks and dense
+
+
+auxiliary readouts are absent. The history bank is cleared at every episode boundary. Further evaluation
+details (episode counts, seeding, metric definitions) are in Appendix.
+Benchmark-specific training configuration. For LIBERO / LIBERO-Plus, we use the four standard ten-task
+suites (Spatial, Object, Goal, Long) and jointly train a single policy across all forty tasks. Each episode
+provides a main-camera and a wrist-camera RGB image, a natural-language instruction, and the robot
+proprioceptive state. LIBERO-Plus is used exclusively for evaluation: policies trained on LIBERO are tested
+zero-shot under seven perturbation dimensions (camera viewpoint, robot initial state, language paraphrase,
+lighting, background texture, sensor noise, object layout).
+For RoboTwin 2.0, we jointly fine-tune a single policy per backbone on 2,500 Clean and 25,000 Randomized
+bimanual demonstrations. Observations consist of stereo main-camera and wrist-camera RGB, language, and
+dual-arm proprioceptive state. Evaluation is reported separately under Clean and Randomized conditions.
+Backbone-specific settings. Tab. 2 lists per-backbone choices. The native action formulation and generator
+are inherited from the pretrained checkpoint. Future queries, historical context, and auxiliary supervision are
+added as described in Sec. 3.
+For Flow2Act variants, the auxiliary supervision is configured identically across backbones: four statically
+aligned layers, a shared convolutional adapter, both 2D trajectory and 3D displacement motion objectives,
+and an observation-context length of L = 3 (current plus two past decision observations).
+4.2
+Simulation Benchmarks
+LIBERO and LIBERO-Plus. LIBERO (Liu et al., 2023) evaluates language-conditioned single-arm manipulation
+across spatial, object, goal, and long-horizon task suites. LIBERO-Plus (Fei et al., 2025) uses the same tasks
+but evaluates robustness under perturbations such as viewpoint, robot state, language, lighting, background,
+layout, and sensor noise. We use LIBERO to verify basic manipulation competence and LIBERO-Plus to
+measure robustness beyond in-distribution execution.
+RoboTwin 2.0.
+RoboTwin 2.0 (Chen et al., 2025) provides bimanual manipulation tasks with domain
+randomization. The comparison reports Clean and Randomized success rates separately, together with their
+mean.
+4.3
+Real-World Robot Tasks
+Real-world robot setup. We evaluate on a PiperX dual-arm system using one head-mounted and two wrist-
+mounted RGB cameras. Hardware details and the platform illustration are provided in Appendix A.4.
+Training data. We collect 500 demonstrations for each of the six task categories, for 3,000 demonstrations in
+total. Real-world deployment uses the π0.5 backbone with its native action generator.
+Tasks. We deploy Flow2Act with the π0.5 backbone (Flow2Act-π0.5) on six real-world manipulation tasks.
+• Fruit Placement requires selecting the strawberry or banana specified by the language instruction and
+placing it on a plate.
+• Block-to-Cup involves placing two differently colored blocks into a cup in the instructed order.
+• Stack Blocks requires stacking four blocks into the configuration specified by the language instruction.
+• Object Transfer requires both arms to simultaneously place two blocks, each onto a plate or into a box.
+• Drawer Storage involves opening a drawer, placing an orange block inside, and closing it.
+• Shirt Folding requires coordinated bimanual folding of a shirt.
+Representative task executions are shown in Fig. 8 in Appendix A.5. Evaluation. We conduct 20 trials per
+method per task category, not separately for each language configuration. A trial succeeds only when the
+entire instruction is completed correctly, including object selection, placement targets, execution order, and all
+required manipulation stages. Both arms must complete their assigned operations in bimanual tasks; partial
+completion is counted as failure.
+
+
+Table 3 LIBERO (Liu et al., 2023) success rate (%, ↑). Our variants jointly train one policy on all four suites. Avg. is
+the suite mean rounded to the displayed precision.
+Model
+Spatial
+Object
+Goal
+Long
+Avg.
+X-VLA (Zheng et al., 2026)
+98.20
+98.60
+97.80
+97.60
+98.1
+ABot-M0 (Yang et al., 2026)
+98.80
+99.80
+99.00
+96.60
+98.6
+StarVLA-OFT (Community, 2026)
+97.80
+98.60
+96.20
+93.80
+96.60
+Galaxea G0.5 (Liu et al., 2026)
+98.40
+100.00
+98.60
+98.60
+98.90
+GR00T-N1.7 (Bjorck et al., 2025)
+98.20
+99.00
+98.00
+88.40
+95.90
+Flow2Act-GR00T
+99.40
+99.80
+99.80
+94.80
+98.45 (+2.55)
+π0.5 (Intelligence et al., 2025)
+98.80
+98.20
+98.00
+92.40
+96.85
+Flow2Act-π0.5
+99.60
+98.80
+97.60
+93.00
+97.25 (+0.40)
+Xiaomi-Robotics-0 (Cai et al., 2026)
+98.80
+100.00
+98.80
+97.20
+98.70
+Flow2Act-Xiaomi
+99.60
+100.00
+99.00
+97.80
+99.10 (+0.40)
+Table 4 LIBERO-Plus (Fei et al., 2025) success rate (%, ↑).
+Model
+Camera
+Robot
+Lang.
+Light
+Backgr.
+Noise
+Layout
+Total
+X-VLA (Zheng et al., 2026)
+23.40
+89.70
+75.70
+88.20
+96.00
+62.70
+71.80
+71.40
+ABot-M0 (Yang et al., 2026)
+60.40
+67.90
+86.40
+96.20
+91.60
+86.40
+82.60
+80.50
+StarVLA-OFT (Community, 2026)
+47.00
+60.10
+87.00
+96.30
+95.30
+73.10
+79.20
+75.00
+GR00T-N1.7 (Bjorck et al., 2025)
+47.65
+30.06
+81.26
+92.99
+94.80
+76.08
+70.43
+68.31
+Flow2Act-GR00T
+60.03
+80.06
+86.99
+97.64
+96.47
+78.14
+80.85
+80.39 (+12.08)
+π0.5 (Intelligence et al., 2025)
+78.40
+73.60
+80.80
+96.20
+94.10
+89.00
+84.50
+84.40
+Flow2Act-π0.5
+84.60
+92.32
+87.57
+95.97
+93.87
+90.38
+86.30
+87.48 (+3.08)
+Xiaomi-Robotics-0 (Cai et al., 2026)
+40.22
+55.63
+89.02
+94.51
+90.43
+86.78
+75.87
+74.50
+Flow2Act-Xiaomi
+69.86
+85.94
+87.44
+97.29
+96.38
+93.63
+86.36
+87.85 (+13.35)
+4.4
+Main Results
+LIBERO.
+Tab. 3 shows that Flow2Act improves the average success rate of all three backbones on LIBERO.
+GR00T-N1.7 gains 2.6 points (95.9→98.5), π0.5 gains 0.4 (96.9→97.3), and Xiaomi-Robotics-0 gains 0.4
+(98.7→99.1). The suite-level results show how these aggregate improvements are distributed across tasks.
+For GR00T-N1.7, success increases on all four suites, with the largest gain on Long: 88.40% to 94.80%, an
+improvement of 6.40 points. Spatial, Object, and Goal improve by 1.20, 0.80, and 1.80 points, respectively.
+The gain therefore extends across task categories while being particularly large on the long-horizon suite.
+For π0.5 and Xiaomi-Robotics-0, the baseline averages already exceed 96%, leaving less room for absolute
+improvement. Both variants gain 0.80 points on Spatial and 0.60 points on Long, and the Xiaomi variant
+preserves 100.00% success on Object. The improvements are not uniform across every suite: π0.5 decreases
+from 98.00% to 97.60% on Goal. Thus, the results support an aggregate benefit across backbones, together
+with some variation across individual task suites.
+LIBERO-Plus.
+Tab. 4 evaluates the same LIBERO-trained policies under seven perturbation dimensions,
+without additional fine-tuning. The gains over the corresponding backbones are larger than on LIBERO: 12.1
+points for GR00T-N1.7 (68.3→80.4), 3.1 for π0.5 (84.4→87.5), and 13.4 for Xiaomi-Robotics-0 (74.5→87.9).
+Robot initial-state perturbations produce the largest gains for all three backbones, at 50.00, 18.72, and 30.31
+points, respectively. Camera perturbations also improve across all three, by 12.38, 6.20, and 29.64 points.
+These results indicate that the aggregate robustness gains include substantial improvements when the robot’s
+initial state or viewing perspective changes.
+GR00T-N1.7 improves across all seven perturbation dimensions. The other backbones show a more mixed
+pattern: π0.5 gains 6.77 points under language perturbations, while Xiaomi-Robotics-0 gains 6.85 points under
+sensor noise. Small regressions remain, including decreases of 0.23 points in both Lighting and Background
+
+
+Table 5 RoboTwin 2.0 (Chen et al., 2025) success rate.
+Model
+Clean
+Random
+X-VLA (Zheng et al., 2026)
+72.8
+72.8
+ABot-M0 (Yang et al., 2026)
+86.1
+85.1
+StarVLA (Community, 2026)
+88.2
+88.3
+RynnVLA-Latent (Zhao et al., 2026d)
+88.7
+88.4
+Galaxea G0.5 (Liu et al., 2026)
+93.7
+92.8
+π0.5 (Intelligence et al., 2025)
+82.7
+76.8
+Flow2Act-π0.5
+87.3 (+4.6)
+82.6 (+5.8)
+LingBot-VLA 2.0 (Wu et al., 2026)
+93.5
+92.8
+Flow2Act-LingBot
+94.0 (+0.5)
+93.6 (+0.8)
+Table 6 Real-world success rates across six tasks (20 trials each).
+Method
+Fruit
+Block
+Stack
+Object
+Drawer
+Shirt
+GR00T-N1.7 (Bjorck et al., 2025)
+40
+50
+5
+10
+15
+5
+π0 (Black et al., 2024)
+60
+60
+25
+35
+30
+25
+π0.5 (Intelligence et al., 2025)
+85
+75
+40
+50
+55
+40
+Flow2Act
+100
+95
+80
+90
+80
+70
+for π0.5, and 1.58 points in Language for Xiaomi-Robotics-0. The higher Total scores therefore coexist with
+local decreases. Overall, the larger gains under distribution shifts support the practical value of the complete
+framework for robust manipulation; the component ablations below examine the contributions of geometry,
+motion supervision, and history.
+RoboTwin 2.0.
+Tab. 5 extends the evaluation to bimanual manipulation under Clean and Randomized
+conditions. With π0.5, Flow2Act raises Clean success from 82.7% to 87.3% and Randomized success from
+76.8% to 82.6%, improving the mean from 79.8% to 85.0%. The gain is larger under Randomized conditions
+than under Clean conditions (5.8 versus 4.6 points), consistent with the robustness improvements observed on
+LIBERO-Plus.
+The gains also extend to LingBot-VLA 2.0, whose baseline already achieves 93.5% and 92.8% success in the
+two conditions. Flow2Act increases these scores to 94.0% and 93.6%, respectively, with the mean rising from
+93.2% to 93.8%. The absolute improvements are smaller than for π0.5, but both backbones improve under
+both conditions. Together, these comparisons show that the observed benefits extend beyond single-arm tasks
+to the bimanual setting while retaining each backbone’s native action formulation and generator.
+Real-world manipulation.
+As shown in Tab. 6, Flow2Act outperforms all baselines across all six real-world
+tasks. Relative to the strongest baseline, π0.5, the largest gains occur on Stack Blocks and Object Transfer,
+where success increases from 40% to 80% and from 50% to 90%, respectively. These tasks test instructed
+stacking configurations and coordinated object-to-target transfers. Improvements are also observed on the
+other task categories: Flow2Act succeeds in all 20 Fruit Placement trials, achieves 95% success on Block-to-Cup,
+and reaches 80% on Drawer Storage. These outcomes use the complete-task criterion, which requires correct
+object selection, execution order, and completion of all instructed stages rather than partial progress.
+Shirt Folding remains the most challenging task for Flow2Act, with 70% success compared with 40% for π0.5.
+Its lower success rate leaves room for improvement in coordinated, multi-stage bimanual execution. Fig. 2
+complements the task-level results with representative executions and baseline failure cases, including gripper–
+object misalignment, premature release, and missed grasps. The execution sequences in Appendix A.5 provide
+further examples of the instructed tasks. Taken across the six categories, the results show improvements on
+tasks involving object selection, ordered placement, storage, and bimanual coordination.
+
+
+Figure 2 Qualitative results on real-world manipulation tasks. Top: overlaid frames illustrate task execution, with numbered
+markers indicating key stages. Bottom: representative failure cases from other models during deployment, including
+gripper–object misalignment, missed grasps, premature release, gripper–target collisions, and object slippage. Red
+boxes highlight failure regions.
+4.5
+Ablation Studies
+4.5.1
+Module Contributions
+We conduct ablations with GR00T-N1.7 (Bjorck et al., 2025) and π0.5 (Intelligence et al., 2025) on LIBERO
+and LIBERO-Plus. Tab. 7 examines module contributions, motion supervision modalities, aligned layers,
+memory length, and adapter design. Four aligned layers, L = 3, and a shared convolutional adapter yield the
+best overall performance among the tested settings. The following analyses examine these design choices in
+detail.
+Module contributions and motion modalities. Adding geometry grounding, future flow supervision, and memory
+progressively improves both backbones. On LIBERO-Plus, geometry grounding yields gains of 5.1 and 1.1
+points for GR00T-N1.7 and π0.5, respectively. The additional gains from future flow suggest that explicit
+motion supervision benefits policy learning beyond static geometry grounding alone. Future flow supervision
+adds another 4.5 and 0.9 points, followed by gains of 2.5 and 1.1 points from memory. In the motion-modality
+ablation, paired 2D/3D supervision outperforms either modality alone on LIBERO-Plus, improving success by
+3.9 and 0.8 points over the better single-modality variant for the two backbones, respectively. These results
+suggest that image-plane trajectories and 3D displacements provide complementary motion supervision.
+4.5.2
+Design Choices
+Number of aligned layers. Increasing the number of aligned layers from one to two to four changes GR00T-N1.7’s
+LIBERO-Plus score from 74.1 to 75.7 to 80.4; for π0.5, the scores are 85.2, 85.6, and 87.5. LIBERO scores
+also increase across these settings. Four-layer alignment is consequently the best of the tested choices for
+both backbones. The experiment compares the extent of intermediate supervision; it does not establish that
+adding layers beyond four would continue to improve performance.
+Observation-context length. Here L includes the current observation, so L = 1 removes historical observations
+while retaining future motion prediction. GR00T-N1.7’s LIBERO-Plus score increases from 77.9 at L = 1 to
+79.1 at L = 2 and 80.4 at L = 3, then falls to 78.4 at L = 4. For π0.5, it changes from 86.4 to 86.9 to 87.5 to
+87.1. The results favor two past decision observations in the tested range; a longer context is not uniformly
+better. They do not distinguish whether the decline at L = 4 is caused by stale observations, optimization,
+or run-to-run variation. The latency measurements in Tab. 11 additionally show that re-encoding history
+increases runtime, making context length relevant to both accuracy and deployment cost.
+Adapter architecture and parameter sharing. Sharing improves LIBERO-Plus performance for both adapter
+architectures and both backbones. For GR00T-N1.7, LN+MLP improves from 72.8 with independent adapters
+to 78.4 with sharing, while Conv improves from 76.5 to 80.4. For π0.5, the corresponding changes are 79.3 to
+84.6 and 84.1 to 87.5. Among shared adapters, Conv exceeds LN+MLP by 2.0 and 2.9 points, respectively.
+
+
+Table 7 Ablation studies on LIBERO (Liu et al., 2023) and LIBERO-Plus (Fei et al., 2025). Each group varies one
+factor while fixing the rest at the reference configuration.
+GR00T-N1.7
+π0.5
+Configuration
+LIBERO
+LIBERO-Plus
+LIBERO
+LIBERO-Plus
+Module ablation
+Baseline
+95.9
+68.3
+96.9
+84.4
++ Geometry Grounding
+97.3
+73.4
+97.1
+85.5
++ Future Flow
+98.1
+77.9
+97.2
+86.4
++ Memory
+98.5
+80.4
+97.3
+87.5
+Motion modality
+2D only
+97.7
+76.5
+97.2
+86.7
+3D only
+97.9
+76.2
+97.3
+86.5
+2D + 3D
+98.5
+80.4
+97.3
+87.5
+Aligned layers
+1
+96.6
+74.1
+97.0
+85.2
+2
+97.4
+75.7
+97.1
+85.6
+4
+98.5
+80.4
+97.3
+87.5
+Memory length L
+1
+98.1
+77.9
+97.2
+86.4
+2
+98.3
+79.1
+97.3
+86.9
+3
+98.5
+80.4
+97.3
+87.5
+4
+98.2
+78.4
+97.2
+87.1
+Adapter design
+LN+MLP, Independent
+97.7
+72.8
+93.6
+79.3
+LN+MLP, Shared
+98.2
+78.4
+96.7
+84.6
+Conv, Independent
+97.9
+76.5
+95.3
+84.1
+Conv, Shared
+98.5
+80.4
+97.3
+87.5
+Table 8 Training-time history sampling with L = 3. LIBERO and Plus report LIBERO Avg. and LIBERO-Plus Total,
+respectively.
+GR00T-N1.7
+π0.5
+Configuration
+LIBERO
+Plus
+LIBERO
+Plus
+Random
+96.1
+75.7
+96.3
+80.9
+Decision-interval
+98.5
+80.4
+97.3
+87.5
+The shared convolutional adapter performs best among the four tested combinations. These comparisons
+establish the observed ranking but do not independently identify whether parameter count, spatial structure,
+or optimization explains it.
+4.5.3
+History Sampling Strategy
+We fix L = 3, comprising the current observation and two historical observations, and compare two training-
+time sampling strategies. Decision-interval sampling selects observations at t −E and t −2E, whereas random
+sampling uniformly selects two distinct timestamps from [t −2E, t −1] within the same episode. The selected
+historical features are jointly read with the current observation by the Future Motion queries. Both variants
+use decision-interval sampling during evaluation, with all remaining training and evaluation settings held fixed
+under the same evaluation protocol. Tab. 8 compares the resulting policy performance.
+4.5.4
+Geometry Supervision Paradigm
+We compare direct alignment of native VLM visual features with Geometry Queries, a variant that uses
+learnable queries to extract geometric representations. In this variant, features from four intermediate-to-late
+
+
+RGB
+GT
+DA3 Teacher
+Ours
+Figure 3
+Depth comparisons on LIBERO (top) and
+RoboTwin (bottom). From left to right: RGB, ground
+truth, DA3 teacher predictions, and ours.
+RGB
+GT
+Track4World Teacher
+Ours
+Figure 4 Future point-trajectory comparisons on LIBERO
+(top) and RoboTwin (bottom). From left to right: RGB,
+ground truth, Track4World teacher predictions, and ours.
+Table 9 Geometry supervision interface ablation on LIBERO and LIBERO-Plus. We compare direct alignment of native
+VLM visual features with a query-based geometry supervision alternative.
+GR00T-N1.7
+π0.5
+Configuration
+LIBERO
+Plus
+LIBERO
+Plus
+Geometry Queries
+97.2
+74.7
+97.1
+85.8
+Direct Alignment
+98.5
+80.4
+97.3
+87.5
+VLM layers are projected and upsampled for a frozen DA3 depth decoder, and the predicted depth maps
+are supervised by DA3 teacher outputs over valid pixels. Our method instead aligns native VLM visual
+features with DA3 features through a shared adapter. Both variants retain identical future-motion supervision,
+historical context, and action generation components. As shown in Tab. 9, direct alignment achieves higher
+success rates on LIBERO and LIBERO-Plus with both GR00T-N1.7 and π0.5, yielding LIBERO-Plus gains of
+5.7 and 1.7 percentage points, respectively. These results support our choice of direct feature alignment for
+geometric grounding.
+4.5.5
+Effect of Geometry Grounding
+Geometry Grounding produces more distinct object boundaries and scene depth structure in the qualitative
+comparisons, complementing the policy-success ablations. Appendix C.1 provides the visual comparison with
+the DA3 pseudo-depth reference.
+4.6
+Representation and Runtime Analysis
+4.6.1
+Geometry and Motion Validation
+To assess teacher reliability and the quality of learned representations, we evaluate geometric estimations and
+motion predictions against simulator ground truth on LIBERO and RoboTwin. As shown in Tab. 10, our
+method approaches the corresponding teachers’ performance on both benchmarks. Relative to the teachers,
+our depth RMSE is higher by 0.018 m on LIBERO and 0.019 m on RoboTwin, with corresponding 3D EPE gaps
+of 0.002 m and 0.006 m. Notably, the student achieves this agreement without access to either teacher network
+during deployment. Fig. 3 and 4 provide qualitative comparisons of depth and future point trajectories,
+respectively. Metric definitions and coordinate conventions are given in Sec. C.2. Together, these results
+suggest that the student learns useful representations of both scene geometry and future point motion from
+RGB observations.
+Visualizations of 3D geometry and future motion flow. Fig. 6 visualizes depth and future motion predictions
+from RGB observations. The depth maps capture scene structure, while the trajectories depict anticipated
+motion of current scene points over the action horizon. These predictions illustrate joint geometric grounding
+and motion anticipation within the VLM at inference.
+
+
+Table 10 Geometry and motion validation against simulator ground truth. DA3 and Track4World provide depth and
+motion teacher targets, respectively.
+Depth
+3D Flow
+Dataset
+Method
+AbsRel ↓
+RMSE ↓
+EPE ↓
+δ0.05
+3D
+↑
+LIBERO
+Teacher
+0.241
+0.327
+0.080
+51.7
+Ours
+0.252
+0.345
+0.082
+48.3
+RoboTwin
+Teacher
+0.154
+0.112
+0.106
+47.9
+Ours
+0.183
+0.131
+0.112
+45.2
+Figure 5 Motion prediction error across future horizons. Al-
+though both 2D and 3D endpoint errors increase with the
+prediction horizon, they remain low on their respective
+normalized scales.
+Table 11 Inference latency on a single NVIDIA A800 GPU.
+L denotes the memory length, including the current obser-
+vation.
+Configuration
+Latency (ms)
+Increase (ms)
+Baseline
+206.00
+-
++ Static
+207.60
++1.60
++ Motion, L = 1
+212.69
++6.69
++ Motion, L = 2
+307.02
++101.02
++ Motion, L = 3
+353.37
++147.37
+“Put the alphabet soup in the basket.”
+“Put the shoe with synthetic fabric body in the shoe-box.”
+“Put the orange and red blocks in the cup.”
+Figure 6 Qualitative geometry and motion predictions. Rows
+show examples from LIBERO, RoboTwin 2.0, and real-
+world manipulation (top to bottom), with language in-
+structions above each example.
+Columns show RGB
+observations, predicted depth maps, and predicted future
+point trajectories (left to right).
+4.6.2
+Horizon-Dependent Motion Prediction
+We evaluate how accurately the model predicts the motion of current scene points as the prediction horizon
+increases. On held-out episodes, we measure 2D and 3D normalized endpoint error (EPE) at future offsets
+h ∈{2, 4, 6, 8, 10}. At each offset, we compare the predicted displacement of each valid anchor with its
+teacher-provided displacement from the same starting point. As shown in Fig. 5, both errors increase with
+the prediction horizon but remain small on their respective normalized scales: at h = 10, the 2D and 3D
+EPE reach approximately 0.011 and 0.020, respectively. These results indicate that the predicted motion
+remains close to the teacher trajectories even at the longest evaluated horizon; they measure agreement with
+pseudo-labels rather than accuracy against simulator ground truth.
+4.6.3
+Inference Latency
+We evaluate the runtime overhead of each component using π0.5 as the baseline on a single NVIDIA A800
+GPU. All configurations use BF16 precision, batch size 1, and a 10-step action horizon. As shown in Tab. 11,
+
+
+geometry grounding introduces negligible overhead, as its teacher and adapter are inactive at inference. Future
+motion prediction adds little latency without historical context, whereas memory increases runtime due to
+re-encoding past observations. All measurements include historical VLM encoding but exclude preprocessing,
+I/O, and communication. The 10-step runtime setting is distinct from the benchmark policy horizons in
+Tab. 2.
+5
+Conclusion
+We presented Flow2Act, a framework that integrates geometric grounding and future motion anticipation
+into pretrained VLA policies. By combining future motion prediction with spatial geometric distillation,
+Flow2Act learns geometrically grounded future representations within the VLM. Sparse historical memory
+further provides temporal context, while future queries directly condition the native action generator through a
+residual attention bridge. Extensive evaluations demonstrate consistent improvements over the corresponding
+base policies, highlighting the benefits of integrating spatial and temporal reasoning into action generation.
+Limitations. Our approach relies on teacher-generated geometric and motion supervision, whose reliability may
+be affected by tracking errors and imperfect scene reconstruction. Moreover, fixed-interval historical sampling
+may not fully capture rapid or irregular interaction changes. Future work will explore more robust motion
+supervision and adaptive temporal memory to improve motion anticipation and long-horizon manipulation.
+
+
+References
+Homanga Bharadhwaj, Roozbeh Mottaghi, Abhinav Gupta, and Shubham Tulsiani. Track2act: Predicting point tracks
+from internet videos enables generalizable robot manipulation. In Proc. of European Conf. on Computer Vision,
+pages 306–324, 2024.
+Johan Bjorck, Fernando Castañeda, Nikita Cherniadev, Xingye Da, Runyu Ding, Linxi Fan, Yu Fang, Dieter Fox,
+Fengyuan Hu, Spencer Huang, et al. Gr00t n1: An open foundation model for generalist humanoid robots. arXiv
+preprint arXiv:2503.14734, 2025.
+Kevin Black, Noah Brown, Danny Driess, Adnan Esmail, Michael Equi, Chelsea Finn, Niccolo Fusai, Lachy Groom,
+Karol Hausman, Brian Ichter, et al. π0: A vision-language-action flow model for general robot control. arXiv
+preprint arXiv:2410.24164, 2024.
+Tom Brown, Benjamin Mann, Nick Ryder, Melanie Subbiah, Jared D Kaplan, Prafulla Dhariwal, Arvind Neelakantan,
+Pranav Shyam, Girish Sastry, Amanda Askell, et al. Language models are few-shot learners. Proc. of Advances in
+Neural Information Processing Systems, 33:1877–1901, 2020.
+Rui Cai, Jun Guo, Xinze He, Piaopiao Jin, Jie Li, Bingxuan Lin, Futeng Liu, Wei Liu, Fei Ma, Kun Ma, et al. Xiaomi-
+robotics-0: An open-sourced vision-language-action model with real-time execution. arXiv preprint arXiv:2602.12684,
+2026.
+Chi-Lam Cheang, Guangzeng Chen, Ya Jing, Tao Kong, Hang Li, Yifeng Li, Yuxiao Liu, Hongtao Wu, Jiafeng Xu,
+Yichu Yang, et al. Gr-2: A generative video-language-action model with web-scale knowledge for robot manipulation.
+arXiv preprint arXiv:2410.06158, 2024.
+Tianxing Chen, Zanxin Chen, Baijun Chen, Zijian Cai, Yibin Liu, Zixuan Li, Qiwei Liang, Xianliang Lin, Yiheng Ge,
+Zhenyu Gu, et al. Robotwin 2.0: A scalable data generator and benchmark with strong domain randomization for
+robust bimanual robotic manipulation. arXiv preprint arXiv:2506.18088, 2025.
+Yixiang Chen, Peiyan Li, Yuan Xu, Qisen Ma, Jiabing Yang, Kai Wang, Jianhua Yang, Dong An, He Guan, Gaoteng
+Liu, et al. Flowwam: Optical flow as a unified action representation for world action models. arXiv preprint
+arXiv:2607.13017, 2026.
+StarVLA Community. Starvla: A lego-like codebase for vision-language-action model developing. arXiv preprint
+arXiv:2604.05014, 2026.
+Xingyu Ding, Yuzhong Zhao, Chunhai Zhao, Yinghuan Shi, Chaoyang Zhao, and Yifan Zhang. Temporal forcing: 4d
+representation alignment for vision-language-action models. arXiv preprint arXiv:2608.30643, 2026.
+Senyu Fei, Siyin Wang, Junhao Shi, Zihao Dai, Jikun Cai, Pengfang Qian, Li Ji, Xinzhe He, Shiduo Zhang, Zhaoye Fei,
+et al. Libero-plus: In-depth robustness analysis of vision-language-action models. arXiv preprint arXiv:2510.13626,
+2025.
+Zhiyuan Gao, Di Wen, Yanxiang Zhan, Mohammad Khoshnazar, Jeroen Schäfer, Kunyu Peng, and Michael Beetz.
+Focal-vla: Subtask-guided geometry distillation and implicit world modeling for vision-language-action models.
+arXiv preprint arXiv:2609.21228, 2026.
+Junhyeong Go, Mingyu Jung, Woobin Im, and Jongbin Ryu. Flowvla: Enabling world dynamics understanding through
+pluggable 3d flow learning. arXiv preprint arXiv:2610.16160, 2026.
+Jordan Hoffmann, Sebastian Borgeaud, Arthur Mensch, Elena Buchatskaya, Trevor Cai, Eliza Rutherford, Diego
+de Las Casas, Lisa Anne Hendricks, Johannes Welbl, Aidan Clark, et al. Training compute-optimal large language
+models. arXiv preprint arXiv:2203.15556, 2022.
+Physical Intelligence, Kevin Black, Noah Brown, James Darpinian, Karan Dhabalia, Danny Driess, Adnan Esmail,
+Michael Equi, Chelsea Finn, Niccolo Fusai, et al. π0.5: a vision-language-action model with open-world generalization.
+arXiv preprint arXiv:2504.16054, 2025.
+Jared Kaplan, Sam McCandlish, Tom Henighan, Tom B Brown, Benjamin Chess, Rewon Child, Scott Gray, Alec
+Radford, Jeffrey Wu, and Dario Amodei. Scaling laws for neural language models. arXiv preprint arXiv:2001.08361,
+2020.
+Jisoo Kim, Jungbin Cho, Sanghyeok Chu, Ananya Bal, Jinhyung Kim, Gunhee Lee, Sihaeng Lee, Seung Hwan Kim,
+Bohyung Han, Hyunmin Lee, et al. Pri4r: Learning world dynamics for vision-language-action models with privileged
+4d representation. arXiv preprint arXiv:2603.01549, 2026.
+
+
+Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, Ted Xiao, Ashwin Balakrishna, Suraj Nair, Rafael Rafailov, Ethan
+Foster, Grace Lam, Pannag Sanketi, Quan Vuong, Thomas Kollar, Benjamin Burchfiel, Russ Tedrake, Dorsa Sadigh,
+Sergey Levine, Percy Liang, and Chelsea Finn. Openvla: An open-source vision-language-action model. arXiv
+preprint arXiv:2406.09246, 2024.
+Chengmeng Li, Junjie Wen, Yaxin Peng, Yan Peng, and Yichen Zhu. Pointvla: Injecting the 3d world into vision-
+language-action models. IEEE Robotics and Automation Letters, 11(3):2506–2513, 2026a.
+Fuhao Li, Wenxuan Song, Han Zhao, Jingbo Wang, Pengxiang Ding, Donglin Wang, Long Zeng, and Haoang Li.
+Spatial forcing: Implicit spatial representation alignment for vision-language-action model. In Proc. of International
+Conference on Learning Representations, volume 2026, pages 132324–132345, 2026b.
+Peiyan Li, Yixiang Chen, Hongtao Wu, Xiao Ma, Xiangnan Wu, Yan Huang, Liang Wang, Tao Kong, and Tieniu Tan.
+Bridgevla: Input-output alignment for efficient 3d manipulation learning with vision-language models. Advances in
+Neural Information Processing Systems, 38:63635–63673, 2026c.
+Wei Li, Peijin Jia, Yuan Ma, Xuefeng Jiang, Titong Jiang, Sheng Sun, Yujian Li, Xin Wen, Han Hong, Zhikang Liu,
+et al. Fomovla: Bridging visual foresight and motion guidance for vision-language-action models. arXiv preprint
+arXiv:2607.14739, 2026d.
+Yue Liao, Pengfei Zhou, Siyuan Huang, Donglin Yang, Shengcong Chen, Yuxin Jiang, Yue Hu, Si Liu, Jianlan Luo,
+Liliang Chen, et al. Genie envisioner: A unified world foundation platform for robotic manipulation. In Proc. of
+International Conference on Learning Representations, volume 2026, pages 88446–88463, 2026.
+Haotong Lin, Sili Chen, Junhao Liew, Donny Y Chen, Zhenyu Li, Guang Shi, Jiashi Feng, and Bingyi Kang. Depth
+anything 3: Recovering the visual space from any views. arXiv preprint arXiv:2511.10647, 2025.
+Minghui Lin, Pengxiang Ding, Shu Wang, Zifeng Zhuang, Yang Liu, Xinyang Tong, Wenxuan Song, Shangke Lyu,
+Siteng Huang, and Donglin Wang. Hif-vla: Hindsight, insight and foresight through motion representation for vision-
+language-action models. In Proc. of IEEE Conf. on Computer Vision and Pattern Recognition, pages 20732–20742,
+2026.
+Bo Liu, Yifeng Zhu, Chongkai Gao, Yihao Feng, Qiang Liu, Yuke Zhu, and Peter Stone. Libero: Benchmarking
+knowledge transfer for lifelong robot learning. Proc. of Advances in Neural Information Processing Systems, 36:
+44776–44791, 2023.
+Yicheng Liu, Zibin Dong, Baijun Ye, Tianyuan Yuan, Tao Jiang, Anqi Yang, Shicheng Cao, Haonan Liu, Yue Sun,
+Zihan Guo, et al. G0. 5: One autoregressive stream for robot reasoning and action. arXiv preprint arXiv:2608.11739,
+2026.
+Jiahao Lu, Jiayi Xu, Wenbo Hu, Ruijie Zhu, Chengfeng Zhao, Sai-Kit Yeung, Ying Shan, and Yuan Liu. Track4world:
+Feedforward world-centric dense 3d tracking of all pixels. In Proc. of European Conf. on Computer Vision, pages
+184–204, 2026.
+Xingyu Miao, Zizun Li, Baole Fang, Kaiwen Song, Tenghui Wang, Hanxue Zhang, Yating Wang, Xudong Li, Yuping
+He, Xueyuan Wei, et al. InternW0-∆: A world action model bridging predictive dynamics and actions with 20k+
+hours of open data. arXiv preprint arXiv:2609.31394, 2026.
+Jingjing Qian, Boyao Han, Chen Shi, Lei Xiao, Long Yang, Shaoshuai Shi, and Li Jiang. Geopredict: Leveraging
+predictive kinematics and 3d gaussian geometry for precise vla manipulation. In Proc. of IEEE Conf. on Computer
+Vision and Pattern Recognition, pages 13529–13539, 2026.
+Delin Qu, Haoming Song, Qizhi Chen, Yuanqi Yao, Xinyi Ye, Yan Ding, Zhigang Wang, JiaYuan Gu, Bin Zhao,
+Dong Wang, et al. Spatialvla: Exploring spatial representations for visual-language-action model. arXiv preprint
+arXiv:2501.15830, 2025.
+Yichao Shen, Fangyun Wei, Zhiying Du, Yaobo Liang, Yan Lu, Jiaolong Yang, Nanning Zheng, and Baining Guo.
+Videovla: Video generators can be generalizable robot manipulators. Advances in neural information processing
+systems, 38:95597–95621, 2026.
+Hao Shi, Weiye Li, Bin Xie, Yulin Wang, Renping Zhou, Tiancai Wang, Xiangyu Zhang, Ping Luo, and Gao Huang.
+Memoryvla++: Temporal modeling via memory and imagination in vision-language-action models. arXiv preprint
+arXiv:2606.09827, 2026a.
+Hao Shi, Bin Xie, Yingfei Liu, Lin Sun, Fengrong Liu, Tiancai Wang, Erjin Zhou, Haoqiang Fan, Xiangyu Zhang, and
+Gao Huang. Memoryvla: Perceptual-cognitive memory in vision-language-action models for robotic manipulation.
+In Proc. of International Conference on Learning Representations, volume 2026, pages 18567–18602, 2026b.
+
+
+Guoheng Sun, Tingting Du, Kaixi Feng, Chenxiang Luo, Xingguo Ding, Zheyu Shen, Ziyao Wang, Yexiao He, and
+Ang Li. Rocket: Residual-oriented multi-layer alignment for spatially-aware vision-language-action models. arXiv
+preprint arXiv:2602.17951, 2026.
+Chenyi Wang, Xinkai Wang, Bokai Lin, Jialin Tian, Fucheng Zhang, Cewu Lu, and Lixin Yang. Track4action: Distilling
+world-centric 3d tracker into vision-language-action policies. arXiv preprint arXiv:2608.03727, 2026a.
+Jianyuan Wang, Minghao Chen, Nikita Karaev, Andrea Vedaldi, Christian Rupprecht, and David Novotny. Vggt:
+Visual geometry grounded transformer. In Proc. of IEEE Conf. on Computer Vision and Pattern Recognition, pages
+5294–5306. IEEE, 2025.
+Xinkai Wang, Chenyi Wang, Yifu Xu, Mingzhe Ye, Fucheng Zhang, Jialin Tian, Xinyu Zhan, Lifeng Zhu, Cewu Lu,
+and Lixin Yang. Lamp: Learning vision-language-action policy with 3d scene flow as la tent m otion p rior. In Proc.
+of European Conf. on Computer Vision, pages 227–244. Springer, 2026b.
+Wei Wu, Fangjing Wang, Fan Lu, He Sun, Shi Liu, Yunnan Wang, Yibin Yan, Yong Wang, Shuailei Ma, Xinyang Wang,
+et al. From foundation to application: Improving vla models in practice. arXiv preprint arXiv:2607.06403, 2026.
+Ziyin Xiong, Nikos Gkanatsios, Moritz Reuss, and Katerina Fragkiadaki. Geomvla: Unifying scene, motion, and action
+in 3d. arXiv preprint arXiv:2609.13812, 2026.
+Yandan Yang, Shuang Zeng, Tong Lin, Xinyuan Chang, Dekang Qi, Junjin Xiao, Haoyun Liu, Ronghan Chen, Yuzhi
+Chen, Dongjie Huo, et al. Abot-m0: Vla foundation model for robotic manipulation with action manifold learning.
+arXiv preprint arXiv:2602.11236, 2026.
+Zhuoyang Zhang, Shang Yang, Qinghao Hu, Luke J Huang, James Hou, Yufei Sun, Yao Lu, and Song Han. Foreact:
+Steering your vla with efficient visual foresight planning. arXiv preprint arXiv:2602.12322, 2026.
+Haoyu Zhao, Hao Wang, Xingyue Zhao, Hao Fei, Hongqiu Wang, Chengjiang Long, and Hua Zou. Physsplat: Efficient
+physics simulation for 3d scenes via mllm-guided gaussian splatting. In Proc. of IEEE Intl. Conf. on Computer
+Vision, pages 5242–5252. IEEE, 2025.
+Haoyu Zhao, Yinzhou Tang, Zixuan Wang, Minghao Zhu, Dongchi Huang, Xingyue Zhao, Qin Zhao, Kehan Li, Siteng
+Huang, Xin Li, et al. Rynnworld-latent: A cross-embodiment world model conditioned on universal latent actions.
+arXiv preprint arXiv:2610.36791, 2026a.
+Haoyu Zhao, Cheng Zeng, Linghao Zhuang, Yaxi Zhao, Shengke Xue, Hao Wang, Xingyue Zhao, Zhongyu Li, Kehan Li,
+Siteng Huang, et al. High-fidelity simulated data generation for real-world zero-shot robotic manipulation learning
+with gaussian splatting. IEEE Robotics and Automation Letters, 2026b.
+Haoyu Zhao, Xingyue Zhao, Siteng Huang, Xin Li, Deli Zhao, and Zhongyu Li. Rynnworld-4d: 4d embodied world
+models for robotic manipulation. arXiv preprint arXiv:2607.06559, 2026c.
+Haoyu Zhao, Xingyue Zhao, Zhian Su, Bohan Hou, Yinzhou Tang, Fengyi Wang, Kehan Li, Yuming Jiang, Siteng
+Huang, Xin Li, et al. Rynnvla-latent: Scaling robotic manipulation foundation models with 3d-grounded latent
+actions. arXiv preprint arXiv:2610.34356, 2026d.
+Ruowen Zhao, Bangguo Li, Zuyan Liu, Yinan Liang, Junliang Ye, Fangfu Liu, Diankun Wu, Zhengyi Wang, Xumin
+Yu, Yongming Rao, et al. Gem: Generative supervision helps embodied intelligence. In Proc. of European Conf. on
+Computer Vision, pages 618–636. Springer, 2026e.
+Haoyu Zhen, Xiaowen Qiu, Peihao Chen, Jincheng Yang, Xin Yan, Yilun Du, Yining Hong, and Chuang Gan. 3d-vla:
+A 3d vision-language-action generative world model. arXiv preprint arXiv:2403.09631, 2024.
+Jinliang Zheng, Jianxiong Li, Zhihao Wang, Dongxiu Liu, Xirui Kang, Yuchun Feng, Yinan Zheng, Jiayin Zou, Yilun
+Chen, Jia Zeng, et al. X-vla: Soft-prompted transformer as scalable cross-embodiment vision-language-action model.
+In Proc. of International Conference on Learning Representations, volume 2026, pages 60580–60606, 2026.
+Ruijie Zheng, Yongyuan Liang, Shuaiyi Huang, Jianfeng Gao, Hal Daumé III, Andrey Kolobov, Furong Huang, and
+Jianwei Yang. Tracevla: Visual trace prompting enhances spatial-temporal awareness for generalist robotic policies.
+In Proc. of International Conference on Learning Representations, volume 2025, pages 54277–54296, 2025.
+Zhide Zhong, Haodong Yan, Junfeng Li, Xiangchen Liu, Xin Gong, Tianran Zhang, Wenxuan Song, Jiayi Chen, Xinhu
+Zheng, Hesheng Wang, et al. Flowvla: Visual chain of thought-based motion reasoning for vision-language-action
+models. IEEE Transactions on Robotics, 2026.
+
+
+Appendix
+A
+Additional Implementation Details
+A.1
+Hyperparameters
+Table 12 lists training settings accompanying the benchmark policy configurations in Tab. 2.
+Table 12 Shared training hyperparameters across all backbones and benchmarks.
+Hyperparameter
+Value
+Optimizer
+AdamW (β1=0.9, β2=0.95)
+LR (backbone)
+1 × 10−5
+LR (adapters / heads)
+1 × 10−4
+LR schedule
+Cosine, 1000-step warmup
+Batch size
+256
+Training steps
+40k (LIBERO), 80k (RoboTwin)
+Weight decay
+1 × 10−4
+λgeo
+1.0
+λ2D
+1.0
+λ3D
+0.5
+Laction coefficient
+1.0
+Gradient clipping
+1.0
+EMA decay
+0.999
+Precision
+BF16 mixed
+A.2
+Supervision Details
+Paired supervision. Target construction follows Sec. 3.1. The 2D and 3D targets refer to the same current-image
+anchor and future offset. Future observations and teacher outputs are used only for training supervision and
+are absent from deployment inputs.
+Validity and loss balancing. The 2D and 3D objectives have separate validity masks at each anchor and future
+offset. An unavailable 3D target does not discard an otherwise valid 2D correspondence. The 2D objective
+balances the mean losses of moving and low-motion anchors so that these groups enter the supervision
+separately; the 3D objective averages over valid 3D targets. An unavailable future target is distinct from an
+unavailable historical observation: the former masks auxiliary supervision, whereas the latter masks a context
+entry at episode startup.
+Feature distillation versus trajectory targets. Static supervision aligns intermediate DA3 features with student
+visual features at the current camera views. Motion supervision instead uses Track4World correspondences
+and 3D displacements across time. These are different teacher signals: the geometry adapter serves the
+feature-alignment loss, while the two motion heads serve displacement supervision. Neither the teacher
+features nor the geometry adapter outputs are supplied directly to the future queries or action generator.
+A.3
+Backbone Interfaces and Gradient Flow
+Backbone-dependent quantities. The action representation, native action loss, and action generator are
+inherited from each pretrained backbone. Tab. 2 specifies the action horizon N and execution horizon E.
+These quantities have different roles: N determines the number of future queries and the prediction horizon,
+whereas E determines replanning and historical observation spacing. Motion supervision spans the action
+horizon without requiring the auxiliary motion heads to produce robot commands.
+Shared auxiliary interfaces. Each future query has the VLM hidden width and represents one future offset. The
+motion readout combines a projected query state, the current main-view feature sampled at the anchor, and a
+spatial encoding. LayerNorm, a linear layer, and GELU form the shared readout; separate linear heads output
+
+
+Gripper: AgileX Custom
+Teach Pendant: AgileX Custom
+Size: 1125*758*1507mm
+ALOHA COBOT MAGIC
+PiPER X
+Degrees of Freedom (DOF): 6
+Payload: 1.5kg
+Body weight: 4.5kg
+Figure 7 Real-world robotic setup. The system consists of an ALOHA COBOT MAGIC data collection platform, a
+PiperX dual-arm robotic system, and three RGB cameras mounted on the head, left wrist, and right wrist, respectively.
+a 2D displacement and a 3D displacement. Readout parameters are shared across anchors and offsets. Static
+alignment uses four student–teacher layer pairs and a convolutional adapter shared across selected layers and
+views. Teacher features are downsampled to the corresponding student token grid before the cosine-distance
+objective is computed.
+Historical context. The context length includes the current observation. The reference setting uses the current
+observation and two preceding decision observations, sampled at the deployment replanning interval. Historical
+visual features are extracted using the shared VLM with gradients stopped through that extraction pass. The
+memory projection and the main VLM pass remain trainable. Spatial, camera, and observation-age encodings
+distinguish the historical visual tokens, which are combined with historical robot-state tokens. Unavailable
+early-episode entries are masked and the buffer is cleared at episode boundaries.
+Attention and action conditioning. The main VLM sequence contains the current image–language prefix,
+historical context, current robot state, and future queries. Under the causal mask, query h attends to the
+context Xt and query positions 1, . . . , h, including its own position. Current-prefix tokens do not attend
+to the subsequent history or queries. The native action generator is conditioned on layer-wise key–value
+states of the current image–language prefix and future queries. Historical information therefore reaches action
+generation through the history-conditioned queries. The frozen teachers, geometry adapter, and dense motion
+readouts are training or analysis components; action execution retains the student backbone, historical context
+construction, future queries, and native action generator.
+A.4
+Real-World Robotic Setup
+Our real-world experiments use an ALOHA COBOT MAGIC data collection platform equipped with a
+PiperX dual-arm robotic system, as illustrated in Fig. 7. Three RGB cameras provide visual observations: a
+head-mounted camera captures the overall workspace, while cameras mounted on the left and right wrists
+capture local observations around the end effectors. These views provide complementary information about
+the scene, manipulated objects, and robot–object interactions. The policy receives all three RGB views
+together with the language instruction and robot proprioceptive states.
+
+
+Figure 8 Real-world manipulation sequences. From top to bottom: Shirt Folding, Fruit Placement, Object Transfer,
+Block-to-Cup, and Drawer Storage.
+A.5
+Real-World Task Executions
+Figure 8 presents representative execution sequences for Shirt Folding, Fruit Placement, Object Transfer,
+Block-to-Cup, and Drawer Storage. Each row follows the temporal progression of a task under the language
+instruction shown above the sequence, complementing the task descriptions in Sec. 4.3.
+B
+Evaluation Protocol
+B.1
+General Protocol
+All evaluations are closed-loop: at each decision step the policy receives the current observation and its
+decision history, predicts N actions, and executes up to the first E before replanning. Inference retains the
+student VLM, historical context construction, future queries, and native action generator; teacher networks,
+the geometry adapter, and dense auxiliary readouts are absent. The history bank is reset at every episode
+boundary.
+
+
+B.2
+LIBERO
+We evaluate 50 episodes per task (500 episodes per suite, 2000 total). A trial is successful if the goal state is
+reached within the episode time limit. We report per-suite success rates and their unweighted average.
+B.3
+LIBERO-Plus
+Policies trained exclusively on LIBERO are evaluated zero-shot. Each of the seven perturbation dimensions is
+tested independently; we report the success rate per dimension and the overall Total score as provided by the
+benchmark. Episode counts and task instances follow the official LIBERO-Plus release.
+B.4
+RoboTwin 2.0
+We evaluate under Clean and Randomized conditions separately. A trial succeeds when the bimanual goal
+configuration is achieved within the time limit. We report Clean, Randomized, and their mean.
+B.5
+Seeding and Reproducibility
+Our reported Flow2Act variants and ablation configurations each use a single training run and follow the
+evaluation protocol of the corresponding benchmark. Random seeds for environment resets follow the official
+benchmark splits. No post-hoc episode filtering or cherry-picking is applied.
+C
+Geometry and Motion Evaluation
+C.1
+Qualitative Effect of Geometry Grounding
+Figure 9 compares depth visualizations with and without Geometry Grounding for two scene observations.
+Without grounding, the visualizations show blurred object boundaries and less distinct scene structure.
+With grounding, foreground contours and the spatial depth variation more closely follow the DA3 reference,
+including the robot silhouette and tabletop objects. These examples qualitatively support the role of geometric
+supervision in preserving scene structure, complementing the policy-success comparisons above.
+RGB
+GT (DA3)
+w/o Geometry Grounding
+w/ Geometry Grounding
+Figure 9 Qualitative effect of Geometry Grounding. Columns show the RGB observation, DA3 reference depth, and
+depth visualizations without and with Geometry Grounding, respectively; rows show two scene examples. Grounding
+produces more distinct foreground contours and scene depth structure in these examples. The figure label “GT (DA3)”
+denotes teacher-generated pseudo-depth, not simulator ground truth.
+C.2
+Depth and Motion Metrics
+We evaluate depth and 3D motion against simulator ground truth on LIBERO and RoboTwin, as reported
+in Tab. 10. DA3 supplies the depth-teacher predictions and Track4World (Lu et al., 2026) supplies the
+
+
+motion-teacher predictions; neither teacher output is used as the evaluation reference for this table. Both
+teacher and student predictions are compared with the corresponding simulator measurements.
+Depth evaluation. Let bD(p) be a teacher or student depth prediction and Dgt(p) the simulator depth at the
+corresponding pixel. Over valid pixels ΩD with positive ground-truth depth, we report
+AbsRel =
+1
+|ΩD|
+X
+p∈ΩD
+| bD(p) −Dgt(p)|
+Dgt(p)
+,
+RMSE =
+
+
+1
+|ΩD|
+X
+p∈ΩD
+( bD(p) −Dgt(p))2
+
+
+1/2
+.
+(12)
+AbsRel is dimensionless; RMSE is reported in meters. Lower values indicate better agreement with simulator
+depth.
+Ground-truth motion. For a point anchored at current-image pixel p, let P gt
+t,h(p) denote its simulator position
+at time t + h, expressed in a common evaluation coordinate frame. The ground-truth displacement is
+∆P gt
+t,h(p) = P gt
+t,h(p) −P gt
+t,0(p).
+(13)
+All offsets refer to the same current point and reference time. The quantity being evaluated is cumulative
+displacement from t to t + h, rather than the displacement between consecutive future frames.
+Prediction scale and coordinate convention. The student is trained to predict relative-scale displacement bδt,h(p).
+Reversing the training normalization gives rtbδt,h(p) in the Track4World reconstruction scale, where rt is
+the median valid current-view depth from that reconstruction. This reversal is distinct from conversion to
+simulator metric scale and coordinates. In the metric definitions below, d
+∆P t,h(p) denotes the teacher or
+student displacement expressed in the same metric coordinate frame as ∆P gt
+t,h(p). A relative-scale output
+cannot be compared directly with a meter-valued reference or a 0.05 m threshold.
+Motion metrics. For each valid anchor–offset pair, define
+et,h(p) =
+d
+∆P t,h(p) −∆P gt
+t,h(p)
+
+2 .
+(14)
+Let ΩF be the set of valid evaluated pairs. The mean 3D endpoint error and threshold accuracy are
+EPE3D =
+1
+|ΩF |
+X
+(p,h)∈ΩF
+et,h(p),
+δ0.05
+3D = 100
+|ΩF |
+X
+(p,h)∈ΩF
+1{et,h(p) < 0.05 m}.
+(15)
+EPE is reported in meters and threshold accuracy as a percentage. Lower EPE and higher threshold accuracy
+indicate better motion prediction relative to simulator ground truth. The teacher rows therefore measure
+teacher accuracy against ground truth, rather than agreement of a teacher with itself.
+Horizon-dependent teacher agreement. The ground-truth validation above is separate from the horizon-
+dependent representation diagnostic in Fig. 5. That curve measures normalized 2D/3D endpoint errors on
+held-out episodes relative to teacher-provided trajectories at offsets h ∈{2, 4, 6, 8, 10}. It assesses agreement
+with training pseudo-labels, whereas Tab. 10 assesses accuracy against simulator ground truth. The reference
+trajectories, normalization, and units of these two evaluations should therefore be distinguished. Depth and
+motion readouts are used for supervision and analysis and are absent during action execution.

@@ -1,0 +1,1572 @@
+System-Level Pipeline Architectures for Eliminating Inference
+and Data Redundancy in Autonomous Robots
+Kin Chit Chao
+kinchit@umich.edu
+University of Michigan
+Ann Arbor, MI, United States
+Shu Jui Chang
+srchang@umich.edu
+University of Michigan
+Ann Arbor, MI, United States
+Di Wu
+emmawu@umich.edu
+University of Michigan
+Ann Arbor, MI, United States
+Abstract
+Autonomous robots increasingly rely on vision-language and vision-
+language-action models for perception and reasoning, but running
+these models at every control step repeats work whose results are
+often still valid. This survey examines system-level approaches to
+reducing this redundancy through three complementary dimen-
+sions: scheduling, which determines when expensive inference is
+invoked; reuse, which retains previously computed results across
+the perception-to-action pipeline; and execution, which determines
+how the remaining computations are performed, where they run,
+and which results the controller must wait for. We classify sched-
+uling methods by their invocation signals, reuse methods by the
+representations they retain, and execution methods by how they
+organize computation, overlap inference with action, and distribute
+work across devices. Across these dimensions, we analyze design
+assumptions, computational trade-offs, and reported effects on la-
+tency and task performance. Our review highlights that reducing
+computation or action waiting can leave the controller acting on
+older information, with consequences that depend on task dynam-
+ics and when updated actions take effect. Reported efficiency gains
+also depend on model architecture, hardware, and evaluation met-
+rics, limiting direct comparisons across studies. We outline research
+directions in freshness-aware scheduling, coordinated reuse, adap-
+tive execution under variable delays, and system-level evaluation
+of closed-loop responsiveness.
+1
+Introduction
+Recent advances in vision-language models (VLMs) and vision-
+language-action (VLA) models have enabled autonomous robots
+to integrate visual perception, high-level reasoning, and action
+generation for complex tasks [5, 8]. However, these capabilities in-
+troduce substantial computational demands, particularly under the
+latency and resource constraints of robotic systems. During execu-
+tion, robots may repeatedly process similar observations, regenerate
+reasoning that remains relevant, or compute new actions when pre-
+vious results are still usable. Furthermore, sequential dependencies
+between reasoning and action generation can delay control even
+when the underlying computation cannot be eliminated. These
+challenges raise a central question: how can autonomous robotic
+systems reduce redundant computation and execution latency while
+preserving timely and reliable decision-making?
+Existing studies have addressed these challenges through selec-
+tive inference invocation, intermediate-result reuse, and efficient
+execution architectures. Scheduling approaches reduce unnecessary
+model calls by separating high-level reasoning from high-frequency
+control or triggering inference according to changes in the execu-
+tion context [10, 29]. Reuse methods retain previously computed
+representations, ranging from visual tokens and model-internal
+states to reasoning outputs and actions [6, 17]. Execution mech-
+anisms can accelerate reasoning and action generation, overlap
+inference with ongoing actions, or distribute computation across
+the robot and remote servers [6, 16, 18, 21]. Although these tech-
+niques demonstrate substantial efficiency improvements, their ef-
+fectiveness often depends on task dynamics, model architecture,
+and execution conditions [10, 17]. For example, reuse opportunities
+may diminish during rapidly changing manipulation tasks [10, 22],
+while parallel decoding and token pruning can exhibit different
+performance trade-offs depending on the underlying model and
+evaluation setting [17, 18, 20, 21]. Consequently, it remains difficult
+to determine which optimization principles are broadly applicable
+and how their benefits interact within a complete robotic pipeline.
+In this survey, we examine inference and computational redun-
+dancy in autonomous robots from a system-level perspective. We
+organize existing approaches along three complementary dimen-
+sions: scheduling, which determines whether and when expensive
+computation should be invoked; reuse, which identifies previously
+computed results that can substitute for fresh computation; and
+execution, which determines how the remaining computations are
+performed, where they run, and which results the controller must
+wait for. Rather than evaluating these techniques solely as isolated
+accelerations, we investigate their underlying assumptions, perfor-
+mance trade-offs, and implications for end-to-end robotic execution.
+This framework allows us to compare optimization opportunities
+across different computational stages and identify challenges that
+arise when multiple techniques interact.
+Our analysis reveals several recurring insights. First, reducing
+redundant computation requires careful management of informa-
+tion validity: infrequent reasoning updates and intermediate-result
+reuse can improve efficiency but may leave the robot relying on
+outdated context [6, 17, 22]. Second, execution mechanisms ad-
+dress different sources of delay. Parallel and speculative decoding
+can shorten action generation [18, 21]. Asynchronous execution
+can reduce the time spent waiting for inference [6]. Under the
+lazy asynchronous protocol analyzed in VLALagBench, execution
+proceeds without inference-induced pauses, and average observa-
+tion age remains the same as under synchronous execution [23].
+This distinction matters when assessing how quickly a robot re-
+sponds to changes in its environment. Third, reported performance
+gains vary with task characteristics, model architectures, hardware
+configurations, and evaluation metrics, limiting direct cross-paper
+comparisons [10, 17, 27]. These findings motivate future research
+toward coordinated scheduling and reuse, adaptive execution under
+variable delays, and system-level evaluation of how quickly robots
+execute corrective actions after task-relevant changes. Together,
+arXiv:2612.04953v1  [cs.RO]  3 Dec 2026
+
+
+Kin Chit Chao, Shu Jui Chang, and Di Wu
+they suggest that efficient robotic inference depends not only on
+reducing computation, but also on coordinating when information
+is produced, retained, and consumed.
+In summary, this survey makes the following contributions:
+• A taxonomy that organizes redundancy elimination into sched-
+uling, reuse, and execution, and further classifies scheduling
+methods by their invocation signal, reuse methods by the repre-
+sentation they retain, and execution mechanisms by the part of
+the control pipeline they change.
+• A critical review of each category that relates reported gains to
+the assumptions and evaluation settings behind them (Tables 1
+to 3).
+• Cross-cutting findings and open challenges, including freshness-
+aware triggering, coordinated reuse across pipeline stages, and
+evaluation protocols based on time to corrective action.
+The rest of this paper is organized as follows. Section 2 motivates
+the problem of redundant inference in robots. Section 3 introduces
+our taxonomy, Section 4 reviews and analyzes representative meth-
+ods in each category, Section 5 discusses open challenges and future
+directions, and Section 6 concludes.
+2
+Background
+Computing systems are shifting from reactive tools, which wait
+for explicit commands, toward proactive systems that infer con-
+text, anticipate needs, and act before being asked [9]. For robots,
+proactivity means the sense–understand–act loop can no longer
+wait to be triggered by a user request. Instead, it must run con-
+tinuously to interpret rich, open-ended scenes and decide what
+to do without explicit instructions. Vision-language-action (VLA)
+models [8] provide this capability by fine-tuning vision-language
+models, pretrained on internet-scale image and text data, to output
+robot actions directly, allowing robots to act on broad knowledge
+of objects and instructions. Reasoning-augmented VLAs such as
+embodied chain-of-thought (ECoT) [28] further improve perfor-
+mance by having the model reason explicitly about the task and
+scene before acting. Both, however, come at substantial cost. A
+model such as OpenVLA requires roughly 15 GB of GPU memory
+in bfloat16 precision and runs at only about 6 Hz, i.e., six actions
+per second, even on a desktop RTX 4090 [8]. This is far beyond
+embedded platforms such as the Jetson Orin NX, whose 8–16 GB
+of memory is shared between the CPU and GPU [10]. Adding ex-
+plicit reasoning makes this worse, as a single ECoT decision can
+take around 5 s compared with under 200 ms for OpenVLA without
+reasoning [6].
+This latency matters because the physical world does not wait.
+Robotic control typically requires inference on the order of 10–
+100 ms [10]. When reasoning is slower, observations go stale before
+the resulting actions are executed [10], control frequency drops,
+and performance degrades sharply on dynamic tasks [29]. Crucially,
+much of this computation is redundant. Consecutive observations
+differ only slightly, yet conventional pipelines regenerate nearly
+identical reasoning at every timestep [6, 10]. This observation mo-
+tivates the central question of our survey: how can robotic systems
+eliminate redundant inference while preserving decision quality?
+3
+Taxonomy
+We organize redundancy-elimination techniques into three cat-
+egories according to the question each one answers. Scheduling
+decides when the expensive model should run. Reuse decides which
+earlier results can stand in for new computation. Execution deter-
+mines how the remaining computations are performed, where they
+run, and which results the controller must wait for. A single system
+often combines all three. REIS [10], for example, gates high-level
+reasoning on scene change (Scheduling), keeps its cached reasoning
+context in KV state when no new reasoning is needed (Reuse), and
+resolves routine decisions with an onboard verification cascade
+before escalating to full reasoning (Execution).
+3.1
+Scheduling: Deciding When to Invoke
+Expensive Inference
+Definition. Scheduling determines whether and when expensive
+inference should be invoked in an autonomous robotic pipeline.
+This includes both high-level reasoning and action-policy inference.
+Motivation. Although dual-process architectures decouple high-
+level reasoning from low-level execution [10, 29], they still face a
+trade-off between computational redundancy and responsiveness.
+Frequent inference may waste computational resources when the
+environment remains stable, while infrequent inference may lead to
+stale information and delayed responses to critical environmental
+changes.
+Classification criterion. We categorize scheduling approaches
+based on the information used to determine when expensive infer-
+ence is necessary, rather than the underlying model architecture.
+This distinction allows us to compare scheduling strategies in terms
+of their computational overhead, triggering reliability, and respon-
+siveness to environmental changes.
+Scheduling strategies by invocation information. We categorize
+scheduling strategies according to the information used to deter-
+mine when expensive inference should be invoked:
+(1) Time-driven. Inference is invoked at predefined intervals, in-
+dependently of environmental changes [3, 29].
+(2) Observation-driven. Environmental changes, typically ex-
+tracted from visual representations, determine whether infer-
+ence is necessary [10, 24].
+(3) Action- and task-driven. Scheduling decisions depend on
+action history, motion dynamics, or the current task phase [1,
+12].
+(4) Uncertainty-driven. Estimated uncertainty or inconsistency
+in predicted outcomes indicates when additional inference may
+be necessary [26].
+Some methods do not rely on a single signal. Learned orchestration
+policies combine task state, execution history, and the remaining
+resource budget [14]. We therefore classify them by their decision
+mechanism, described next, and review them separately in Sec-
+tion 4.1.5.
+Decision mechanism. Scheduling methods also differ in how they
+translate available information into invocation decisions. Prede-
+fined rules use fixed update intervals or heuristic thresholds to
+determine when inference should run [12, 26, 29]. Other methods
+
+
+System-Level Pipeline Architectures for Eliminating Inference and Data Redundancy in Autonomous Robots
+employ learned estimators to identify task-relevant changes, often
+combining the estimated signals with threshold-based triggering
+rules [24]. More adaptive approaches use learned orchestration
+policies, such as reinforcement learning (RL), to select whether to
+invoke reasoning and how much computation to allocate based
+on the current execution state and resource budget [14]. These
+mechanisms are not mutually exclusive, as learned estimators may
+operate alongside predefined triggering rules.
+Invocation target. Scheduling methods further differ in what
+computation they control. Some schedule high-level reasoning or
+updates to representations used by a fast execution policy [14, 26],
+while others control full action-policy inference [12]. In some sys-
+tems, the scheduler selects between a VLA policy and a classical
+motion planner rather than simply skipping inference [1]. Distin-
+guishing these targets is important because they incur different
+computational costs and affect different levels of robotic decision-
+making.
+Together, these dimensions distinguish what information trig-
+gers inference, how the decision is made, and which computation is
+affected. They provide a framework for comparing existing sched-
+uling methods in Section 4.1.
+3.2
+Reuse: Substituting Earlier Results for Fresh
+Computation
+Definition. Reuse covers any mechanism that carries an inter-
+mediate result forward from earlier computation and uses it in
+place of a fresh result. The premise follows from Section 2. A ro-
+bot’s surroundings change very little between consecutive observa-
+tions, so many intermediate results remain valid for several control
+steps. Fast ECoT measures this on the Bridge V2 dataset, where the
+plan the model writes changes by only 8.4% between consecutive
+timesteps on average [6]. REIS reaches the same conclusion from
+another direction. Skipping frames whose visual features barely
+change yields about a 14× speedup on its own [10].
+What gets reused, from input to output. A VLA processes each
+observation in stages. A vision encoder first splits the camera image
+into tokens, small image patches represented as vectors. A language-
+model backbone then processes these tokens together with the
+instruction. Inside every transformer layer, the backbone computes
+a key and a value vector for each token, and the stored collec-
+tion of these vectors is called the key-value (KV) cache. Reasoning-
+augmented models then write out reasoning text, and an action
+decoder finally produces the motor command. We order reuse tech-
+niques along this pipeline, from the earliest stage to the last.
+(1) Input tokens. Visual tokens from earlier frames stand in for
+tokens of the current frame [13].
+(2) Latent features. Compact feature vectors produced by a large
+model are reused by a smaller downstream module across sev-
+eral steps [11, 27, 29].
+(3) Model-internal state. KV-cache entries of tokens that did not
+change are reused instead of recomputed [10, 17, 22, 25].
+(4) Reasoning text. Segments of chain-of-thought reasoning are
+cached and carried into later steps [6].
+(5) Actions. A previous action or action chunk is executed again,
+or serves as the starting point for generating the next one [2,
+15, 20, 30].
+We argue that this ordering is more than a convenient list. Mov-
+ing up from input toward output, each successful reuse skips more
+computation. Reusing a token skips only part of the vision encoder’s
+work, while reusing an action skips the entire forward pass. Moving
+up also raises the cost of reusing something stale. A stale token
+is one input among hundreds, and the rest of the model can still
+compensate for it. A stale action, in contrast, acts directly on the
+physical world. The ladder is therefore also a tradeoff axis between
+savings and risk, which gives Section 4.2 a concrete question to
+test.
+Two other ways reuse methods differ. Methods that reuse the same
+kind of result can still differ in two ways, in how far the stored
+result travels and in how they decide it is out of date.
+Reuse scope describes how far a stored result travels. Most meth-
+ods reuse results across consecutive control steps. EfficientVLA
+instead reuses features across the denoising steps of a single deci-
+sion [27]. Diffusion and flow-matching action decoders generate an
+action by starting from random noise and refining it over several
+such denoising steps, so this form of reuse exploits redundancy
+inside one decision rather than redundancy over time. At the other
+extreme, ActionCache and AMS retrieve stored results from earlier
+episodes, or even from different tasks, by searching for similar past
+situations [15, 31].
+Invalidation policy describes how a system decides that a stored
+result has gone stale and must be recomputed. Rule-based policies
+compare a hand-designed signal, such as pixel change or attention
+scores (how strongly the model attends to each token), against
+a threshold. Learned policies train a small network to make the
+decision, as LAC and SD-VLA do [17, 22]. Invalidating a cache is
+effectively a decision to run the expensive model again, so this axis
+is where Reuse connects most directly to Scheduling.
+3.3
+Execution: Reducing the Cost of
+Computation That Must Still Run
+Definition. We define execution as the organization of inference
+and action generation within the robot control loop. It determines
+how and where the required computations run, which results the
+controller must wait for, and when updated results take effect in
+control. Scheduling determines when an update is requested, while
+reuse determines which prior results are carried forward for later
+use. We classify mechanisms individually because a single system
+can combine mechanisms from multiple dimensions.
+Motivation. Even when a system skips redundant updates or
+reuses prior results, it still needs to make the remaining computa-
+tions available in time to affect control. VLALagBench illustrates
+why continuity of motion and freshness of observations are dis-
+tinct. Under the conditions it analyzes, lazy asynchronous execution
+avoids inference-induced pauses while retaining the same average
+observation age as synchronous execution [23]. We therefore dis-
+tinguish inference latency from observation age at action execution.
+We also consider the time from a task-relevant change to the exe-
+cution of a corrective action, which can depend on when an update
+
+
+Kin Chit Chao, Shu Jui Chang, and Di Wu
+is triggered, which prior results remain in use, and when the new
+action takes effect.
+Classification. We classify execution mechanisms by the part of
+the control pipeline they change.
+The first group changes how reasoning steps and action outputs
+are computed. Fast ECoT uses reasoning from the previous timestep
+to let several reasoning branches run concurrently and uses contin-
+uous batching to serve those branches [6]. Other methods target
+the generation of action outputs. Spec-VLA drafts action tokens and
+verifies them in parallel with a relaxed acceptance rule [21]. PD-VLA
+uses parallel decoding to generate the actions in a chunk [18].
+The second group changes whether the controller can continue
+issuing actions while inference is in progress and how a newly
+computed action takes effect. HiRT combines current visual ob-
+servations with the latest available features from a slower vision-
+language model [29]. Fast ECoT separates reasoning updates from
+action generation so that the action path can proceed while a reason-
+ing update is pending [6]. For policies that produce action chunks,
+overlapping inference with execution also raises a handoff problem.
+RTC generates the next chunk while the current chunk is being ex-
+ecuted and conditions the new chunk on actions already committed
+to execution [2].
+The third group concerns where computation runs and how
+results cross device boundaries. REIS evaluates its planning and
+execution pipeline on a Jetson Orin NX. Its local verification cas-
+cade can preserve the current high-level decision, while a revised
+decision depends on the full reasoning path when verification can-
+not retain the current one [10]. In CloudEdgeVLA, the edge policy
+combines current local visual features with the most recently re-
+ceived cloud planning features, allowing local action generation to
+continue while a newer cloud update is pending [16]. ActECC runs
+the model backbone in the cloud and generates actions at the edge.
+It overlaps the resulting cloud–edge update with execution of the
+current action chunk, using the chunk’s estimated remaining usable
+duration and the predicted update time to schedule replanning [32].
+4
+Review and Analysis
+4.1
+Inference Scheduling by Invocation Signal
+This subsection reviews when to invoke computation, following
+the categories in Section 3.1. For each category of invocation signal,
+we examine three research questions and summarize the answers
+in Section 4.1.6.
+• RQ-S1 — Decision. How does the system determine whether
+inference is necessary?
+• RQ-S2 — Continuity. How does the system maintain timely
+and consistent behavior when inference is skipped or delayed?
+• RQ-S3 — Evaluation. How much computation is actually saved,
+and at what performance cost?
+Table 1 summarizes the reviewed methods.
+4.1.1
+Time-driven Scheduling. HiRT adopts a fixed multi-rate archi-
+tecture that enables high-frequency action execution while running
+expensive VLM inference at a lower frequency [29]. By decoupling
+high-level inference from fast policy execution, HiRT reports a 58%
+reduction in inference time delay and improves success rates from
+48% to 75% on dynamic manipulation tasks [29].
+FiS-VLA follows a similar dual-system design but integrates the
+fast execution module into a unified VLA model through partial
+parameter sharing [3]. Its fast policy processes high-frequency
+sensory inputs while receiving periodically updated high-level rep-
+resentations from the slow system. FiS-VLA achieves a control
+frequency of 117.7 Hz with an action chunk size of eight, while
+improving average success rates by 8% in simulation and 11% in
+real-world tasks over the reported baselines [3].
+Both approaches decouple fast execution from slow inference,
+but neither guarantees that high-level information is refreshed
+when task-critical changes occur. Although the fast policies can re-
+act to new sensory inputs, they may still rely on outdated high-level
+representations between updates. Furthermore, fixed refresh inter-
+vals may cause unnecessary inference when the environment re-
+mains stable while delaying high-level updates in rapidly changing
+situations. These limitations motivate adaptive scheduling mech-
+anisms that trigger expensive inference according to the current
+execution context rather than elapsed time alone.
+4.1.2
+Observation-driven Scheduling. Observation-driven schedul-
+ing invokes expensive inference based on changes in the environ-
+ment rather than fixed update intervals. REIS employs EMA-HSVS
+scene-change gating and KV-steered affordance routing to deter-
+mine when high-level reasoning is necessary [10]. In contrast, React
+When You Need To uses a learned event estimator to predict action-
+relevant changes from visual representations [24]. While both ap-
+proaches rely on observations, REIS emphasizes scene-change de-
+tection and lightweight subgoal verification, whereas React learns
+to estimate whether environmental changes may affect the current
+action policy.
+When inference is skipped, REIS reuses existing high-level rea-
+soning context, while React continues executing a previously gener-
+ated action chunk. Upon detecting a relevant event, React triggers
+early VLA inference and blends overlapping action chunks to main-
+tain motion continuity. REIS reports a 15.58× execution speedup
+on ALFRED, a benchmark of household instruction following dom-
+inated by high-level planning, with episode accuracy decreasing
+from 55.4% to 51.2% [10]. React achieves 95% average full-task suc-
+cess across three real-world settings, outperforming its strongest
+baseline by 55 percentage points [24].
+However, observation-driven methods still face challenges in
+identifying task-critical changes. REIS disables scene gating during
+manipulation to preserve sensitivity to local object changes, illus-
+trating the limitations of scene-level similarity [10]. Although React
+explicitly estimates action relevance, its reliability may depend on
+how well the learned estimator generalizes to unseen events. More
+broadly, visual change does not necessarily indicate that an existing
+decision has become invalid, while subtle changes may still require
+immediate inference.
+4.1.3
+Action- and Task-driven Scheduling. Action- and task-driven
+scheduling exploits execution information to determine when ex-
+pensive VLA inference can be replaced by lightweight alternatives.
+SP-VLA uses action-aware heuristics, including recent action dy-
+namics and velocity thresholds, to switch between full VLA infer-
+ence for deliberative actions and a lightweight ridge-regression
+generator for intuitive actions [12]. In contrast, SkipVLA exploits
+the structure of manipulation tasks by assigning free-space motion
+
+
+System-Level Pipeline Architectures for Eliminating Inference and Data Redundancy in Autonomous Robots
+to a classical planner while reserving VLA inference for contact-rich
+operations such as grasping and placing [1].
+During lightweight execution, SP-VLA extrapolates actions from
+recent action history, whereas SkipVLA uses a target-prediction
+module built on frozen vision-language features to provide goal
+poses for motion planning. SP-VLA reports 1.5× acceleration on
+LIBERO and 2.4× on SimplerEnv, although these results reflect its
+combined model scheduling and token pruning framework [12].
+SkipVLA achieves up to 2.5× faster task completion while reduc-
+ing VLA queries and computational energy consumption in its
+evaluated manipulation tasks [1].
+However, both approaches depend on assumptions about execu-
+tion structure. SP-VLA assumes that recent action dynamics can
+indicate when lightweight action prediction is sufficient, but pre-
+dictable motion may not reflect unexpected environmental changes
+requiring renewed VLA inference. SkipVLA assumes that free-space
+and contact-rich phases can be separated, potentially limiting its ap-
+plicability to continuous-contact manipulation tasks. More broadly,
+exploiting execution structure can reduce redundant inference, but
+the reliability of this strategy depends on whether the assumed
+structure remains valid during execution.
+4.1.4
+Uncertainty-driven Scheduling. TUD uses predictive action-
+plan dispersion to determine when expensive generalist reason-
+ing should be refreshed. Instead of relying on visual similarity or
+predefined task phases, TUD compares the specialist’s repeated
+predictions for the same upcoming action slot under cached gener-
+alist context. The dispersion among these predictions serves as a
+lightweight uncertainty signal, requiring no auxiliary uncertainty
+model [26].
+During execution, the specialist continues generating actions
+using cached generalist context while the scheduler monitors pre-
+dictive dispersion. When the running mean of dispersion exceeds
+an adaptive threshold, the generalist is invoked to refresh the con-
+text. A maximum refresh interval provides an additional safeguard
+against prolonged reuse. In real-world SO-101 experiments, TUD
+reports an 83.3% task success rate compared with 46.7% for the
+strongest fixed-interval baseline, while reducing generalist calls by
+approximately 75% [26].
+However, prediction consistency does not necessarily imply pre-
+diction correctness. If the specialist repeatedly generates similar
+but incorrect predictions, dispersion may remain low even when
+renewed reasoning is necessary. Although the maximum refresh
+interval limits how long generalist invocation can be deferred, it
+cannot guarantee immediate detection of task-critical changes. This
+illustrates a fundamental limitation of uncertainty-driven schedul-
+ing: low predictive disagreement is not sufficient evidence that the
+current plan remains valid.
+4.1.5
+Learned Orchestration. Beyond predefined scheduling rules
+and heuristic thresholds, RARRL adopts reinforcement learning
+to optimize high-level reasoning orchestration. Its policy consid-
+ers task state, execution history, and remaining computational re-
+sources to decide whether reasoning is needed, which reasoning
+role to invoke, and how much computation to allocate [14]. Un-
+like hand-designed heuristics, this approach explicitly optimizes
+the trade-off between task success and reasoning cost. In abstract
+structured-navigation experiments, RARRL reports an 84.6% task
+success rate with 6.9 reasoning invocations per episode, compared
+with 75.4% and 13.5 invocations for a heuristic baseline [14].
+However, these results come from an abstract navigation en-
+vironment rather than physical manipulation. Because the policy
+learns when reasoning pays off from its training distribution and
+reward design, it remains unclear how well the learned invoca-
+tion behavior transfers to unseen tasks, real sensors, or different
+hardware budgets.
+4.1.6
+What we learn across scheduling signals. Looking across the
+reviewed methods, four patterns stand out. Each answers part of
+our research questions and leads to a challenge in Section 5.1.
+Finding S1. Every invocation signal is a proxy with a blind spot. No
+reviewed method directly measures whether the current decision
+has become invalid. Each instead observes a proxy. Fixed intervals
+ignore events entirely (Section 4.1.1). Visual change can fire on
+irrelevant motion and miss small but critical changes, which is why
+REIS disables its scene gate during manipulation (Section 4.1.2) [10].
+Action dynamics and task phases assume that the task follows its
+expected structure (Section 4.1.3). Predictive dispersion measures
+consistency rather than correctness (Section 4.1.4). Consequently,
+adaptive methods keep a fallback rule. TUD bounds deferral with a
+maximum refresh interval [26], and React pairs its learned estimator
+with a triggering threshold [24]. This answers RQ-S1. Systems
+decide through proxy signals, and the reliability of a scheduler is
+bounded by the blind spot of the signal it uses.
+Finding S2. What runs in place of inference determines what the
+robot can still react to. When inference is skipped, the reviewed
+methods fall back on very different substitutes. HiRT, FiS-VLA, and
+TUD keep a fast policy that still reads current observations but
+conditions on cached high-level context [3, 26, 29]. React continues
+an existing action chunk [24], SP-VLA extrapolates from recent
+actions [12], and SkipVLA hands control to a classical planner [1].
+A substitute that reads current observations can respond to low-
+level changes, such as a small shift in object position, but not to
+changes that require a new high-level decision. A substitute that
+replays or extrapolates past outputs cannot respond to either until
+the scheduler fires. This answers RQ-S2. Timely behavior during
+skipped inference depends as much on the substitute as on the
+trigger, yet papers rarely evaluate the two separately.
+Finding S3. Adaptive scheduling often improves success, but sav-
+ings are reported in incompatible units. Most reviewed methods
+report higher success than their baselines. TUD raises real-world
+success from 46.7% to 83.3% while making about 75% fewer gen-
+eralist calls [26], and RARRL raises success from 75.4% to 84.6%
+with roughly half the reasoning invocations [14]. Because these
+baselines invoke inference on a fixed schedule, the gains suggest
+that invoking inference at the right moment matters as much as
+invoking it less often. REIS is the main exception, trading a 4.2-
+point drop in episode accuracy for its speedup [10]. However, the
+reported savings use different units: inference delay (HiRT), control
+frequency (FiS-VLA), end-to-end speedup (REIS, SP-VLA, SkipVLA),
+and number of model calls (TUD, RARRL). Some figures also include
+optimizations other than scheduling, such as SP-VLA’s token prun-
+ing [12]. This answers RQ-S3 only partially. Scheduling rarely costs
+
+
+Kin Chit Chao, Shu Jui Chang, and Di Wu
+task success in the reported settings, but how much computation it
+saves cannot be compared across papers.
+Finding S4. The cost of the trigger itself is rarely isolated. Signals
+differ widely in their own cost. A fixed timer is essentially free,
+whereas a learned event estimator [24] or an RL orchestration
+policy [14] adds a model that must run at every control step. Among
+the reviewed papers, this overhead is usually folded into end-to-end
+results rather than reported separately, so it is unclear how much
+of each method’s savings the trigger consumes, particularly on
+embedded hardware.
+Because these studies differ in invocation targets, benchmarks,
+hardware platforms, and metrics, the figures in Table 1 should be
+interpreted within their own evaluation settings rather than as
+direct comparisons of scheduling effectiveness.
+4.2
+Reuse Along the Perception-to-Action
+Pipeline
+This subsection reviews reuse methods level by level, following
+Section 3.2, and then draws findings that cut across levels. We ask
+three research questions.
+• RQ-R1. Which intermediate results stay valid across time, and
+how much computation does reusing them save?
+• RQ-R2. How do systems detect that a stored result has gone
+stale?
+• RQ-R3. What does reuse cost in task success?
+Table 2 summarizes the reviewed methods.
+4.2.1
+Level 1, input tokens. Token-level reuse substitutes visual
+tokens from earlier frames for tokens of the current frame. Before
+such reuse can cut latency, it must first be shown not to hurt the
+robot’s decisions, since a reused token describes the past rather than
+the present. TTF-VLA tests exactly this question [13]. For image
+patches that barely change between frames, it keeps the previous
+frame’s token instead of computing a new one. This creates a risk.
+If an object moves slowly, each frame’s change may be too small to
+notice, so the old token keeps being reused even as the real scene
+drifts further away from it. To prevent this, TTF-VLA periodically
+discards every stored token and computes all of them fresh from the
+current image, once every three frames in its experiments, which
+stops errors from building up. With this safeguard, reuse does not
+hurt decisions and in fact helps them, raising average success on
+LIBERO from 68.4% to 72.4%. The authors attribute the gain to
+filtering out visual noise such as lighting flicker and motion blur.
+Whether this also saves time depends on how the reused tokens
+are handled. TTF-VLA’s own implementation still passes every to-
+ken through the full model, so it gains no speed and adds under
+2% to runtime for comparing patches. However, when a different
+research group, the authors of DySta (a KV-cache method we re-
+view in Level 3), applied TTF-VLA to two other base models, they
+measured it as 1.29× faster [17]. Together, these results suggest
+that token reuse can be both safe and fast, but no robotics paper
+we reviewed designs token reuse primarily to reduce latency. Most
+work at the token level instead prunes tokens, meaning it deletes
+the ones it judges unimportant rather than replacing them with
+stored copies. Pruning removes computation instead of substituting
+earlier results, so it falls outside our reuse levels; we note it only
+where it is combined with reuse, as in SP-VLA, EfficientVLA, and
+FlashVLA [12, 20, 27]. A further weakness is that pixel similarity is
+an unreliable signal for reuse. The same DySta authors show that
+image regions that are visually static can still drift substantially in
+the model’s internal representation [17].
+4.2.2
+Level 2, latent features. HiRT pairs a large VLM with a small,
+fast policy [29]. The VLM runs at a low rate and stores its latest
+output features in a cache. Between updates, the fast policy reads
+the most recent cached features to choose actions. Because these
+features may be several steps old, HiRT trains the policy on fea-
+tures computed from randomly chosen past frames, which makes
+it tolerant of stale inputs. This doubles control frequency on static
+tasks with comparable success and raises success on a dynamic real-
+world task from 48% to 75%. CronusVLA caches motion features
+from past frames in a first-in, first-out queue so that its multi-frame
+model does not re-encode the whole history at every step [11]. It
+runs at 8.73 Hz, compared with 3.09 Hz for a multi-frame Open-
+VLA baseline, although part of this gain comes from also removing
+token-by-token action decoding. EfficientVLA reuses intermediate
+outputs inside the diffusion action decoder of CogACT, recomputing
+them only every few denoising steps [27]. Combined with layer and
+token pruning, this yields a 1.93× speedup with a 0.6 percentage-
+point drop in success. Its cache interval is fixed, and the authors
+name adaptive caching as future work.
+4.2.3
+Level 3, model-internal state. Reusing the KV cache is the
+most widely studied form of reuse, with more methods than any
+other level. If a token barely changes between frames, its keys and
+values barely change either, so the stored vectors can be reused.
+VLA-Cache identifies such tokens, always recomputes tokens that
+matter to the task, and adjusts how much it reuses in each layer [25].
+It reports up to a 1.7× reduction in GPU latency with negligible
+loss in success. Deciding which tokens to reuse with a fixed, hand-
+written rule has a cost, however. LAC shows a rule-based selector
+caching a target basket simply because the basket had not yet
+moved, which deprives the policy of updates exactly when the
+robot reaches it [22]. LAC replaces the rule with a small learned
+network driven by optical flow, a per-pixel estimate of motion
+between frames, together with a second network that sets how
+many tokens to cache. This lets it cache about 40% of tokens instead
+of 20%, reaching a 1.76× wall-clock speedup while raising average
+LIBERO success from 75.0% to 76.9%. LAC also refreshes a small
+random fraction of cached tokens at each step to stop errors from
+accumulating.
+DySta goes further and trains the model to split visual tokens
+into static and dynamic groups [17]. Its backbone uses causal at-
+tention, in which each token sees only the tokens placed before
+it. Placing static tokens first therefore keeps their KV entries unaf-
+fected by changes in the dynamic tokens. A learned gate decides
+when to refresh the static cache. DySta reports a 2.26× speedup
+on SimplerEnv and 1.70× on LIBERO, and replacing the learned
+gate with refreshes at fixed intervals lowers success on every task
+in its ablation. REIS uses KV state differently [10]. It computes
+steering vectors offline and injects them into cached KV states, so
+a lightweight router can decide whether to keep the current action,
+switch to a new movement, or escalate to full reasoning, all without
+generating text.
+
+
+System-Level Pipeline Architectures for Eliminating Inference and Data Redundancy in Autonomous Robots
+Table 1: Comparison of inference scheduling approaches in autonomous robotic systems. The mechanism is given in parentheses:
+rule-based (R), learned estimator (LE), or learned policy (LP). Reported results are obtained under different evaluation settings
+and are not directly comparable (Section 4.1.6, Finding S3). A dash means that no comparable figure is summarized in our
+review.
+Work
+Signal (Mechanism)
+Computation
+Controlled
+Efficiency Gain
+Task Performance
+Key Assumption /
+Potential Limitation
+HiRT [29]
+Fixed multi-rate updates
+(R)
+Slow VLM inference
+58% lower inference time
+delay
+48% →75% success
+(dynamic task)
+Fixed refresh intervals
+may leave stale high-level
+context.
+FiS-VLA [3]
+Fixed fast/slow frequency
+ratio (R)
+Slow-system
+representation refresh
+117.7 Hz control
+frequency (chunk size 8)
++8% (sim.), +11% (real)
+avg. success
+High-level information
+may become stale
+between updates.
+REIS [10]
+Visual-change gating and
+affordance routing (R)
+High-level reasoning
+15.58× execution speedup
+(ALFRED)
+55.4% →51.2% episode
+accuracy
+Visual similarity may not
+capture subtle
+task-critical changes.
+React [24]
+Action-relevant event
+estimation (LE)
+Early VLA inference on
+action chunks
+–
+95% avg. full-task success
+(+55 pt over strongest
+baseline)
+Event detection may not
+generalize to unseen
+task-critical changes.
+SP-
+VLA [12]
+Action history and
+velocity thresholds (R)
+Full VLA action inference
+1.5× (LIBERO), 2.4×
+(SimplerEnv); incl. token
+pruning
+–
+Recent action dynamics
+may not reflect
+unexpected decision
+needs.
+SkipVLA [1]
+Task phase, target
+proximity, and gripper
+events (R)
+VLA inference replaced
+by classical planning
+Up to 2.5× faster task
+completion
+–
+Relies on separable
+free-space and
+contact-rich phases.
+TUD [26]
+Predictive action
+dispersion (R, adaptive
+threshold)
+Generalist reasoning
+≈75% fewer generalist
+calls
+46.7% →83.3% success
+(SO-101)
+Consistent action
+predictions do not
+guarantee correctness.
+RARRL [14]
+Resource-aware
+orchestration (LP)
+Reasoning invocation and
+computation budget
+13.5 →6.9 invocations
+per episode
+75.4% →84.6% success
+(abstract navigation)
+Policy performance
+depends on training and
+reward assumptions.
+4.2.4
+Level 4, reasoning text. Fast ECoT is the main representative
+of this level [6]. Embodied chain-of-thought writes the same fields
+at every step (task, plan, subtask, movement, and visible objects),
+and the high-level fields rarely change. Fast ECoT caches them
+and regenerates the remaining fields in parallel, using the cached
+text as context. On LIBERO this cuts latency per step from about
+5.0 s to 2.2 s, or to 0.69 s with asynchronous updates, while average
+success rises from 73.3% to 80.0%. Its ablation also shows where
+reuse breaks down. In an ablation on LIBERO-Object, updating
+high-level reasoning only every five steps raises success slightly,
+from 77% to 79%, and full Fast ECoT, which conditions every field on
+cached reasoning, reaches 83%. Updating every field only every five
+steps lowers it to 70%, and never updating reasoning lowers it to
+35%, with robots stalling after a grasp instead of moving on. Beyond
+Fast ECoT, few papers reuse reasoning, and Fast ECoT depends on
+a fixed reasoning template.
+4.2.5
+Level 5, actions. Reusing an action saves more computation
+than reusing anything else, because an action is the final output of
+the model. When a robot repeats or builds on a stored action, it can
+skip running the entire model for that step.
+Action chunking, introduced in ACT, predicts a short sequence
+of future actions in one inference and executes several of them
+before querying the model again [30]. It can be read as reusing one
+inference across many control steps. Real-Time Chunking (RTC)
+addresses the jerky motion that chunking produces when one chunk
+ends and the next begins [2]. It generates the next chunk while the
+current one executes, holds fixed the actions that will run anyway,
+and fills in the remainder to match them, a process called inpainting.
+RTC stays robust with 200 ms of injected delay, while baselines that
+average overlapping chunks oscillate badly enough to trigger the
+robot’s protective stop.
+FlashVLA reuses the previous action when both recent actions
+and visual tokens are stable [20]. Combined with visual token prun-
+ing, this reduces FLOPs, the count of arithmetic operations, by
+55.7% and latency by 36.0% on LIBERO with a 0.7 percentage-point
+drop in success. ActionCache extends action reuse beyond a sin-
+gle episode [15]. It stores partially denoised action chunks from
+successful episodes, retrieves the closest match by comparing com-
+pact features from the VLM, and starts generation from that match
+so that few or no denoising steps are needed. On VLABench, this
+speeds the action decoder of 𝜋0.5 by up to 10.44× while keeping
+success at the level of the full model (40.9% versus 38.8%), even
+when no denoising runs at all. REIS’s router also includes a “keep
+current action” outcome, which skips reasoning entirely for routine
+steps [10].
+
+
+Kin Chit Chao, Shu Jui Chang, and Di Wu
+4.2.6
+Systems that reuse across levels. AMS treats reuse as an
+operating-system service [31]. It keeps a context pool holding
+vision-encoder KV caches, language-model KV caches, and dif-
+fusion states, and it looks up reusable entries by comparing the
+current instruction and image with stored ones. Frequently used
+entries stay in GPU memory and rarely used ones move to CPU
+memory, much like a memory hierarchy. AMS reports that a single
+action step of 𝜋0 produces about 63 MB of vision KV cache, 165 MB
+of language KV cache, and 165 MB of diffusion state. On repetitive
+real-robot tasks, it shortens execution by 29–74% on a second run
+and raises success by 7–24×. Most of this gain comes from replay-
+ing successful earlier context, which reduces the number of steps,
+rather than from faster individual steps.
+4.2.7
+What we learn across levels. Looking across all five levels, six
+patterns stand out. Each one answers part of our research questions
+and leads to a challenge in Section 5.2.
+Finding R1. Unchecked reuse degrades performance. If a method
+keeps reusing old results without checking them, performance falls.
+When Fast ECoT never refreshes its cached reasoning, success drops
+to 35% and the robot stalls after grasping an object [6]. When a fixed
+rule keeps reusing a target only because it has not moved, LAC’s
+baseline fails at the moment the robot reaches it [22]. When DySta
+refreshes its cache on a fixed schedule instead of when needed,
+success drops on every task it tests [17].
+For this reason, every strong method includes a way to force
+fresh computation. VLA-Cache always recomputes the tokens most
+important to the task [25]. LAC refreshes a small random share
+of its cache at every step [22]. ActionCache runs the full model
+whenever no stored result is similar enough [15]. This answers
+RQ-R2. Detecting stale results is essential, but every paper invents
+its own way of doing it.
+Finding R2. Reuse can improve task success. Several methods re-
+port higher success after adding reuse. TTF-VLA, which reuses
+past tokens specifically to improve decisions, gains 4.0 points on
+LIBERO [13]. Fast ECoT raises success from 77% to 83% in its abla-
+tion [6], LAC gains 1.9 points on LIBERO [22], and DySta gains 4.9
+points on SimplerEnv [17].
+The papers explain this in different ways. TTF-VLA says reuse
+filters out visual noise, Fast ECoT says it smooths decisions over
+time, and LAC says it helps the model ignore distractions. No paper
+tests its explanation directly. For RQ-R3, this means reuse does not
+always cost success, and sometimes it helps.
+Finding R3. Gains depend on how quickly the scene changes. REIS
+is 27.35× faster in navigation, where the view changes gradually,
+but only 2.34× faster in manipulation, where it turns off its scene
+check so that it can notice small changes to objects [10]. LAC also
+reports smaller gains when the whole view changes quickly, for
+example when the camera moves fast [22]. In short, reuse saves
+the most during calm stretches of a task and the least during the
+precise moments that matter most.
+Finding R4. Reported speedups are difficult to compare. The same
+method can look very different depending on who tests it. FlashVLA
+reports a 0.7-point drop in success in its own experiments [20],
+but when the DySta authors apply it to a different base model,
+OpenVLA-OFT, average success on LIBERO falls from 95.4% to
+80.0% [17]. VLA-Cache reports up to 1.7× faster inference [25],
+while EfficientVLA measures only 1.38× for it on CogACT, because
+that model’s language backbone is slowed mainly by memory access
+rather than by computation [27]. Papers also measure speed in
+different ways. Some report GPU latency or FLOPs, REIS reports
+how fast the robot moves [10], and ActionCache times only the
+action decoder [15]. Because of this, RQ-R1 cannot yet be answered
+by a single comparison across papers.
+Finding R5. Research is unevenly distributed across levels. Most
+methods reuse the KV cache (Level 3). Only a few reuse input
+tokens (Level 1) or reasoning text (Level 4), and the reasoning-level
+methods all depend on one fixed reasoning format.
+Finding R6. Levels are studied in isolation, and cache memory is
+rarely reported. AMS is the only reviewed system that reuses results
+at several levels at once [31]. The others each pick a single level. In
+addition, most papers report speed and success but not how much
+memory their stored results take up. AMS and ActionCache are
+exceptions, and AMS’s figure of hundreds of megabytes per step
+shows that this cost is not small.
+4.3
+Execution: Computation, Coordination, and
+Closed-Loop Response
+We examine execution mechanisms through three research ques-
+tions.
+• RQ-E1 — Computation and waiting. Which delays do ex-
+ecution mechanisms reduce, and which computations can be
+overlapped with ongoing action?
+• RQ-E2 — Closed-loop response. How do reductions in action
+waiting affect observation freshness and task performance, and
+what evidence shows whether the robot responds sooner to task-
+relevant changes?
+• RQ-E3 — Deployment. How does distributing computation
+across the robot and remote servers change what the controller
+must wait for and when new actions take effect?
+Table 3 summarizes the reported outcomes and the scope of the
+evidence for these questions.
+4.3.1
+Reducing Computation and Action Waiting. Fast ECoT pro-
+vides a within-study comparison of sequential, parallelized, and
+asynchronous execution. The method uses reasoning from the
+preceding timestep to run multiple reasoning branches concur-
+rently and serves those branches through continuous batching. On
+LIBERO, the reported mean per-step latency falls from 4,997 ms
+for ECoT to 2,156 ms for Fast ECoT, then to 686 ms for Fast ECoT
+(Async). The first comparison captures the combined effect of rea-
+soning reuse, parallel generation, and batching. The comparison
+between the two Fast ECoT variants shows the additional latency
+reduction associated with asynchronous execution. Mean task suc-
+cess is 80.0% for the synchronous Fast ECoT variant and 77.5%
+for its asynchronous counterpart [6]. A complementary line of
+work targets action generation itself. Spec-VLA reports a 1.42×
+decoding speedup over its OpenVLA baseline under the evaluated
+settings, while PD-VLA uses parallel decoding to generate action
+chunks. These approaches reduce decoding work along the action-
+generation path. Their effect on feedback timing also depends on
+
+
+System-Level Pipeline Architectures for Eliminating Inference and Data Redundancy in Autonomous Robots
+Table 2: Reviewed reuse methods. “Scope” is how far a stored result travels. “Invalidation” is how the method decides to
+recompute. Speedups are reported by each paper in its own setting and are not directly comparable (Section 4.2.7, Finding R4).
+A dash means that no comparable figure is reported.
+Method
+Level
+Scope
+Invalidation
+Train-free
+Reported speedup (what is
+measured)
+Reported success change
+TTF-VLA [13]
+1
+Control steps
+Rule (pixel, attention),
+keyframes
+Yes
+Under 2% slower in own tests, 1.29×
+faster in DySta’s tests
+68.4% to 72.4% (LIBERO)
+HiRT [29]
+2
+Control steps
+Fixed low rate
+No
+About 2× control frequency (static
+tasks)
+48% to 75% (dynamic task)
+CronusVLA [11]
+2
+Past frames
+First-in, first-out queue
+No
+8.73 Hz vs. 3.09 Hz (multi-frame
+baseline)
+70.9% on SimplerEnv (absolute)
+EfficientVLA [27]
+2
+Denoising steps
+Fixed interval
+Yes
+1.93× (full pipeline, with pruning)
+−0.6 pt
+VLA-Cache [25]
+3
+Control steps
+Rule (token change,
+attention)
+Yes
+Up to 1.7× (GPU latency)
+Negligible
+LAC [22]
+3
+Control steps
+Learned (optical flow)
+No
+1.76× (wall clock)
++1.9 pt (LIBERO)
+DySta [17]
+3
+Control steps
+Learned gate
+No
+2.26× / 1.70× (SimplerEnv / LIBERO)
++4.9 / +0.7 pt
+REIS [10]
+3, 5
+Control steps
+Rule and KV-steered router
+–
+15.09× (execution velocity, avg. of 3
+tasks)
+−3.73 pt (avg. of 3 tasks)
+Fast ECoT [6]
+4
+Control steps
+Regenerated each step from
+cached prefix
+Yes
+2.3× sync, about 7× async (latency)
+73.3% to 80.0%
+FlashVLA [20]
+5
+Control steps
+Rule (action, token stability)
+Yes
+36.0% lower latency (with token
+pruning)
+−0.7 pt
+RTC [2]
+5
+Next chunk
+Freeze executed prefix
+Yes
+Robust to 200 ms added delay
+– (reports throughput)
+ActionCache [15]
+5
+Episodes, tasks
+Similarity threshold
+Yes
+Up to 10.44× (action decoder)
+38.8% to 40.9% (no denoising)
+AMS [31]
+2–5
+Episodes
+Similarity lookup
+Yes
+29–74% shorter execution (second run)
+7–24× (repetitive tasks)
+how long the controller executes a chunk before incorporating a
+new observation [18, 21].
+4.3.2
+From Lower Latency to Closed-Loop Response. The real-robot
+AutoEval comparison in Fast ECoT illustrates why latency and task
+performance should be examined together. Moving from synchro-
+nous to asynchronous Fast ECoT reduces reported latency from
+2,105 to 790 ms. The observed success rates fall from 30% to 20%
+in Drawer and from 35% to 25% in Sink. These point estimates
+describe the reported trials and leave the cause of the success-rate
+differences unresolved [6]. VLALagBench provides a complemen-
+tary controlled comparison. Under its analyzed execution protocol,
+lazy asynchronous execution removes inference-induced pauses
+while retaining the same average observation age as synchronous
+execution. Its experiments further show that sensitivity to infer-
+ence delay varies with task and execution conditions [23]. HiRT
+and RTC address different parts of this problem. HiRT conditions
+a fast policy on current vision and more slowly updated semantic
+features. RTC generates a new action chunk during execution of
+the current one and accounts for actions already committed at the
+handoff [2, 29]. Together, these studies motivate examining what
+information an action uses and when the new action reaches the
+controller.
+4.3.3
+Execution Across Device Boundaries. REIS, CloudEdgeVLA,
+and ActECC illustrate three ways that deployment changes the de-
+pendencies of the control loop. REIS evaluates an onboard pipeline
+in which a verification cascade can preserve an existing high-level
+decision. Its shared-planner comparison holds the underlying plan-
+ner and executor fixed while changing the reasoning-invocation
+mechanism, so the results primarily support the benefit of avoiding
+redundant full reasoning [10]. CloudEdgeVLA lets the edge generate
+actions from current local vision and previously received cloud fea-
+tures. Under added round-trip delays of 400 and 1,000 ms, its small
+real-robot pilot reports dynamic-task success rates of 90% and 70%,
+respectively [16]. ActECC uses the remaining usable duration of
+an action chunk to overlap execution with cloud–edge replanning.
+Relative to fixed-length edge–cloud execution, it reports reductions
+of 18.8–27.4% in amortized per-action latency and 31.3–45.1% in
+cloud calls across its LIBERO configurations [32]. These evalua-
+tions support different conclusions. REIS measures execution speed
+and decision accuracy, CloudEdgeVLA tests task success under de-
+layed features, and ActECC reports update overhead and trajectory
+deviation.
+4.3.4
+What we learn across execution mechanisms. Three patterns
+stand out. Each answers one of our research questions and leads to
+a challenge in Section 5.3.
+Finding E1. Shorter computation and less waiting are separate
+gains. Fast ECoT’s variants separate the two. Parallel generation
+with batching lowers per-step latency from 4,997 to 2,156 ms, and
+asynchronous execution lowers it further to 686 ms by removing
+the wait rather than the work [6]. Spec-VLA and PD-VLA shorten
+decoding itself, but how much sooner new observations affect con-
+trol also depends on how long a chunk runs before the next up-
+date [18, 21]. This answers RQ-E1. Mechanisms act on different
+stages, so their gains should be reported per stage rather than as a
+single latency figure.
+Finding E2. Less waiting does not by itself mean faster response.
+Removing inference-induced pauses can leave average observation
+age unchanged [23], and Fast ECoT’s asynchronous variant reports
+lower success than its synchronous one in both simulation and
+the reported real-robot trials [6]. No reviewed study tracks a task-
+relevant change from its occurrence through update triggering
+and result availability to the first appropriate corrective action.
+This answers RQ-E2 only partially. The evidence covers latency,
+observation age, and success, but not whether a robot actually
+corrects its behavior sooner, or which stage limits that correction.
+
+
+Kin Chit Chao, Shu Jui Chang, and Di Wu
+Finding E3. Deployment studies keep local control running on older
+remote information, and evaluate it differently. CloudEdgeVLA com-
+bines current local vision with delayed cloud features, and ActECC
+continues the usable part of an existing chunk while replanning
+proceeds [16, 32]. REIS instead keeps the decision onboard and
+avoids redundant full reasoning [10]. Their evaluations report exe-
+cution speed and accuracy, success under added delay, and update
+overhead with trajectory deviation, respectively. This answers RQ-
+E3. Distribution changes what the controller waits for, but no study
+varies task disturbances and network delay together, so when local
+control is sufficient remains open.
+5
+Open Challenges & Future Directions
+5.1
+Toward Reliable, Freshness-Aware Inference
+Triggering
+Each challenge below follows from a finding in Section 4.1.6.
+Reliable inference triggering through complementary signals (Find-
+ings S1 and S4). As discussed in Sections 4.1.2 and 4.1.3, observation-
+driven and action-driven scheduling rely on different information
+sources, each with its own blind spot. Visual similarity captures
+changes in the environment, while action dynamics reflect the ro-
+bot’s recent execution behavior. A promising direction is to combine
+these complementary signals to estimate when expensive inference
+is necessary. However, signal fusion does not necessarily improve
+scheduling efficiency, as additional triggering conditions may in-
+crease unnecessary inference calls and computational overhead.
+Control theory offers a useful starting point. Event-triggered con-
+trol updates a controller only when a state-dependent condition
+is violated, rather than periodically [19], and its analysis of the
+trade-off between update rate and closed-loop performance could
+inform triggering rules for robot inference.
+Evaluating such approaches requires more than end-to-end la-
+tency, speedup, and task success. Future work could also measure
+critical-event detection delay, unnecessary inference calls, and the
+cost of computing the trigger itself (Finding S4). A further challenge
+is defining when inference is genuinely necessary, since environ-
+mental changes do not always invalidate the current plan. De-
+veloping evaluation protocols that distinguish task-critical events
+from irrelevant changes would enable more reliable comparisons
+of scheduling strategies. Such protocols complement the time-to-
+corrective-action evaluation proposed in Section 5.3, which mea-
+sures the full path from a change to the robot’s response, by isolating
+the triggering stage.
+Freshness-aware coordination under inference latency (Findings S1
+and S2). As discussed in Sections 4.1.1 and 4.1.4, multi-rate execu-
+tion enables high-frequency robot control without blocking on slow
+reasoning, while maximum refresh intervals limit prolonged reuse
+of high-level context. However, neither mechanism guarantees that
+the context used during execution reflects the latest task-critical
+changes. Even newly completed inference may rely on observations
+captured before an environmental change.
+A promising research direction is to coordinate inference schedul-
+ing with context freshness and execution deadlines. Future systems
+could track the age of reasoning outputs relative to their source
+observations, prioritize updates based on task urgency, and employ
+lightweight fallback policies while expensive inference is pending.
+The age-of-information metric from networked systems, which
+measures how old the latest received update is [7], offers a formal
+basis for such tracking, although robots additionally need to weigh
+how relevant an update is to the current action. Such mechanisms
+would need to balance computational overhead, responsiveness,
+and task performance rather than assuming that more frequent in-
+ference always produces more reliable execution. While Section 5.3
+studies how updated results take effect once available, the question
+here is when an update should be requested.
+Bounded staleness and generalization of adaptive triggers (Find-
+ings S1 and S3). Adaptive triggers improve average success in the
+reported settings, but none of the reviewed methods bounds how
+long a task-critical change can go undetected, apart from fixed
+maximum refresh intervals [26]. For deployment near people or
+fragile objects, the worst case may matter more than the average. A
+related concern applies to learned triggers. React’s event estimator
+and RARRL’s orchestration policy are trained on specific tasks and
+environments [14, 24], and RARRL is evaluated only in abstract
+navigation. Future work could report worst-case detection delay
+alongside average success and evaluate learned triggers on events
+and environments absent from training.
+Joint scheduling and multi-level reuse (Finding R6). Scheduling
+determines when expensive computation should run, while reuse
+determines which previously computed results can be retained. As
+reviewed in Section 4.1.2 and Section 4.2, methods such as REIS and
+DySta already demonstrate partial coordination between adaptive
+invocation and cached state. Nevertheless, the cross-level analysis
+in Section 4.2.7 (Finding R6) shows that most approaches opti-
+mize reuse at a single representation level, often without reporting
+memory costs. Section 5.2 discusses how invalidation could prop-
+agate across reuse levels. From the scheduling side, this raises a
+broader research question: how can a robot jointly determine when
+to recompute and which representations to refresh under limited
+computation and memory budgets? One possible direction is a
+resource-aware coordinator that allocates refresh operations across
+visual tokens, model-internal states, high-level reasoning, and ac-
+tions according to estimated task relevance and staleness. How-
+ever, coordinating multiple reuse levels may itself incur substantial
+runtime and memory-management overhead, making end-to-end
+evaluation essential.
+5.2
+Toward Coordinated, Safe, and
+Memory-Bounded Reuse
+Each challenge below follows from a finding in Section 4.2.7.
+Principled staleness detection (Findings R1 and R3). Every strong
+reuse method guards against stale results, but each designs its own
+guard for its own level, ranging from pixel thresholds to learned
+gates. None of them estimates how wrong a reused value is likely
+to be. A natural direction is to attach an uncertainty estimate to
+each stored value and invalidate it when that uncertainty grows, for
+example as the robot approaches contact with an object, which is
+exactly where Finding R3 shows reuse becoming less safe. Because
+invalidation triggers recomputation, such a signal would also tell
+
+
+System-Level Pipeline Architectures for Eliminating Inference and Data Redundancy in Autonomous Robots
+Table 3: Representative evidence on execution mechanisms and closed-loop responsiveness. Results use the timing definitions
+and baselines of their respective studies.
+Study
+Mechanism
+Reported evidence
+Scope of evidence
+Fast ECoT [6]
+Parallel reasoning and asynchro-
+nous action generation
+LIBERO per-step latency: 2,156 to 686 ms
+from synchronous to asynchronous Fast ECoT.
+Mean success: 80.0% to 77.5%.
+Within-study variant comparison. The
+source paper’s Table I reports per-step
+latency and success; its Table III adds real-
+robot evidence.
+VLALagBench [23]
+Controlled comparison of execu-
+tion modes
+Lazy
+asynchronous
+execution
+removes
+inference-induced pauses while preserving
+the same average observation age as synchro-
+nous execution under the analyzed protocol.
+Distinguishes action continuity from ob-
+servation freshness in the benchmark’s
+execution modes.
+REIS [10]
+Onboard verification and condi-
+tional full reasoning
+In real-world navigation, execution speed rises
+from 0.28 to 7.66 cm/s, with reported episode
+accuracy of 0.680 and 0.641, respectively.
+The comparison uses a shared planner
+and executor. Execution speed is mea-
+sured in distance per unit time.
+CloudEdgeVLA [16]
+Delayed cloud features combined
+with current edge vision
+Dynamic-task success is 90% at 400 ms and
+70% at 1,000 ms of added round-trip delay.
+Small real-robot pilot with emulated net-
+work delays. LIBERO delay experiments
+are reported separately.
+ActECC [32]
+Cloud–edge
+replanning
+over-
+lapped with chunk execution
+18.8–27.4% lower amortized per-action latency
+and 31.3–45.1% fewer cloud calls relative to
+fixed-length edge–cloud execution.
+LIBERO comparisons also report devia-
+tion from aligned demonstration trajecto-
+ries. The real-robot result is a deployment
+case.
+Scheduling methods when to run the expensive model. An open
+question is whether a single staleness signal can serve every level.
+Coordinated reuse across levels (Finding R6). If the input tokens
+are unchanged, the KV entries computed from them and the reason-
+ing built on those entries are probably still valid as well. Current
+systems rarely exploit this chain, because each level decides on its
+own. A coordinated design could treat the levels like a computer’s
+memory hierarchy, in which a change detected at one level invali-
+dates the entries that depend on it at higher levels. DySta takes a
+small step in this direction, since refreshing its longer-lived static
+cache forces a refresh of its shorter-lived one [17]. Open questions
+include how much such dependency tracking costs and whether a
+change detected at the token level can safely decide what to skip at
+every later stage.
+Reasoning reuse beyond fixed templates (Finding R5). Fast ECoT
+works because embodied chain-of-thought fills the same fields at ev-
+ery step [6]. Free-form reasoning, as produced by general-purpose
+language models, has no fixed fields to cache. Possible directions
+include matching reasoning segments by meaning rather than by
+position, or designing reasoning formats that are easy to cache
+by construction. ECoT-Lite finds that test-time reasoning matters
+more on diverse tasks than on narrow ones [5], which suggests that
+reasoning reuse will be needed most where it is hardest to do.
+Reuse under continuous, proactive operation (Findings R3 and R6).
+Proactive robots run for long periods without resets and in changing
+scenes, which is the regime where Finding R3 shows gains shrink-
+ing. Cross-episode retrieval, as in ActionCache and AMS [15, 31],
+points toward reuse that accumulates over a robot’s lifetime, but its
+memory cost grows with it. AMS reports hundreds of megabytes
+of cached state per action step [31], while embedded platforms
+such as the Jetson Orin NX share 8–16 GB between the CPU and
+GPU [10]. AURA argues that a growing KV cache suits datacenter
+serving but not a robot running one long episode, and it replaces
+the cache with a fixed-size memory that is written only when an
+observation would change the next action [4]. Cache replacement
+also needs rethinking. ActionCache finds that evicting the least
+frequently used entry works better than evicting the least recently
+used one when capacity is small, because widely reusable actions
+recur across tasks [15]. Deciding what to keep, and for how long,
+under a fixed memory budget remains open.
+Reuse as a source of robustness (Finding R2). Several methods
+report higher success with reuse than without [6, 13, 17, 22], yet
+their explanations differ and none is tested directly. Understanding
+when reuse acts as helpful temporal smoothing and when it turns
+into harmful staleness could turn reuse from an efficiency trick into
+a deliberate design tool. HiRT’s practice of training its policy on
+deliberately stale features suggests that tolerance to reuse can be
+learned rather than only engineered [29].
+Safety of reused actions (Level 5 review and Finding R1). Reused
+actions act directly on the physical world. Fast ECoT’s robots stall
+after a grasp when reasoning is never refreshed [6], and naive
+averaging of overlapping action chunks triggers protective stops
+in RTC’s experiments [2]. Future work could bound how long an
+action may be reused, tying the bound to the robot’s speed and its
+distance to obstacles, and could verify reused actions with cheap
+checks before execution.
+Shared evaluation (Finding R4). Reported gains are measured on
+different base models, benchmarks, and metrics, and third-party
+re-evaluation can change the picture substantially [17, 27]. A shared
+protocol should report end-to-end latency, task success, and cache
+memory on a fixed base model and hardware platform. This echoes
+the call in the proactive computing literature to report computa-
+tional cost alongside task performance [9].
+
+
+Kin Chit Chao, Shu Jui Chang, and Di Wu
+5.3
+Toward Adaptive Execution under Variable
+Delays
+Each challenge below follows from a finding in Section 4.3.4.
+Measuring time to corrective action (Findings E1 and E2). Sec-
+tion 4.3 shows that per-step latency, observation age, and task suc-
+cess capture different aspects of execution. Fast ECoT reports lower
+per-step latency under asynchronous execution, while VLALag-
+Bench shows that eliminating inference-induced pauses can leave
+average observation age unchanged under the analyzed execu-
+tion protocol [6, 23]. This raises a question for systems that com-
+bine scheduling, reuse, and asynchronous execution: after a task-
+relevant change, which stage determines when the robot first exe-
+cutes an appropriate corrective action?
+A controlled evaluation could introduce repeatable changes, such
+as moving a target during a reach, and record when the change
+occurs, when the system observes it, when it requests an update,
+when the updated result becomes available, and when a corrective
+action begins. Recording the observation and reasoning result used
+by each action would help distinguish delayed triggering from
+continued use of outdated information and delayed action handoff.
+The evaluation could report both the distribution of correction
+times and the fraction of trials in which a correction occurs within
+a task-specific time window.
+Coordinating updates and action handoff under variable delay
+(Finding E3). The deployment studies in Section 4.3 illustrate two
+ways to maintain execution during a remote update. CloudEdgeVLA
+generates actions from current local vision and the latest available
+cloud features. ActECC continues executing the usable portion
+of an existing action chunk while replanning proceeds [16, 32]. A
+question that follows from this comparison is when local control can
+accommodate a change and when the controller needs a refreshed
+high-level decision or an earlier replacement of the current action
+chunk.
+One direction is to vary task disturbances and update delays inde-
+pendently in the same robot task. For example, an evaluation could
+combine target displacements with controlled network jitter, then
+compare refresh and handoff policies while holding the base model
+and hardware fixed. Reporting task success, time to corrective ac-
+tion, interruptions in motion, and remote update counts would
+show the trade-off between continuing execution and requesting a
+fresher result.
+6
+Conclusion
+This survey examined how autonomous robotic systems can re-
+duce redundant inference through complementary choices about
+when to compute, what to retain, and how to execute the remaining
+computation. Scheduling avoids unnecessary model invocations,
+reuse preserves useful results at different stages of the inference
+pipeline, and execution mechanisms organize the remaining com-
+putation, coordinate it with ongoing actions, and determine where
+it runs. Together, these approaches show that robotic inference effi-
+ciency depends on the organization of the full perception-to-action
+pipeline as well as the speed of individual model operations.
+Across the reviewed methods, a central challenge is determining
+when computational savings remain compatible with timely and
+reliable action. Cached representations and reasoning can reduce
+repeated work, but their usefulness changes with the environment
+and task. Execution mechanisms can shorten action generation
+or reduce inference-induced pauses. Their effects on closed-loop
+responsiveness also depend on the age of the information used for
+control and when updated actions take effect. Reported speedups
+therefore require careful interpretation, particularly when stud-
+ies use different models, hardware platforms, and measurement
+boundaries.
+Future work should coordinate inference triggering, cache in-
+validation, and action handoff around task relevance, information
+freshness, and resource constraints. Alongside end-to-end latency,
+task success, and memory use, evaluations should measure the time
+from a task-relevant change to the execution of an appropriate cor-
+rective action, under changing conditions and sustained operation.
+Such coordination is an important step toward making continuous,
+proactive robotic decision-making computationally sustainable.
+References
+[1] Kaivalya Agrawal, Md Ashiqur Rahman, Raymond A. Yeh, and Zachary Kingston.
+2026. SkipVLA: Skipping VLA Steps with Classical Planning for Fast Robot
+Manipulation. arXiv:2609.20648 https://arxiv.org/abs/2609.20648
+[2] Kevin Black, Manuel Y. Galliker, and Sergey Levine. 2025. Real-Time Execution
+of Action Chunking Flow Policies. arXiv:2506.07339
+[3] Hao Chen, Jiaming Liu, Chenyang Gu, Zhuoyang Liu, Renrui Zhang, Xiaoqi
+Li, Xiao He, Yandong Guo, Chi-Wing Fu, Shanghang Zhang, and Pheng-Ann
+Heng. 2025. Fast-in-Slow: A Dual-System VLA Model Unifying Fast Manip-
+ulation within Slow Reasoning. In Advances in Neural Information Processing
+Systems (NeurIPS). https://proceedings.neurips.cc/paper_files/paper/2025/hash/
+8cf3760422b9d4505589a97c8f9569e7-Abstract-Conference.html
+[4] Josef Chen. 2026. AURA: Action-Gated Memory for Robot Policies at Constant
+VRAM. arXiv:2606.02775
+[5] William Chen, Suneel Belkhale, Suvir Mirchandani, Oier Mees, Danny Driess,
+Karl Pertsch, and Sergey Levine. 2025. Training Strategies for Efficient Embodied
+Reasoning. arXiv:2505.08243
+[6] Zhekai Duan, Yuan Zhang, Shikai Geng, Gaowen Liu, Joschka Boedecker, and
+Chris Xiaoxuan Lu. 2026. Fast ECoT: Efficient Embodied Chain-of-Thought via
+Thoughts Reuse. In Proceedings of the IEEE International Conference on Robotics
+and Automation (ICRA). arXiv:2506.07639
+[7] Sanjit Kaul, Roy Yates, and Marco Gruteser. 2012. Real-Time Status: How Often
+Should One Update?. In Proceedings of IEEE INFOCOM. 2731–2735. doi:10.1109/
+INFCOM.2012.6195689
+[8] Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, Ted Xiao, Ashwin Balakrishna,
+Suraj Nair, Rafael Rafailov, Ethan Foster, Grace Lam, Pannag Sanketi, Quan
+Vuong, Thomas Kollar, Benjamin Burchfiel, Russ Tedrake, Dorsa Sadigh, Sergey
+Levine, Percy Liang, and Chelsea Finn. 2024. OpenVLA: An Open-Source Vision-
+Language-Action Model. In Proceedings of the Conference on Robot Learning
+(CoRL). arXiv:2406.09246
+[9] Joonhee Lee. 2026. Proactive Computing: Realistic frontier about systematic
+automation. arXiv:2608.12649 [cs.CY] https://arxiv.org/abs/2608.12649
+[10] Joonhee Lee, Sungmin Lee, Hyunseung Shin, Hyunmi Kim, Pei Zhang, and Jeong-
+gil Ko. 2026. On-Device Robotic Planning: Eliminating Inference Redundancy
+for Efficient Decision-Making. arXiv:2605.31460 [cs.RO] doi:10.48550/arXiv.2605.
+31460
+[11] Hao Li, Shuai Yang, Yilun Chen, Yang Tian, Xiaoda Yang, Xinyi Chen, Hanqing
+Wang, Tai Wang, Feng Zhao, Dahua Lin, and Jiangmiao Pang. 2025. CronusVLA:
+Transferring Latent Motion Across Time for Multi-Frame Prediction in Manipu-
+lation. arXiv:2506.19816
+[12] Ye Li, Yuan Meng, Zewen Sun, Kangye Ji, Chen Tang, Jiajun Fan, Xinzhu Ma, Shu-
+Tao Xia, Zhi Wang, and Wenwu Zhu. 2026. SP-VLA: A Joint Model Scheduling and
+Token Pruning Approach for VLA Model Acceleration. In International Conference
+on Learning Representations (ICLR). https://proceedings.iclr.cc/paper_files/paper/
+2026/hash/4072543747a14bbed76284cf2c04b9e9-Abstract-Conference.html
+[13] C. Liu, J. Zhang, C. Li, Z. Zhou, S. Wu, S. Huang, and H. Duan. 2025. TTF-VLA:
+Temporal Token Fusion via Pixel-Attention Integration for Vision-Language-
+Action Models. arXiv:2508.19257
+[14] Jun Liu, Pu Zhao, Zhenglun Kong, Xuan Shen, Peiyan Dong, Fan Yang, Lin Cui,
+Hao Tang, Geng Yuan, Wei Niu, Wenbin Zhang, Xue Lin, Gaowen Liu, Yanzhi
+Wang, and Dong Huang. 2026. When Should a Robot Think? Resource-Aware
+Reasoning via Reinforcement Learning for Embodied Robotic Decision-Making.
+arXiv:2603.16673 https://arxiv.org/abs/2603.16673
+
+
+System-Level Pipeline Architectures for Eliminating Inference and Data Redundancy in Autonomous Robots
+[15] Ryuji Oi, Hikari Otsuka, Kosuke Matsushima, Yuki Ichikawa, Masato Motomura,
+Tatsuya Kaneko, and Daichi Fujiki. 2026. Training-Free Acceleration for Vision-
+Language-Action Models with Action Caching and Refinement. arXiv:2607.06370
+[16] Daojie Peng, Fulong Ma, Bingtao Wang, Sheng Wang, and Jun Ma. 2026.
+Latency-Tolerant Cloud-Edge Collaborative Vision-Language-Action Models
+via Emergent Representational Specialization. arXiv:2608.00569 [cs.RO] https:
+//arxiv.org/abs/2608.00569
+[17] Weikang Qiu, Tinglin Huang, and Rex Ying. 2026. Efficient Long-Horizon Vision-
+Language-Action Models via Static-Dynamic Disentanglement. arXiv:2602.03983
+[18] Wenxuan Song, Jiayi Chen, Pengxiang Ding, Han Zhao, Wei Zhao, Zhide Zhong,
+Zongyuan Ge, Zhijun Li, Donglin Wang, Jun Ma, Lujia Wang, and Haoang Li.
+2026. PD-VLA: Accelerating Vision-Language-Action Model Integrated with
+Action Chunking via Parallel Decoding. arXiv:2503.02310 [cs.RO] https://arxiv.
+org/abs/2503.02310
+[19] Paulo Tabuada. 2007. Event-Triggered Real-Time Scheduling of Stabilizing Con-
+trol Tasks. IEEE Trans. Automat. Control 52, 9 (2007), 1680–1685. doi:10.1109/
+TAC.2007.904277
+[20] Xudong Tan, Yaoxin Yang, Peng Ye, Jialin Zheng, Bizhe Bai, Xinyi Wang, Jia
+Hao, and Tao Chen. 2025. Think Twice, Act Once: Token-Aware Compression
+and Action Reuse for Efficient Inference in Vision-Language-Action Models.
+arXiv:2505.21200
+[21] Songsheng Wang, Rucheng Yu, Zhihang Yuan, Chao Yu, Feng Gao, Yu Wang,
+and Derek F. Wong. 2025. Spec-VLA: Speculative Decoding for Vision-Language-
+Action Models with Relaxed Acceptance. arXiv:2507.22424 [cs.LG] https://arxiv.
+org/abs/2507.22424
+[22] Yujie Wei, Jiahan Fan, Jiyu Guo, Ruichen Zhen, Rui Shao, Xiu Su, Zeke Xie,
+Hongxun Yao, and Shuo Yang. 2026. Learning to Accelerate Vision-Language-
+Action Models through Adaptive Visual Token Caching. arXiv:2602.00686
+[23] Qi Wen, Borui Xu, Hussein Amro, Hongshi Tan, Hanmin Lin, Chaoyi Ruan, Shang-
+hao Liu, Gang Yang, Yuejiang Liu, Jiafei Duan, Bingsheng He, Jason Clemons,
+Christos Kozyrakis, and Wenqi Jiang. 2026.
+VLALagBench: Understanding
+When and Why VLA Inference Latency Matters. arXiv:2611.03103 [cs.RO]
+https://arxiv.org/abs/2611.03103
+[24] Yansong Wu, Huaqing Li, Tianding Hou, Lingyun Chen, and Alois Knoll. 2026.
+React When You Need To: Event-Triggered Asynchronous Inference for VLA
+Policies. arXiv:2609.22587 https://arxiv.org/abs/2609.22587
+[25] Siyu Xu, Yunke Wang, Chenghao Xia, Dihao Zhu, Tao Huang, and Chang Xu.
+2025. VLA-Cache: Efficient Vision-Language-Action Manipulation via Adaptive
+Token Caching. In Advances in Neural Information Processing Systems (NeurIPS).
+arXiv:2502.02175
+[26] Hyemin Yang, Wooseong Jeong, Giwon Lee, and Kuk-Jin Yoon. 2026. Trig-
+gering Generalist Reasoning via Predictive Uncertainty for Dual-System VLA.
+arXiv:2610.05025 https://arxiv.org/abs/2610.05025
+[27] Yantai Yang, Yuhao Wang, Zichen Wen, Luo Zhongwei, Chang Zou, Zhipeng
+Zhang, Chuan Wen, and Linfeng Zhang. 2025. EfficientVLA: Training-Free
+Acceleration and Compression for Vision-Language-Action Models. In Advances
+in Neural Information Processing Systems (NeurIPS). arXiv:2506.10100
+[28] Michał Zawalski, William Chen, Karl Pertsch, Oier Mees, Chelsea Finn, and
+Sergey Levine. 2024. Robotic Control via Embodied Chain-of-Thought Reasoning.
+In Proceedings of the Conference on Robot Learning (CoRL). arXiv:2407.08693
+[29] Jianke Zhang, Yanjiang Guo, Xiaoyu Chen, Yen-Jen Wang, Yucheng Hu, Cheng-
+ming Shi, and Jianyu Chen. 2024. HiRT: Enhancing Robotic Control with Hierar-
+chical Robot Transformers. In Proceedings of the Conference on Robot Learning
+(CoRL). arXiv:2410.05273
+[30] Tony Z. Zhao, Vikash Kumar, Sergey Levine, and Chelsea Finn. 2023. Learning
+Fine-Grained Bimanual Manipulation with Low-Cost Hardware. In Proceedings
+of Robotics: Science and Systems (RSS). arXiv:2304.13705
+[31] Wenxin Zheng, Boyang Li, Bin Xu, Erhu Feng, Jinyu Gu, and Haibo Chen.
+2025.
+Leveraging OS-Level Primitives for Robotic Action Management.
+arXiv:2508.10259
+[32] Zihao Zheng, Zhihao Mao, Hui Huang, Sicheng Tian, Hangyu Cao, Ziyun Zhang,
+Chenyue Li, Jiayu Chen, Maoliang Li, Hailong Zou, Guojie Luo, and Xiang Chen.
+2026. ActECC: Action Chunk Temporal Harnessing for Edge-Cloud Collaborative
+VLA Inference System. arXiv:2603.07949 [cs.DC] https://arxiv.org/abs/2603.
+07949
