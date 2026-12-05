@@ -1,0 +1,2079 @@
+Adapting Vision-Language-Action Policies to Moving Objects with
+Kinematic Residuals
+Aditya Parameshwaran
+Nianyi Li
+Yue Wang
+Clemson University
+aparame@clemson.edu, nianyil@clemson.edu, yue6@clemson.edu,
+Figure 1. Kinematic Residual Adaptation for moving-object manipulation. KRA subtracts planning-time velocity-profile displacement
+(VPD) to learn residual actions and restores it after sampling. During execution, velocity innovation (VI) adds a bounded correction for
+observed departures from the forecast.
+Abstract
+Vision-language-action (VLA) policies are developed
+mostly in quasi-static scenes and degrade sharply once the
+target object moves. The action chunks that realize the
+same grasp differ for every object velocity, and standard
+fine-tuning leaves the policy to learn this dependence from
+limited motion diversity. We propose Kinematic Residual
+Adaptation (KRA), which removes the predictable part of
+this dependence from the learning problem. KRA integrates
+a planning-time constant-acceleration forecast into object
+displacement over the action horizon and subtracts it from
+the translational targets of each demonstrated chunk. It
+then fine-tunes a pretrained flow-based VLA on the residual
+chunks and restores the same displacement after sampling.
+Training and generation are linked by an exact, invertible
+change of action coordinates that keeps the backbone’s flow-
+matching objective and sampler. During execution, bounded
+velocity innovation adds a displacement-error correction
+without re-querying the policy. With simulator-state velocity,
+KRA raises the average success of a velocity-conditioned
+DynamicVLA on a low-clutter variant of the Dynamic Object
+Manipulation benchmark from 25.9% to 30.8%, improves
+three other VLA backbones, and increases moving-target
+tracking coverage at training and held-out speeds.
+1. Introduction
+Vision-language-action (VLA) policies couple pretrained
+vision-language representations with action generation and
+perform a broad range of language-conditioned manipulation
+tasks [5, 8, 19, 34, 51]. Most of this progress concerns quasi-
+static scenes. When the target moves, as on a conveyor
+or during a handover, a correct grasp prediction can still
+fail because the object is no longer where the action chunk
+assumed it would be: on the Dynamic Object Manipulation
+(DOM) benchmark, general-purpose VLAs reach average
+success rates below 14% [46].
+Two problems are entangled in this failure. The first is
+temporal: observations become stale while a chunk is in-
+ferred and executed, which recent systems mitigate with
+compact backbones, continuous inference, action streaming,
+and future-state conditioning [6, 37, 40, 46]. The second
+persists even with zero latency and concerns what the policy
+is asked to predict. For the same instruction, object, and
+intended grasp, the end-effector positions in a demonstrated
+chunk shift with the displacement that the object accumu-
+lates over the action horizon. A policy fine-tuned on raw
+demonstrations must learn this velocity-dependent offset
+1
+arXiv:2611.41679v1  [cs.RO]  30 Nov 2026
+
+
+jointly with the manipulation behavior. Feeding velocity
+to the network makes the signal available, but the mapping
+from velocity to offset is still learned from demonstrations
+that cover a limited range of speeds and directions.
+Our starting point is that the dominant part of this de-
+pendence does not need to be learned: to first order, it is
+kinematics. Over a short horizon, the displacement of the
+target is the time integral of its velocity, and the translational
+part of the demonstrated chunk moves with it. Once this
+displacement is removed, the remaining action describes the
+manipulation in a frame that travels with the object.
+We introduce Kinematic Residual Adaptation (KRA),
+a fine-tuning framework built on this observation (Figures 1
+and 2). At planning time, KRA forecasts the object velocity
+over the action horizon with a constant-acceleration model
+and integrates it into a velocity-profile displacement (VPD).
+This displacement is subtracted from the translational targets
+of each demonstrated chunk, the flow-based VLA is fine-
+tuned on the resulting residual chunks with its original flow-
+matching objective, and the same displacement is added
+back after sampling. Unlike compensation applied only at
+inference, the policy is trained in the coordinates in which
+it samples; unlike velocity conditioning alone, the targets
+themselves are transformed. Velocity remains a network
+input, so approach and contact strategies can still depend on
+motion. Because a chunk is executed open loop between
+replanning steps, a bounded, rate-limited velocity innovation
+(VI) additionally corrects the commanded translation with
+the accumulated difference between observed and forecast
+object motion.
+Our contributions are:
+• A kinematic residual action parameterization that fac-
+tors the forecast object displacement out of demonstrated
+chunks and restores it after sampling. The transformation
+is exact and invertible and leaves the objective, sampler,
+and number of network evaluations of the backbone un-
+changed.
+• Execution-time velocity innovation that compensates
+forecast errors within a chunk without querying the policy
+again.
+• Controlled evaluation. In hover tracking, a 2×2 ablation
+separates residualization from neural velocity input and
+tests held-out speeds. On nine low-clutter DOM condi-
+tions, KRA raises the success of a velocity-conditioned
+DynamicVLA [46] from 25.89% to 30.78% and improves
+SmolVLA [37], VLASH [40], and π0.5 [34]; a physical
+pick-and-place study uses visually estimated velocity.
+2. Related Work
+Vision-language-action policies. RT-1, RT-2, Octo, and
+OpenVLA map images and instructions to robot actions
+with transformers trained on large robot datasets [8, 19, 30,
+31, 51]. π0, π0.5, SmolVLA, and GR00T-N1 add diffusion
+or flow-matching action heads, compact backbones, and
+heterogeneous data [4, 5, 34, 37], and can be fine-tuned
+efficiently for new tasks [20]. These models are trained and
+evaluated mostly on quasi-static tasks.
+Dynamic manipulation and real-time execution. Clas-
+sical approaches to moving targets combine explicit mo-
+tion prediction with planning or servoing, as in visual ser-
+voing [9], catching [21], and dynamic grasping and han-
+dover [1, 14, 25, 42]. For learned policies, recent work
+concentrates on the delay between observation and ac-
+tion: real-time chunking generates the next chunk asyn-
+chronously [6, 7], and related schemes resample, stream,
+or correct chunks with the latest observation [10, 13, 27,
+28, 32, 36]. VLASH conditions inference on the future
+robot state [40], SmolVLA decouples inference from exe-
+cution [37], and DynamicVLA combines a compact model
+with continuous inference and latency-aware action stream-
+ing and introduces the DOM benchmark [46]. Concurrent
+dynamic-manipulation VLAs add motion cues, memory, or
+learned future prediction [22, 23, 29, 39, 48]. These meth-
+ods determine when actions are computed and executed,
+or learn to anticipate motion inside the network. KRA ad-
+dresses what is learned: it brings the kinematic prediction
+of classical pipelines into the supervision of a VLA and is
+compatible with these execution schedules. Its velocity input
+can be estimated causally by segmentation, point, or pose
+tracking [17, 35, 43, 47].
+Action generation and representations. Diffusion Pol-
+icy [11] and flow matching [24, 26, 41] generate chunks of
+future actions [50] in recent VLAs [5]. The action repre-
+sentation itself affects learning: frequency-space tokeniza-
+tion [33], relative-trajectory actions [12], and object-centric
+pose or point-track targets [15, 44]. Residual policy learning
+adds a learned correction to a controller or a frozen imitation
+or VLA policy [2, 3, 16, 18, 38, 45, 49]. KRA instead fine-
+tunes the VLA itself on demonstration actions from which
+the kinematic displacement has been removed, and restores
+that displacement after sampling.
+3. Kinematic Residual Adaptation
+KRA adapts a pretrained flow-based VLA to moving objects
+by changing the coordinates in which its action chunks are
+supervised and generated (Figure 2). A motion projection
+converts the observed object velocity into a displacement
+of the action chunk (Sec. 3.1). The VLA is fine-tuned on
+chunks from which this displacement has been removed
+(Sec. 3.2), and the displacement is added back after sampling
+(Sec. 3.3). A velocity innovation corrects forecast errors
+during execution (Sec. 3.5).
+2
+
+
+Constant-acceleration projection:
+(v(t0), ˆaχ) 7→V 7→∆= D(V) −¯D
+(Eqs. 2–6)
+(1) Residual fine-tuning
+(2) Generation and restoration
+(3) Execution with innovation
+A
+∆
+N
+FM path
+ϵ, s
+fω
+eXs
+z
+LKRA (Eq. 9)
+N( eA) (Eq. 7)
+∇ω
+fω
+eX0
+noise
+z
+eXsk
+×K (Eq. 10)
+N −1( eX1)
+∆
+bA
+(Eq. 11)
+Innovation
+e(t) (Eqs. 14–15)
+V
+c(t)
+Robot
+ˆph+c(t)
+(Eq. 16)
+v(t)
+next chunk
+Figure 2. Overview of KRA. A shared motion projection converts the current object velocity and the task-specific acceleration estimate at
+source time t0 into a centered physical displacement ∆; its normalized counterpart is ∆N = ∆⊘S. (1) Fine-tuning subtracts ∆from
+each demonstrated chunk A and trains the flow-based VLA fω on the normalized residual chunk N( eA) with its standard flow-matching
+loss. (2) At inference, the fine-tuned fω generates a residual chunk with K Euler steps, inverts normalization, and adds back ∆. (3)
+During execution, a bounded correction c(t), computed from the deviation of the observed velocity v(t) from the forecast V, adjusts the
+commanded translation with a constant gate and bounded stepwise changes; the correction restarts when a chunk becomes active. Neural
+conditioning z includes current velocity as additional state; the forecast profile is an input to the analytic branch.
+3.1. Object Motion Projection
+Setup and notation. At source-observation time t0, the
+policy receives an observation o (RGB images, a language
+instruction, and the proprioceptive state) and outputs a chunk
+of H future actions A = [a1, . . . , aH]⊤∈RH×da. Action
+ah = (ph, rh, gh) is scheduled for execution at time th and
+contains an end-effector translation target ph ∈R3, a quater-
+nion orientation target rh ∈R4, and a gripper command
+gh. We denote δj = tj+1 −tj as the control interval, with
+τh = th −t0 defined as scheduled action offset. We con-
+sider translation targets expressed in one frame for the whole
+chunk, either as absolute positions or relative to a common
+reference robot pose.
+The target object moves with translational velocity v(t) ∈
+R3, of which only the history v≤t0 is available at planning
+time. A demonstration dataset D provides action chunks
+with observations and object-motion records. Let χ iden-
+tify the task’s object–surface combination. Throughout, t
+denotes physical time and s ∈[0, 1] the flow time of the
+generative model. Planning uses only information available
+at t0; inference and chunk activation may occur later.
+Velocity-profile displacement (VPD). VPD is the planning-
+time forecast of how the object velocity evolves over the
+chunk horizon. KRA needs it because the displacement
+assigned to each action depends on object motion after t0,
+which is not yet observed; a constant-velocity profile ignores
+predictable speed changes such as surface-induced deceler-
+ation. Let ˆa0 = ˆaχ be the task-specific object-acceleration
+estimate obtained from the dataset’s motion records for the
+corresponding object and surface. For real objects, this is a
+constant deceleration profile estimated from repeated Monte
+Carlo runs on the physical setup. The estimate is established
+before policy execution and held fixed for the chunk. For
+elapsed times τ ≥0,
+ˆvt0(t0 + τ) = v(t0) + ˆa0τ.
+(1)
+With τH+1 denoting the end of the final control interval, its
+action-aligned interval means are
+ˆvj = v(t0) + 1
+2ˆa0(τj + τj+1),
+V = [ˆv1, . . . , ˆvH]⊤= ψ(v(t0); ˆaχ) ∈RH×3.
+(2)
+Setting ˆa0 = 0 gives the constant-velocity ablation. The
+forecast is computed once at t0 and held fixed while the
+chunk executes. Velocity measurements that arrive later
+do not update it; they are used only by the execution-time
+correction of Sec. 3.5. The same task-specific acceleration
+estimate and forecast rule are used with recorded current
+velocity to construct training targets and with live current
+velocity at deployment. The current velocity is read from
+simulator state in simulation and estimated by a causal visual
+tracker such as EfficientTAM [47] on the physical robot
+(Sec. 4.1).
+From velocity to action displacement. We define the fore-
+cast displacement of the object since the source observation
+as
+F(τ) = v(t0)τ + 1
+2ˆa0τ 2,
+τ ≥0.
+(3)
+Let τref be the offset from which the analytic action projec-
+tion is accumulated. The translation displacement for action
+h is
+dh = R
+
+F(τh) −F(τref)
+
+.
+(4)
+Here R ∈SO(3) rotates measured velocity into the robot-
+base frame of the translation targets. For DynamicVLA
+3
+
+
+we accumulate displacement from the first scheduled ac-
+tion, τref = τ1, so that dh = R Ph−1
+j=1 δj ˆvj. We call this
+projection zero-based: the first action receives no analytic
+displacement (d1 = 0), and object motion between the ob-
+servation and the first action is left to the learned residual.
+Each adapter uses the same offsets and reference convention
+in training and restoration. Embedding the per-step displace-
+ments into the translational channels yields the displacement
+chunk
+D(V) = [d1, . . . , dH]⊤P ∈RH×da,
+(5)
+where P = [ I3 0 ] ∈R3×da selects the translational chan-
+nels, so the orientation and gripper channels of D are zero.
+3.2. Residual Fine-Tuning
+Residual action chunks. KRA removes the projected dis-
+placement from every demonstrated chunk:
+∆= D(V) −¯D,
+(6)
+eA = A −∆,
+(7)
+where the centering reference ¯D =
+1
+M
+PM
+i=1 Di is the em-
+pirical mean of the projected displacement chunks of the M
+training chunks, held fixed during validation and execution.
+The residual chunk eA keeps the demonstrated orientation
+and gripper channels. Its translation ˜ph = ph −(dh −¯dh),
+with ¯dh the corresponding block of ¯D, is the demonstrated
+target expressed in a frame that translates with the fore-
+cast object motion. This removes the specified forecast
+displacement; residual approach, contact timing, and fore-
+cast error can still depend on velocity. Centering by ¯D has
+no effect on the restored actions, because the same ∆is
+added back at inference. It preserves the mean of the targets,
+ED[ eA] = ED[A], without preserving their covariance or the
+full pretrained action distribution.
+The backbone is trained and sampled in normalized action
+space, so the displacement must be expressed in the same
+units. With the backbone’s fixed affine action normalization
+N(A) = (A −µ) ⊘S, where ⊘denotes channelwise di-
+vision, we define eX = N( eA) and X = N(A). Because
+N is affine, subtracting ∆in physical units is the same as
+subtracting its rescaled version ∆N = ∆⊘S from the
+normalized chunk: eX = X −∆N . Thus ∆N is the shift
+between the raw and residual targets as seen by the network,
+and it is the quantity used in the analysis of Sec. 3.4.
+Flow matching on residual chunks. Let fω denote any
+conditional flow matching-based VLA with parameters ω,
+initialized from pretrained weights. Given a noisy action
+chunk, the flow time, and the conditioning, fω predicts
+the vector field that transports Gaussian noise to action
+chunks [24, 41]. KRA keeps this model and its objective and
+changes only the data endpoint of the probability path. With
+noise ϵ ∼N(0, I) and flow time s ∼p(s),
+eXs = (1 −s) ϵ + s eX,
+(8)
+LKRA(ω) = E
+hfω( eXs, s, z) −( eX −ϵ)
+2
+F
+i
+,
+(9)
+where the expectation is over D, ϵ, and s, with p(s) =
+U[0, 1] the uniform flow-time sampling distribution and ∥·∥F
+the Frobenius norm. Here z denotes the conditioning fed to
+the network. It differs from the observation o only by the
+velocity input: z = (o, v(t0)) for velocity-conditioned mod-
+els and z = o otherwise. By contrast, appending velocity to
+the conditioning of a raw-action model changes neither the
+path nor the target. In our primary experiments, each tested
+VLA backbone receives the current three-dimensional ob-
+ject velocity v(t0) as an additional input, standardized using
+training-set velocity statistics and concatenated with proprio-
+ception before the state-input projection. Thus z contains the
+current velocity, not a future velocity profile. The analytic
+branch uses V independently of this neural input. Velocity
+conditioning lets the residual model learn motion-dependent
+approach and contact behavior and is ablated in Sec. 4.2.
+3.3. Action Restoration
+At planning time t0, KRA computes V and ∆exactly as
+in training and samples a residual chunk by integrating fω
+from eX0 ∼N(0, I) with K Euler steps at sk = k/K,
+k = 0, . . . , K −1:
+eXsk+1 = eXsk + 1
+K fω( eXsk, sk, z).
+(10)
+The executable chunk is obtained by inverting Eq. (7):
+bA = N −1( eX1) + ∆.
+(11)
+∆depends only on quantities available at t0, so restoration
+is a single addition and requires no additional network eval-
+uation. Restoration must be paired with residual training:
+adding ∆to the output of a policy trained on raw actions
+does not implement the inverse coordinate transformation
+and can duplicate motion already represented in its output.
+3.4. Why Residual Coordinates?
+For a fixed projection, residualization is an invertible transla-
+tion. Let ζ collect everything that defines the projection: the
+observation, the current velocity, the task-specific accelera-
+tion estimate, the action offsets and frame, and the centering
+reference. For a given ζ, the shift ∆N is therefore a known
+constant. Given a residual field ˜f conditioned on ζ, define
+f(Xs, s, ζ) = ˜f(Xs −s∆N , s, ζ) + ∆N .
+(12)
+Under shared noise, the paths obey Xs = eXs + s∆N and
+the regression errors coincide. This establishes an exact
+correspondence between unrestricted fields conditioned on
+4
+
+
+v(t0)
+dh −̄ dh
+c(t)
+δ1
+δ2
+⋯
+δh −1
+dh
+Residual chunk ̃ph
+Restored chunk ̂ph (residual + VPD)
+With velocity innovation, ̂ph + c(t)
+Figure 3. Restoration and velocity innovation (one translation
+axis). Gray: residual ˜ph; dashed blue: constant-velocity restoration
+under v(t0); orange: restored ˆph using the forecast V; green:
+with the bounded execution-time offset c(t). Brackets mark the
+control intervals δj and the accumulated displacement dh, which
+is centered as dh −¯dh before it is added to the residual.
+the information defining the projection; it does not guarantee
+approximation accuracy or improved optimization.
+The learning motivation is to supply a predictable com-
+ponent analytically. Write A = B + D(V), where B is the
+remaining behavior and may depend on velocity. At fixed
+context κ comprising the observation, projection schedule,
+frame, and centering reference,
+Cov(A | κ) −Cov( eA | κ)
+= Cov(D | κ) + C + C⊤,
+(13)
+where C = Cov(B, D | κ). Total variance decreases when
+the right-hand side has positive trace; subtraction alone does
+not guarantee this.
+3.5. Execution-time Velocity Innovation
+A chunk generated at t0 is reconstructed using the forecast V,
+which stays frozen while the chunk is executed, whereas ve-
+locity measurements keep arriving at the control rate. KRA
+uses them to correct the commanded translation between
+replanning steps. Figure 3 illustrates this: the residual trans-
+lation ˜ph (gray) is restored with the planning-time displace-
+ment dh −¯dh (orange), and the innovation offset c(t) then
+moves the executed target toward the observed object mo-
+tion (green). With the continuous forecast of Eq. (1), defined
+from t0 onward, the velocity innovation (VI) at control time
+t is the accumulated difference between the observed and the
+forecast motion in the action frame, i.e., the position error of
+the forecast:
+e(t) = R
+Z t
+t0
+
+v(u) −ˆvt0(u)
+
+du.
+(14)
+We use a constant gate of one: the analytic correction re-
+mains enabled throughout execution, including gripper clos-
+ing. To limit the magnitude and stepwise change of the
+innovation offset, define
+c∗
+k = satr(ge(tk)),
+ck = ck−1 + satη(c∗
+k −ck−1),
+(15)
+where satm projects onto the Euclidean ball of radius m,
+g = 1 is a fixed gain, r = 0.05 m bounds the target offset,
+and η = 0.005 m bounds its change per control step. The
+applied offset is initialized at zero when a chunk becomes
+active. The translation executed at time t ∈[th, th+1) is
+ˆpexec
+h
+(t) = ˆph + c(t),
+(16)
+where ˆph is the translation of the h-th action of bA; orienta-
+tion and gripper commands are executed as generated. The
+correction is an offset recomputed at every control step, not
+an increment accumulated into the stored chunk, and its
+displacement-error anchor follows the source observation
+of the active chunk. Integration and correction require no
+additional policy inference.
+Innovation can overcorrect systematic forecast errors al-
+ready anticipated by the learned residual. Consequently, we
+treat it as a separately evaluated component in Table 4.
+4. Experiments
+We evaluate three questions: (1) Does KRA improve moving-
+target tracking beyond neural velocity conditioning; (2) Does
+it generalize to object speeds outside the training range; and
+(3) Can it improve language-conditioned dynamic manipula-
+tion across VLA backbones and transfer to physical objects
+under causal visual velocity tracking?
+4.1. Benchmarks, Backbones, and Protocols
+Hover tracking. In NVIDIA Isaac Sim, a 7-DoF Franka
+Emika arm tracks a hover point 10 cm above a moving apple.
+This controlled benchmark measures following accuracy
+before contact (Sec. 4.2).
+Low-clutter DOM. Manipulation is evaluated on DOM [46],
+the dynamic-object manipulation dataset and benchmark,
+with scenes capped at five task objects. Its nine conditions
+cover Interaction: closed-loop reactivity (CR), dynamic
+adaptation (DA), and long-horizon sequencing (LS); Percep-
+tion: visual understanding (VU), spatial reasoning (SR), and
+motion perception (MP); and Generalization: visual changes
+(VG), motion changes (MG), and disturbance robustness
+(DR). The simulator supplies the ground-truth velocity of
+the designated target object to every velocity-conditioned
+policy and to KRA’s analytic branch.
+Physical robot. A VX300-series ALOHA follower arm [50]
+with calibrated scene and wrist RGB-D cameras intercepts
+an orange, a striped ball, or a green marker released from
+a ramp at approximately 0.3 or 0.5 m/s and places it into a
+5
+
+
+Simulation
+Initial observation
+Observed task progression
+Last observation
+Interaction
+Closed-loop reactivity (CR)
+“Put the moving apple
+in the bowl"
+t+1
+t+2
+t+3
+t+4
+t+5
+t+6
+Perception
+Motion perception (MP)
+“Put the faster-moving
+object on the plate"
+t+1
+t+2
+t+3
+t+4
+t+5
+t+6
+Generalization
+Motion generalization (MG)
+“Put the moving red
+apple in the box"
+t+1
+t+2
+t+3
+t+4
+t+5
+t+6
+Figure 4. Low-clutter DOM evaluation. Selected successful KRA + DynamicVLA closed-loop rollouts in the low-clutter suite derived
+from DOM [46]. Labels t+1–t+6 indicate successive snapshots rather than elapsed seconds.
+box. Current velocity is estimated causally from Efficient-
+TAM [47] masks lifted to 3D with calibrated depth.
+Backbones
+and
+conditioning.
+We
+test
+Dynam-
+icVLA [46] in all settings and extend low-clutter DOM
+to SmolVLA [37], VLASH [40], and π0.5 [34]. Unless
+marked “no velocity”, every baseline and KRA model re-
+ceives the current 3D object velocity as a neural input, and
+every KRA + backbone row on DOM and on the physical
+robot uses residual coordinates with VPD and VI (Sec. 3).
+Baselines keep their native action generation and streaming.
+4.2. Controlled Hover Tracking Results
+Protocol. Four DynamicVLA variants cross raw versus
+residual action coordinates with and without neural velocity
+input, sharing one training recipe on 300 demonstrations.
+Policies replan every 0.8 s with physics paused during infer-
+ence, which isolates the coordinate parameterization from
+latency; VI and asynchronous streaming are disabled. Each
+variant runs 200 matched trials in CR (reversals, 10 s), DA
+(varying 3-axis motion, 10 s), and LS (30 s sustained follow-
+ing), scored by Coverage (% of time within 3 cm) and 3D
+RMSE (mm).
+Results.
+Table 1 shows that, with shared neural veloc-
+ity conditioning, residual coordinates raise mean cover-
+age from 48.74% to 53.38% (+4.64 pp) and reduce RMSE
+from 36.57 mm to 33.58 mm (−8.2%). DynamicVLA holds
+slightly higher CR coverage (53.66% vs. 52.87%), while
+KRA + DynamicVLA has lower CR RMSE and leads on
+both metrics in DA (55.18% vs. 45.73%) and LS (52.10% vs.
+46.81%). Without neural velocity inputs, KRA raises cover-
+age from 10.06% to 50.54%, although analytic restoration
+here also supplies velocity measurements that the uncondi-
+tioned baseline never sees.
+Speed generalization. In a separate sweep over 10 held-
+out paths (20 trials per speed, shared neural velocity in-
+puts), KRA improves coverage 2.22× at the training speed
+(25.45% to 56.46%) and 1.40× across 1.5× and 2× out-of-
+distribution replay (14.22% to 19.96%), including 1.55× at
+2× speed (7.02% to 10.89%). Gains are not uniform across
+metrics: at 2× speed the raw-action baseline retains lower
+RMSE over the steps completed before termination.
+4.3. Low-Clutter DOM Manipulation
+Protocol. Each backbone is fine-tuned on the same 20,000-
+episode low-clutter DOM training subset.
+Each check-
+point is evaluated on ten configurations per condition with
+twenty trials each, i.e., 200 trials per condition and 1,800
+per checkpoint, with continuous object motion and native
+asynchronous streaming. Success is the fraction of trials
+completing the instructed task, averaged over the nine condi-
+tions. Time is the mean termination time over all trials, not
+inference latency.
+Results. In Table 2, mean success increases from 25.89% to
+30.78% for DynamicVLA, 1.78% to 3.56% for SmolVLA,
+4.89% to 7.11% for VLASH, and 9.39% to 19.06% for π0.5.
+DynamicVLA improves in eight conditions and ties in one;
+π0.5 improves in all nine; SmolVLA and VLASH each im-
+prove in six and tie in three. For KRA + DynamicVLA, the
+largest absolute gains are in DA (6% to 15%), VG (32%
+to 41%), and MG (54% to 62%), yet DA, MP (14%), and
+LS (19%) remain difficult. Success counts do not separate
+target-selection errors from interception, grasping, or place-
+ment failures. Successful KRA + DynamicVLA rollouts are
+shown in Figure 4.
+6
+
+
+Table 1. Controlled hover tracking. Coverage is time within 3 cm (%); RMSE is mean per-episode root-mean-square position error (mm).
+Each condition has 200 matched trials per model; rows without neural velocity input are marked “no velocity”, as in Table 2.
+CR
+DA
+LS
+Mean
+Model
+Coverage ↑
+RMSE ↓
+Coverage ↑
+RMSE ↓
+Coverage ↑
+RMSE ↓
+Coverage ↑
+RMSE ↓
+DynamicVLA (no velocity)
+10.94
+66.25
+10.40
+68.10
+8.84
+68.16
+10.06
+67.50
+DynamicVLA
+53.66
+34.87
+45.73
+38.20
+46.81
+36.62
+48.74
+36.57
+KRA + DynamicVLA (no velocity)
+51.38
+34.93
+50.52
+36.73
+49.71
+34.45
+50.54
+35.37
+KRA + DynamicVLA
+52.87
+33.41
+55.18
+34.16
+52.10
+33.17
+53.38
+33.58
+Table 2. Low-clutter DOM manipulation: task success (%) and all-trial mean termination time (s). Each row evaluates a single checkpoint
+across 9 conditions × 200 trials = 1,800 trials. All primary baselines and their KRA counterparts are conditioned on current object velocity;
+KRA rows enable VPD and VI, and each backbone keeps its native asynchronous streaming. DynamicVLA rows are our fine-tuned
+checkpoints, not the published numbers.
+Interaction
+Perception
+Generalization
+Average
+Method
+CR
+DA
+LS
+VU
+SR
+MP
+VG
+MG
+DR
+Success ↑
+Time ↓
+DynamicVLA (no velocity)
+31.00
+4.00
+28.00
+15.00
+16.00
+13.00
+27.00
+31.00
+14.00
+19.89
+8.67
+DynamicVLA
+35.00
+6.00
+13.00
+26.00
+28.00
+12.00
+32.00
+54.00
+27.00
+25.89
+8.77
+KRA + DynamicVLA
+41.00
+15.00
+19.00
+29.00
+28.00
+14.00
+41.00
+62.00
+28.00
+30.78
+8.95
+SmolVLA
+2.50
+1.50
+0.00
+1.50
+1.50
+3.50
+0.00
+4.50
+1.00
+1.78
+10.59
+KRA + SmolVLA
+3.00
+8.50
+0.00
+4.50
+1.50
+3.50
+3.50
+6.00
+1.50
+3.56
+10.56
+VLASH
+7.00
+5.00
+1.00
+7.00
+4.00
+7.00
+3.00
+9.00
+1.00
+4.89
+10.00
+KRA + VLASH
+9.00
+12.00
+1.00
+9.00
+8.00
+7.00
+7.00
+10.00
+1.00
+7.11
+9.82
+π0.5
+11.00
+9.50
+3.00
+9.50
+7.50
+12.50
+7.00
+22.00
+2.50
+9.39
+9.51
+KRA + π0.5
+15.00
+30.00
+21.50
+24.00
+15.00
+19.00
+8.50
+28.00
+10.50
+19.06
+9.57
+Table 3. Real-robot CR pick-and-place completion at approximate
+ramp-exit speed v (m/s) across 240 trials (20 per object × speed
+× method cell; Avg. pools 60 trials/method/speed). Entries are
+success (%).
+Method
+v
+Orange
+Ball
+Marker
+Avg.
+DynamicVLA
+0.3
+50.00
+35.00
+25.00
+36.67
+0.5
+40.00
+25.00
+20.00
+28.33
+KRA + DynamicVLA
+0.3
+65.00
+40.00
+35.00
+46.67
+0.5
+50.00
+35.00
+25.00
+36.67
+Relation to published DynamicVLA results. The Dynam-
+icVLA rows are not the published numbers. We fine-tune
+the pretrained DynamicVLA checkpoint on our low-clutter
+training subset and test it on our low-clutter evaluation set,
+so its success (25.89%) differs from the 47.06% reported on
+unrestricted DOM [46]. We did not isolate how much of this
+gap is due to the subset, the clutter cap, the compute budget,
+or hyperparameters, so the results measure adaptation within
+our protocol. A DynamicVLA checkpoint trained on the
+same split without neural velocity input reaches 19.89%; the
+comparison is not uniform across conditions, as this control
+scores higher on LS and MP.
+4.4. Real-Robot Pick-and-Place Evaluation
+Protocol. Both policies are fine-tuned on the training parti-
+tion of 900 real demonstrations (300 per object; 700/100/100
+train/validation/test). We run twenty trials per object × speed
+× method cell, 240 trials in total, and report pick-and-place
+completion.
+Results. Table 3 and Figure 5 summarize the physical CR
+trials with causal EfficientTAM velocity tracking. At v ≈
+0.3 m/s, KRA + DynamicVLA raises pooled 60-trial success
+from 36.67% to 46.67% (+10.00 pp); at v ≈0.5 m/s, from
+28.33% to 36.67% (+8.33 pp). KRA has the higher comple-
+tion count in every object and speed cell, although individual
+20-trial cells carry substantial sampling variance. Pooling
+all six cells gives 39/120 successes for the baseline versus
+50/120 for KRA (32.50% vs. 41.67%). A two-sided Fisher
+exact test under an independent-trial approximation yields
+p = 0.18, a positive exploratory trend, not a statistically
+established gain.
+4.5. Ablation Studies
+VPD and VI. Table 4 ablates the DynamicVLA components
+under the low-clutter DOM protocol above. The raw-action
+baseline attains 25.89%. KRA with a constant-velocity pro-
+file and no VI reaches 30.17% (+4.28 pp); the constant-
+acceleration forecast (VPD) reaches 30.56% (+0.39 pp);
+and adding VI reaches 30.78% (+0.22 pp).
+Two-sided
+7
+
+
+Figure 5. Real-robot closed-loop evaluation. Task progression for the same moving object with DynamicVLA (top), which misses the
+pickup, and KRA + DynamicVLA (bottom), which compensates the forecast object displacement and completes the pick.
+Table 4. Component ablation on DynamicVLA over the nine low-
+clutter DOM conditions (1,800 trials per variant, shared neural
+velocity inputs). VPD: constant-acceleration forecast in place of
+the constant-velocity profile; VI: execution-time correction.
+KRA
+VPD
+VI
+Success (%) ↑
+×
+×
+×
+25.89
+✓
+×
+×
+30.17
+✓
+✓
+×
+30.56
+✓
+✓
+✓
+30.78
+Table 5. Velocity-source sensitivity on low-clutter DOM over 1,800
+trials per setting (success, %). All columns use DynamicVLA;
+KRA uses VPD and VI, and KRA w/o VI retains VPD alone.
+Gaussian rows add per-axis noise σv (m/s) to simulator velocity;
+the last row estimates velocity from EfficientTAM-Ti [47] RGB-D
+masks. Bold: highest success per row.
+Velocity source
+DynamicVLA
+KRA w/o VI
+KRA
+σv = 0
+25.89
+30.56
+30.78
+σv = 0.01
+25.56
+30.28
+30.67
+σv = 0.05
+25.00
+24.50
+24.61
+σv = 0.10
+24.39
+23.67
+23.78
+EfficientTAM-Ti
+26.11
+29.33
+31.00
+Fisher exact tests under an independent-trial approximation
+give p ≈0.0048, 0.83, and 0.91 for successive rows and
+p ≈0.0013 for baseline versus full KRA. Only the residual-
+training step is statistically supported; the increments from
+VPD and VI are within sampling noise, so their individual
+benefits are not established.
+Velocity source. Table 5 first adds per-axis Gaussian noise
+with standard deviation σv to the simulator velocity. At
+σv = 0.01 m/s, full KRA retains 30.67% (−0.11 pp) and ex-
+ceeds DynamicVLA by 5.11 pp. At σv = 0.05 and 0.10 m/s
+the ranking reverses: DynamicVLA reaches 25.00% and
+24.39% versus 24.61% and 23.78% for full KRA. From
+clean input to 0.10 m/s noise, KRA loses 7.00 pp and Dy-
+namicVLA 1.50 pp, so the benefit of explicit motion compen-
+sation depends on velocity quality. With velocity estimated
+causally from EfficientTAM-Ti [47] RGB-D masks in place
+of simulator velocity, KRA succeeds in 558 of 1,800 trials
+(31.00%) versus 470 (26.11%) for DynamicVLA, close to
+the clean-velocity scores, which suggests that KRA does
+not require privileged simulator velocity. KRA without VI
+reaches 528 (29.33%), so VI contributes 1.67 pp here versus
+0.22 pp with clean velocity.
+5. Limitations
+VPD forecasts object motion from observations available at
+planning time; forecast errors, contact dynamics, joint limits,
+and collisions can make the required action shift differ from
+this analytic displacement. VI measures departure from the
+planned profile, not error in the neural policy, so it can over-
+correct motion already anticipated by the residual, and its
+bounds do not establish collision avoidance or continuity
+when it restarts at chunk activation. KRA depends on veloc-
+ity quality and falls below DynamicVLA at the two larger
+noise levels. Simulation supplies privileged target velocity,
+which limits conclusions about unaided target identification.
+Tracking pauses simulation during inference, so its gains
+do not by themselves establish robustness to deployment
+latency. Results use single checkpoints and do not charac-
+terize variation across training seeds. The physical study
+covers three objects and two speed tiers, its success increase
+is exploratory, and visual-tracker latency is unreported.
+6. Conclusion
+KRA combines a planning-time velocity-profile displace-
+ment with a learned manipulation residual: one projection
+defines both the residual training targets and action restora-
+tion, and a bounded velocity innovation corrects departures
+8
+
+
+from the forecast without another policy inference. Tracking
+improves under shared velocity conditioning, including at
+held-out speeds, mean manipulation success increases across
+four VLA backbones on low-clutter DOM, and physical pick-
+and-place shows a positive exploratory trend.
+LLM Usage Statement
+The authors take full responsibility for all content of this
+paper. Anthropic Claude was the only LLM or generative AI
+tool used in this work, as follows. Writing and editing text:
+Claude assisted by editing, restructuring, and condensing
+author-written text. Related work and citations: Claude
+generated draft related-work text and citation entries, which
+the authors reviewed, edited, and approved. Code and
+implementation: Claude generated code, which the authors
+reviewed, edited, and approved.
+Experiments (design,
+execution, analysis of results): Claude assisted by refining
+author-produced analysis and checking the consistency of
+reported numbers. Figures, diagrams, and visual material:
+Claude assisted by refining author-produced figures. Data
+(synthetic data, dataset creation, annotation): no LLM or
+AI-tool use. Research ideas, hypotheses, claims, and con-
+clusions: no LLM or AI-tool use. The manuscript was not
+given to an LLM provider to obtain reviewer-style feedback.
+References
+[1] Iretiayo Akinola, Jingxi Xu, Shuran Song, and Peter K. Allen.
+Dynamic grasping with reachability and motion awareness.
+In IEEE/RSJ International Conference on Intelligent Robots
+and Systems, 2021. 2
+[2] Lars Ankile, Anthony Simeonov, Idan Shenfeld, Marcel
+Torne, and Pulkit Agrawal.
+From imitation to refine-
+ment – residual RL for precise assembly. arXiv preprint
+arXiv:2407.16677, 2024. 2
+[3] Lars Ankile, Zhenyu Jiang, Rocky Duan, Guanya Shi, Pieter
+Abbeel, and Anusha Nagabandi.
+Residual off-policy RL
+for finetuning behavior cloning policies.
+arXiv preprint
+arXiv:2509.19301, 2025. 2
+[4] Johan Bjorck, Fernando Castañeda, Nikita Cherniadev, et al.
+GR00T N1: An open foundation model for generalist hu-
+manoid robots. arXiv preprint arXiv:2503.14734, 2025. 2
+[5] Kevin Black, Noah Brown, Danny Driess, et al. π0: A vision-
+language-action flow model for general robot control, 2025.
+1, 2
+[6] Kevin Black, Manuel Galliker, and Sergey Levine. Real-
+time execution of action chunking flow policies. Advances
+in Neural Information Processing Systems, 38:33383–33407,
+2025. 1, 2
+[7] Kevin Black, Allen Z. Ren, Michael Equi, and Sergey
+Levine. Training-time action conditioning for efficient real-
+time chunking. arXiv preprint arXiv:2512.05964, 2025. 2
+[8] Anthony Brohan, Noah Brown, Justice Carbajal, et al. RT-
+1: Robotics transformer for real-world control at scale. In
+Robotics: Science and Systems, 2023. 1, 2
+[9] François Chaumette and Seth Hutchinson. Visual servo con-
+trol. I. basic approaches. IEEE Robotics & Automation Mag-
+azine, 13(4):82–90, 2006. 2
+[10] Yuhan Chen, Ke Yu, Pengfei Liu, Shuxun Wang, Yi Yang,
+and Linchao Zhu. RAVEL: Asynchronous rolling inference
+for flow-based vision-language-action models. arXiv preprint
+arXiv:2609.34170, 2026. 2
+[11] Cheng Chi, Siyuan Feng, Yilun Du, et al. Diffusion policy:
+Visuomotor policy learning via action diffusion. In Robotics:
+Science and Systems, 2023. 2
+[12] Cheng Chi, Zhenjia Xu, Chuer Pan, et al. Universal manipula-
+tion interface: In-the-wild robot teaching without in-the-wild
+robots. In Robotics: Science and Systems, 2024. 2
+[13] Perry Dong, Kuo-Han Hung, Dorsa Sadigh, and Chelsea Finn.
+Reinforcement learning for real-time vision-language-action
+policies. arXiv preprint arXiv:2609.18207, 2026. 2
+[14] Hao-Shu Fang, Chenxi Wang, Hongjie Fang, Minghao Gou,
+Jirong Liu, Hengxu Yan, Wenhai Liu, Yichen Xie, and Cewu
+Lu. AnyGrasp: Robust and efficient grasp perception in
+spatial and temporal domains. IEEE Transactions on Robotics,
+2023. 2
+[15] Cheng-Chun Hsu, Bowen Wen, Jie Xu, et al. SPOT: SE(3)
+pose trajectory diffusion for object-centric manipulation. In
+IEEE International Conference on Robotics and Automation,
+2025. 2
+[16] Tobias Johannink, Shikhar Bahl, Ashvin Nair, Jianlan Luo,
+Avinash Kumar, Matthias Loskyll, Juan Aparicio Ojea, Eu-
+gen Solowjow, and Sergey Levine. Residual reinforcement
+learning for robot control. In IEEE International Conference
+on Robotics and Automation, 2019. 2
+[17] Nikita Karaev, Ignacio Rocco, Benjamin Graham, et al. Co-
+Tracker: It is better to track together. In European Conference
+on Computer Vision, 2024. 2
+[18] Kinam Kim, Namiko Saito, Heecheol Kim, Katsushi Ikeuchi,
+Jaegul Choo, and Yasuyuki Matsushita. Object-centric resid-
+ual RL for zero-shot sim-to-real VLA enhancement, 2026.
+2
+[19] Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, et al.
+OpenVLA: An open-source vision-language-action model.
+In Conference on Robot Learning, 2024. 1, 2
+[20] Moo Jin Kim, Chelsea Finn, and Percy Liang. Fine-tuning
+vision-language-action models: Optimizing speed and suc-
+cess. In Robotics: Science and Systems, 2025. 2
+[21] Seungsu Kim, Ashwini Shukla, and Aude Billard. Catching
+objects in flight. IEEE Transactions on Robotics, 30(5):1049–
+1065, 2014. 2
+[22] Wenhao Li, Xiu Su, Yu Han, Yichao Cao, Shan You, and
+Chang Xu. DSDyn-VLA: A dual-stream dynamic manipu-
+lation framework with motion perception, future awareness,
+and realtime correction. arXiv preprint arXiv:2609.39198,
+2026. 2
+[23] Zhuoyue Li, Zhendong Han, Pankhuri Vanjani, Wenting Li,
+and Rudolf Lioutikov.
+What makes a VLA reactive? A
+study of execution strategies for dynamic manipulation. arXiv
+preprint arXiv:2611.15491, 2026. 2
+[24] Yaron Lipman, Ricky T. Q. Chen, Heli Ben-Hamu, et al.
+Flow matching for generative modeling. In International
+Conference on Learning Representations, 2023. 2, 4
+9
+
+
+[25] Jirong Liu, Ruo Zhang, Hao-Shu Fang, Minghao Gou,
+Hongjie Fang, Chenxi Wang, Sheng Xu, Hengxu Yan, and
+Cewu Lu. Target-referenced reactive grasping for dynamic
+objects. In IEEE/CVF Conference on Computer Vision and
+Pattern Recognition, pages 8824–8833, 2023. 2
+[26] Xingchao Liu, Chengyue Gong, and Qiang Liu. Flow straight
+and fast: Learning to generate and transfer data with rectified
+flow. In International Conference on Learning Representa-
+tions, 2023. 2
+[27] Yuejiang Liu, Jubayer Hamid, Annie Xie, Yoonho Lee, Max
+Du, and Chelsea Finn. Bidirectional decoding: Improving ac-
+tion chunking via guided test-time sampling. In International
+Conference on Learning Representations, 2025. 2
+[28] Yuxiang Lu, Zhe Liu, Xianzhe Fan, Zhenya Yang, Jinghua
+Hou, Junyi Li, Kaixin Ding, and Hengshuang Zhao.
+FASTER: Rethinking real-time flow VLAs. arXiv preprint
+arXiv:2603.19199, 2026. 2
+[29] Siyuan Ma, Yutian Zhang, Boshi Zhang, Qinglian Wu,
+Jiaqi Zhai, Dong Wei, and Xiaojin Huang.
+ForeTime-
+VLA: Causal future-token distillation from a world ac-
+tion model for conveyor-belt manipulation. arXiv preprint
+arXiv:2608.20735, 2026. 2
+[30] Octo Model Team, Dibya Ghosh, Homer Walke, et al. Octo:
+An open-source generalist robot policy. In Robotics: Science
+and Systems, 2024. 2
+[31] Open X-Embodiment Collaboration. Open X-Embodiment:
+Robotic learning datasets and RT-X models. In IEEE In-
+ternational Conference on Robotics and Automation, 2024.
+2
+[32] Sungjae Park and Shubham Tulsiani. πR2: Reactive real-
+time flow policies. arXiv preprint arXiv:2607.26055, 2026.
+2
+[33] Karl Pertsch, Kyle Stachowicz, Brian Ichter, et al. FAST: Ef-
+ficient action tokenization for vision-language-action models.
+arXiv preprint arXiv:2501.09747, 2025. 2
+[34] Physical Intelligence, Kevin Black, Noah Brown, et al. π0.5: a
+vision-language-action model with open-world generalization.
+arXiv preprint arXiv:2504.16054, 2025. 1, 2, 6
+[35] Nikhila Ravi, Valentin Gabeur, Yuan-Ting Hu, et al. SAM
+2: Segment anything in images and videos. arXiv preprint
+arXiv:2408.00714, 2024. 2
+[36] Kohei Sendai, Maxime Alvarez, Tatsuya Matsushima, Yutaka
+Matsuo, and Yusuke Iwasawa. Leave no observation behind:
+Real-time correction for VLA action chunks. arXiv preprint
+arXiv:2509.23224, 2025. 2
+[37] Mustafa Shukor, Dana Aubakirova, Francesco Capuano, et al.
+SmolVLA: A vision-language-action model for affordable
+and efficient robotics. arXiv preprint arXiv:2506.01844, 2025.
+1, 2, 6
+[38] Tom Silver, Kelsey Allen, Josh Tenenbaum, and Leslie Kael-
+bling. Residual policy learning, 2018. 2
+[39] Shahram Najam Syed, Arthur Jakobsson, Haoran Hao, and
+Jeffrey Ichnowski. Intercepting the future: Latent-space pre-
+dictive world model for dynamic VLA manipulation. arXiv
+preprint arXiv:2606.02486, 2026. 2
+[40] Jiaming Tang, Yufei Sun, Yilong Zhao, et al. VLASH: Real-
+time VLAs via future-state-aware asynchronous inference.
+arXiv preprint arXiv:2512.01031, 2025. 1, 2, 6
+[41] Alexander Tong, Kilian Fatras, Nikolay Malkin, et al. Im-
+proving and generalizing flow-based generative models with
+minibatch optimal transport. Transactions on Machine Learn-
+ing Research, 2024. 2, 4
+[42] Zifan Wang, Junyu Chen, Ziqing Chen, Pengwei Xie, Rui
+Chen, and Li Yi. GenH2R: Learning generalizable human-to-
+robot handover via scalable simulation, demonstration, and
+imitation. In IEEE/CVF Conference on Computer Vision and
+Pattern Recognition, pages 16362–16372, 2024. 2
+[43] Bowen Wen, Wei Yang, Jan Kautz, and Stan Birchfield. Foun-
+dationPose: Unified 6D pose estimation and tracking of novel
+objects. In IEEE/CVF Conference on Computer Vision and
+Pattern Recognition, pages 17868–17879, 2024. 2
+[44] Chuan Wen, Xingyu Lin, John Ian Reyes So, Kai Chen, Qi
+Dou, Yang Gao, and Pieter Abbeel. Any-point trajectory mod-
+eling for policy learning. In Robotics: Science and Systems,
+2024. 2
+[45] Wenli Xiao, Haotian Lin, Andy Peng, Haoru Xue, Tairan He,
+Zhengyi Luo, Yuqi Xie, Fengyuan Hu, Linxi Fan, Guanya
+Shi, and Yuke Zhu. Self-improving vision-language-action
+models with data generation via residual RL. In International
+Conference on Learning Representations, 2026. 2
+[46] Haozhe Xie, Beichen Wen, Jiarui Zheng, et al. DynamicVLA:
+A vision-language-action model for dynamic object manipu-
+lation, 2026. 1, 2, 5, 6, 7, 16
+[47] Yunyang Xiong, Chong Zhou, Xiaoyu Xiang, et al. Efficient
+track anything. arXiv preprint arXiv:2411.18933, 2024. 2, 3,
+6, 8, 13
+[48] Zijian Ye, Chengqi Wei, Wei Huang, Anlin Zheng, Chunyu
+Zou, Liangyu Wu, Zikang Zhao, Zhenjie Peng, Yushuo
+Yang, Shuman Zhao, Zhongrui Wang, and Xiaojuan Qi. D2-
+VLA: Dual-memory dual-frequency vision-language-action
+model for long dynamic manipulation.
+arXiv preprint
+arXiv:2609.34792, 2026. 2
+[49] Xiu Yuan, Tongzhou Mu, Stone Tao, Yunhao Fang, Mengke
+Zhang, and Hao Su. Policy decorator: Model-agnostic online
+refinement for large policy model. In International Confer-
+ence on Learning Representations, 2025. 2
+[50] Tony Z. Zhao, Vikash Kumar, Sergey Levine, and Chelsea
+Finn. Learning fine-grained bimanual manipulation with low-
+cost hardware. In Robotics: Science and Systems, 2023. 2,
+5
+[51] Brianna Zitkovich, Tianhe Yu, Sichun Xu, et al. RT-2: Vision-
+language-action models transfer web knowledge to robotic
+control. In Conference on Robot Learning, 2023. 1, 2
+10
+
+
+Supplementary Material
+Table S1. Notation of the main paper used in the algorithms.
+Symbol
+Meaning
+t0; τh; δj
+source-observation time; offset th −t0 of action
+h; control interval tj+1 −tj
+o; z
+observation; neural inputs of the backbone (im-
+ages, language, proprioception with standardized
+current velocity)
+A ∈RH×da
+demonstrated chunk, ah = (ph, rh, gh)
+v(t); χ; ˆaχ
+object velocity; object–surface combination; its
+fixed acceleration estimate
+V = ψ(v(t0); ˆaχ)
+forecast velocity profile (interval means ˆvj)
+F(τ); τref
+forecast displacement since t0; offset from which
+the projection is accumulated
+R; P
+rotation into the frame of the translation targets;
+selector of the translational channels
+D(V); ¯D; ∆
+displacement chunk; its training-set mean; cen-
+tered displacement
+eA; bA
+residual chunk; restored (executable) chunk
+N; µ, S
+fixed affine action normalization of the backbone
+and its statistics
+X; eX; ∆N
+N(A); N( eA); ∆⊘S
+fω; ϵ; s; K
+flow-based VLA; base noise; flow time; Euler
+steps
+e(t); ck
+velocity innovation; applied translation offset
+g; r; η
+gain (1); offset bound (0.05 m); per-step bound
+(0.005 m)
+This appendix supplements the main paper. Sec. A gives
+the complete algorithms of KRA, Sec. B its implementation
+conventions together with the measured ramp-release speed
+profiles of the physical objects, and Sec. C the derivations
+behind Sec. 3.4, including a theorem on the covariance of
+residual targets. Secs. D, E, and F give the protocols of the
+ablations, the hover-tracking study, and the manipulation
+and real-robot experiments; Sec. G states the computational
+cost, Sec. H further limitations, and Sec. I is a guide to the
+supplementary video. Figure, table, algorithm, theorem, and
+equation numbers with the prefix “S” refer to this appendix;
+all others refer to the main paper.
+A. Detailed Algorithms
+This section gives the complete procedures of KRA de-
+scribed in Sec. 3: the shared motion projection (Algo-
+rithm S1), residual fine-tuning (Algorithm S2), chunk gener-
+ation with action restoration (Algorithm S3), and execution-
+time velocity innovation (Algorithm S4). Equation numbers
+refer to the main paper, and Table S1 collects its notation.
+Throughout, satm(x) = x min(1, m/∥x∥2) is the projec-
+tion onto the Euclidean ball of radius m.
+Algorithm S1 Motion projection (shared by training and
+deployment)
+1: function PROJECT(v(t0), ˆa0, τ1:H, τref)
+2:
+for h = 1, . . . , H do
+3:
+Fh ←v(t0)τh + 1
+2 ˆa0τ 2
+h
+▷Eq. (3)
+4:
+end for
+5:
+Fref ←v(t0)τref + 1
+2 ˆa0τ 2
+ref
+6:
+for h = 1, . . . , H do
+7:
+dh ←R (Fh −Fref)
+▷Eq. (4)
+8:
+end for
+9:
+return D ←[d1, . . . , dH]⊤P
+▷Eq. (5)
+10: end function
+Projection.
+Because F(τj+1) −F(τj) = δj ˆvj for the
+interval means of Eq. (2), the zero-based convention τref =
+τ1 gives dh = R Ph−1
+j=1 δj ˆvj; setting ˆa0 = 0 gives the
+constant-velocity variant of Table 4.
+A.1. Offline preparation and residual fine-tuning
+Algorithm S2 first computes the centering reference from
+the training chunks and then fine-tunes the pretrained back-
+bone on residual chunks. The projection is applied to the
+recorded current velocity of each training chunk with the
+same acceleration estimate, offsets, and reference convention
+as at deployment; future ground-truth velocities are never
+supplied. The reference ¯D is one H × da tensor per training
+recipe and, like the raw-action normalization statistics (µ, S)
+and the velocity statistics of the neural input, is fixed after
+this step. Compared with raw-action fine-tuning, only the
+two lines that compute ∆and eA are added.
+A.2. Chunk generation and action restoration
+Algorithm S3 runs whenever the backbone plans a new
+chunk, with the same projection as in training applied to
+the live current velocity. The source time and the planned
+profile are stored with the chunk because the velocity inno-
+vation needs them later, and the backbone keeps its native
+scheduling of chunks (queueing, streaming, and replace-
+ment).
+A.3. Execution-time velocity innovation
+Algorithm S4 runs at the control rate between policy infer-
+ences. It integrates the observed velocity once into a prefix
+integral Φ, so that the innovation of Eq. (14) for any active
+chunk is a difference of two prefix values minus the forecast
+displacement.
+Anchor.
+The innovation anchor remains t0 even when
+τref > 0: VI measures the error of the source-time motion
+forecast, including the interval spent on inference, whereas
+11
+
+
+Algorithm S2 Residual fine-tuning for the objective in
+Eq. (9)
+Require: Pretrained flow-based VLA fω;
+training chunks
+{(oi, vi(t0), χi, Ai)}M
+i=1 with action offsets τ1:H; task esti-
+mates {ˆaχ}; normalization N = (µ, S)
+Offline preparation
+1: for i = 1, . . . , M do
+2:
+Di ←PROJECT(vi(t0), ˆaχi, τ1:H, τref)
+3: end for
+4: ¯D ←
+1
+M
+PM
+i=1 Di; store ¯D with the checkpoint
+Fine-tuning (repeat until convergence)
+5: Sample (o, v(t0), χ, A) from the training chunks, ϵ
+∼
+N(0, I), s ∼U[0, 1]
+6: ∆←PROJECT(v(t0), ˆaχ, τ1:H, τref) −¯D
+▷Eq. (6)
+7: eA ←A −∆; eX ←N( eA)
+▷Eq. (7)
+8: eXs ←(1 −s) ϵ + s eX
+▷Eq. (8)
+9: z ←neural inputs: o with the standardized current velocity
+v(t0) appended to the state
+10: Update ω with ∇ω
+fω( eXs, s, z) −( eX −ϵ)
+2
+F
+▷Eq. (9)
+Ensure: Fine-tuned fω; fixed ¯D, (µ, S)
+Algorithm S3 Chunk generation and action restoration
+Require: Fine-tuned fω; ¯D; N = (µ, S); task estimate ˆaχ; Euler
+steps K
+At each planning time t0:
+1: Read the observation o and the current velocity v(t0); form z
+2: ∆←PROJECT(v(t0), ˆaχ, τ1:H, τref) −¯D
+▷as in training
+3: eX0 ∼N(0, I)
+4: for k = 0, . . . , K −1 do
+▷Eq. (10)
+5:
+eX(k+1)/K ←eXk/K + 1
+K fω( eXk/K, k/K, z)
+6: end for
+7: bA ←N −1( eX1) + ∆
+▷Eq. (11)
+8: Attach to the chunk: source time t0, the planned profile
+(v(t0), ˆaχ), and the offsets τ1:H
+9: Pass bA to the backbone’s native chunk scheduler
+Ensure: Executable chunk bA with its source time and planned
+profile
+the zero-based projection leaves the motion before the first
+action to the learned residual. The planned profile and the
+observed integral must therefore use the same source anchor.
+Activation and streaming.
+The reset of c is tied to chunk
+activation, not to the completion of inference for a queued
+chunk. Under streaming, a newly generated chunk need not
+yet be active; actions skipped as stale keep their original
+timestamps, so the observed-motion integral includes the
+elapsed inference time rather than silently discarding it. The
+per-step limit η applies within an active chunk; the reset
+at a chunk boundary is a separate operation and does not
+guarantee continuity of the executed trajectory. Because the
+offset follows c∗under the rate limit, a previously applied
+offset can persist briefly after the forecast error returns to
+Algorithm S4 Execution-time velocity innovation (VI)
+Require: Gain g = 1; offset bound r = 0.05 m; per-step bound
+η = 0.005 m; rotation R
+State: prefix integral Φ of the observed velocity; applied offset
+c; active chunk bA with source time t0 and planned profile
+(v(t0), ˆa0)
+For every timestamped velocity sample (tk, v(tk)) (trape-
+zoidal rule):
+1: Φ(tk) ←Φ(tk−1) + 1
+2
+ v(tk−1) + v(tk)
+
+(tk −tk−1)
+When a chunk becomes active:
+2: c ←0; load its t0 and planned profile
+▷reset at activation
+At every control step tk ∈[th, th+1):
+3: F ←v(t0)(tk −t0) + 1
+2 ˆa0(tk −t0)2
+▷Eq. (3)
+4: e ←R
+
+Φ(tk) −Φ(t0) −F
+
+▷Eq. (14)
+5: c∗←satr(g e); c ←c + satη(c∗−c)
+▷Eq. (15)
+6: Execute ˆah with translation ˆph + c; orientation and gripper as
+generated
+▷Eq. (16)
+zero.
+B. Method Details
+This section gives the implementation conventions behind
+Sec. 3: action frames and timing, the velocity sources and
+the forecast, centering and normalization, and neural velocity
+conditioning.
+B.1. Action conventions, frames, and timing
+Action representation.
+The DOM adapters use the first
+three action channels for Cartesian translation relative to a
+common reference pose, not successive per-step increments;
+orientation and gripper channels keep the backbone’s rep-
+resentation. For VLASH, the reference can advance to the
+expected execution state, so its offsets τh include the corre-
+sponding observation-to-reference delay.
+Reference offset.
+The DynamicVLA projection is zero-
+based (τref = τ1, d1 = 0). In hover tracking the action
+labels begin at τ1 = 0.2 s, and the displacement before that
+first action stays in the learned residual. A projection that
+also removes the observation-to-action displacement would
+instead use τref = 0. The forecast itself is defined from the
+source observation onward under both conventions, which is
+why VI (Sec. A.3) is anchored at t0. The scheduled offsets
+remain attached to the chunk when asynchronous streaming
+skips stale actions.
+Frames.
+Simulator-world velocities are rotated into the
+robot base with the world-to-base rotation, and camera-frame
+measurements with the calibrated extrinsics at their measure-
+ment timestamps. After this conversion every integrated
+velocity is expressed in the robot-base frame of the transla-
+tion targets, so R = I3 in the implementation. The analytic
+12
+
+
+branch uses a constant gate of one in both training and exe-
+cution.
+B.2. Velocity sources and forecast
+Information available to the forecast.
+The forecast uses
+only the current velocity and the fixed task estimate ˆaχ;
+future ground-truth or measured velocities are never supplied
+to ψ. Using the same construction rule for training targets
+and deployment avoids a difference in available information
+between the two; it does not imply identical forecast-error
+distributions.
+Simulation.
+The current velocity of the designated target
+object is read from the simulator state, and ˆaχ is estimated
+from the dataset’s motion records for each object–surface
+combination.
+Physical robot.
+EfficientTAM [47] segments the object in
+the RGB-D stream of the calibrated scene camera. For the
+scored trials, we initialize EfficientTAM with a previously
+acquired mask of the target object in view on the ramp. Valid
+masked depth is back-projected with the camera intrinsics,
+transformed to the robot base, and processed by a times-
+tamped position–velocity filter. When the tracker loses the
+mask, we forecast the object’s position and velocity with the
+calibrated deceleration for that object and ramp height.
+Objects are released from rest on inclined ramps of differ-
+ent heights to set the nominal ramp-exit speed. To calibrate
+the forecast, we use repeated grasping runs for each object
+and ramp height. In each run, we use the interval from peak
+tracked speed to grasp and fit slopes to the three robot-base
+velocity components. The repeated runs give one fixed de-
+celeration vector per object and ramp height. KRA uses the
+same calibrated vector in its planning-time forecast.
+Ramp speed profiles.
+For these measurements, an oper-
+ator draws a box around the target in the front camera to
+prepare a saved reference for EfficientTAM. A speed sam-
+ple requires an accepted mask and valid masked depth. For
+the plot, we resample valid estimates on a 20 ms grid and
+interpolate across gaps of at most 0.10 s. Longer gaps are
+left undefined. Figure S1 illustrates the causal velocity sig-
+nal available to the policies on the robot. In both examples
+the estimated speed rises on the ramp, peaks near the exit,
+and falls as the object rolls across the table. The mean
+peak speeds are 0.47 ± 0.03 m/s for the orange (n = 8)
+and 0.33 ± 0.04 m/s for the striped ball (n = 9), reached
+0.47 ± 0.03 s and 0.51 ± 0.10 s after detected motion onset
+(mean ± 95% confidence interval half-width). These traces
+illustrate that the tracker captures the rise and subsequent
+decrease in speed online. The speeds are tracker estimates
+without an independent ground-truth reference.
+0.0
+0.5
+1.0
+1.5
+2.0
+2.5
+3.0
+3.5
+Time since release onset (s)
+0.0
+0.1
+0.2
+0.3
+0.4
+0.5
+Estimated speed (m/s)
+Orange (n = 8)
+Striped ball (n = 9)
+Figure S1. Online EfficientTAM speed estimates for two ramp
+conditions. The scene RGB-D tracker reports the magnitude of
+filtered 3D velocity for the orange in the v ≈0.5 m/s condition and
+the striped ball in the v ≈0.3 m/s condition. Runs are aligned at
+detected motion onset. Lines show means and bands show point-
+wise 95% Student-t confidence intervals for those means. Of ten
+recorded releases per object, we exclude runs whose peak speed
+or time to peak has an absolute modified z-score above 3.5 (two
+orange runs and one ball run in which tracking stopped after 0.5 s).
+Curves end once fewer than half of the retained runs have samples.
+B.3. Centering reference and normalization
+¯D is computed once from the projected displacement chunks
+of all M training chunks of a recipe, each constructed from
+the chunk’s recorded motion, task estimate, and action off-
+sets with the same projection as at deployment. All accelera-
+tion and timing contributions are included before averaging,
+and the result is one H ×da tensor shared across the recipe’s
+tasks. Because it is computed from the training chunks,
+the mean preservation ED[ eA] = ED[A] holds over those
+chunks; it is not asserted under a shifted test distribution.
+The raw-action normalization statistics (µ, S) and ¯D are
+fixed at evaluation and are not recomputed from residual
+predictions or test motion; the same stored tensors are used
+for subtraction and restoration.
+B.4. Neural velocity conditioning
+In our velocity-conditioned variants, the current object ve-
+locity enters the backbone as three additional state channels.
+We standardize it using training-set velocity statistics and
+concatenate it with proprioception before the state-input pro-
+jection. The future profile V feeds only the analytic branch.
+KRA uses the fine-tuning recipe of the corresponding back-
+bone (Sec. F) and changes the translational supervision. The
+task estimates ˆaχ are fixed calibration quantities.
+C. Analysis of Residual Coordinates
+This section derives the two statements of Sec. 3.4, the
+residual-flow correspondence (Eq. (12)) and the covariance
+13
+
+
+identity (Eq. (13)), and states their scope. The analysis
+concerns the residual generator before execution-time inno-
+vation.
+C.1. Residual-flow correspondence
+Let ζ collect the observation, current velocity, task-specific
+acceleration estimate, projection timing, frame, and center-
+ing reference, so that the normalized shift ∆N = ∆⊘S is a
+known constant given ζ, and let f be defined from a residual
+field ˜f by Eq. (12).
+Paths and regression errors.
+For shared base noise ϵ and
+flow time s ∈[0, 1], the raw and residual interpolation paths
+are
+Xs = (1 −s) ϵ + s X,
+eXs = (1 −s) ϵ + s eX,
+Xs = eXs + s∆N ,
+(S1)
+where the last line uses X = eX + ∆N . Since X −ϵ =
+eX −ϵ + ∆N ,
+f(Xs, s, ζ) −(X −ϵ)
+= ˜f( eXs, s, ζ) + ∆N −( eX −ϵ) −∆N
+= ˜f( eXs, s, ζ) −( eX −ϵ),
+(S2)
+so the two fields have identical flow-matching regression
+errors on paired paths, and hence identical losses.
+Sampling.
+Let eXs solve
+d
+ds eXs = ˜f( eXs, s, ζ) and set
+Xs = eXs + s∆N . Differentiating gives
+d
+dsXs = ˜f(Xs −
+s∆N , s, ζ)+∆N = f(Xs, s, ζ) with X0 = eX0. When the
+solutions exist and are unique, the two ODEs therefore gen-
+erate trajectories related by the same translation, and their
+endpoints satisfy X1 = eX1 + ∆N , which is the restoration
+of Eq. (11) in normalized units. The same relation holds for
+the K-step Euler discretization of Eq. (10), step by step.
+Scope.
+The network input z need not contain all of ζ:
+current velocity alone does not identify the task-specific
+acceleration estimate or the projection schedule. The corre-
+spondence then does not assert equivalence between raw and
+residual fields conditioned only on z, although restoration
+remains algebraically exact for each supplied displacement.
+Neither statement guarantees approximation accuracy, equal
+expressiveness of a fixed architecture, or an optimization or
+success gain for a finite network.
+C.2. Variation across velocities
+This subsection makes Eq. (13) precise. Fix a context κ
+that determines the observation, the task estimate ˆaχ, the
+action offsets τ1:H and τref, the frame R, and the centering
+reference ¯D; within this context the current velocity v =
+v(t0) still varies across demonstrations, because a single
+observation does not determine it. Chunks are vectorized,
+second moments are finite, and
+Σv = Cov(v | κ),
+w = (τh −τref)H
+h=1 ∈RH. (S3)
+Write A = B+D with D = D(V), so that eA = B+ ¯D, and
+let C = Cov(B, D | κ). B is the demonstrated behavior
+in the frame that moves with the forecast and may depend
+on velocity. For symmetric matrices, M ⪯N means that
+N −M is positive semidefinite.
+Theorem S1 (Covariance of residual targets). Under the
+setting above:
+(i) Identity. Cov(A | κ) −Cov( eA | κ) = Cov(D | κ) +
+C + C⊤.
+(ii) Removed variation.
+On the translational channels,
+Cov(D | κ) = ww⊤⊗RΣvR⊤, and it is zero on
+the orientation and gripper channels; hence tr Cov(D |
+κ) = ∥w∥2 tr Σv.
+(iii) Uncorrelated residual. If C = 0, then Cov( eA | κ) ⪯
+Cov(A | κ): no linear combination of target channels
+has larger variance after residualization, and the total
+variance decreases by exactly ∥w∥2 tr Σv, which is posi-
+tive whenever the velocity varies within the context and
+the horizon extends beyond τref.
+(iv) Partial following. If A = B⊥+ βD with Cov(B⊥, D |
+κ) = 0 and a scalar β, i.e., the demonstrated chunk
+follows a fraction β of the forecast displacement, then
+Cov(A | κ) −Cov( eA | κ) = (2β −1) Cov(D | κ).
+The covariance decreases in the Loewner order if β > 1
+2,
+is unchanged if β = 1
+2, and increases if β < 1
+2.
+(v) General sufficient condition. The total variance decreases
+whenever tr Cov( eA | κ) < 1
+4 tr Cov(D | κ).
+(vi) Fixed forecast. Cov( eA | κ, V) = Cov(A | κ, V).
+Proof. (i) Given κ, ¯D is constant, so Cov( eA | κ) =
+Cov(B | κ). Bilinearity of the covariance gives Cov(B +
+D | κ) = Cov(B | κ)+Cov(D | κ)+C+C⊤; subtracting
+the two expressions proves (i).
+(ii) By Eq. (3) and Eq. (4), dh = (τh −τref)Rv+ 1
+2(τ 2
+h −
+τ 2
+ref)Rˆaχ, in which only v is random given κ. Hence dh −
+E[dh | κ] = whR(v −E[v | κ]) and Cov(dh, dh′ | κ) =
+whwh′RΣvR⊤, which is the stated Kronecker form. The
+selector P in Eq. (5) places zeros in the other channels.
+Taking the trace and using R⊤R = I3 gives P
+h w2
+h tr Σv.
+(iii) With C = 0, the difference in (i) is a covariance
+matrix and therefore positive semidefinite. Its trace follows
+from (ii); ∥w∥2 > 0 when some τh̸ = τref, and tr Σv > 0
+when v is not constant given κ.
+(iv) Here B = A −D = B⊥+ (β −1)D, so C =
+(β−1) Cov(D | κ), and (i) gives (1+2(β−1)) Cov(D | κ).
+(v) Let σ2
+B = tr Cov(B | κ) = tr Cov( eA | κ) and σ2
+D =
+tr Cov(D | κ). Since tr C = E[⟨B −EB, D −ED⟩| κ],
+14
+
+
+the Cauchy–Schwarz inequality gives | tr C| ≤σBσD, so
+the trace of the difference in (i) is at least σ2
+D −2σBσD =
+σD(σD −2σB), which is positive when σ2
+B < 1
+4σ2
+D.
+(vi) D and ¯D are deterministic given (κ, V), and adding
+a constant does not change a covariance.
+Interpretation and scope.
+Item (ii) shows that the vari-
+ation KRA can remove grows with the spread of object
+velocities within a context and with the sum of squared time
+offsets, ∥w∥2. With a fixed number of actions, stretching all
+offsets by a factor multiplies this sum by the square of that
+factor. For the zero-based projection with uniform spacing
+δ, ∥w∥2 = δ2 PH
+h=1(h −1)2. Items (iii) and (iv) give the
+conditions under which this variation is actually removed:
+residualization reduces target covariance when the demon-
+strations move with the object, i.e., follow more than half of
+its forecast displacement, and can increase it when they do
+not, for example during phases in which the gripper is held
+still while the object passes. The theorem is therefore a state-
+ment about the demonstrations, not a guarantee for every
+dataset. Item (vi) shows that at a fixed forecast the spread
+is unchanged: residualization changes how the targets vary
+across velocities, not their spread at a fixed velocity, and con-
+ditioning on current velocity alone fixes the forecast only if it
+also identifies the task estimate and the projection schedule.
+All statements concern the training targets of the conditional
+flow; lower target covariance does not by itself guarantee a
+smaller prediction error of a finite network, and the theorem
+makes no claim about execution-time innovation.
+D. Ablation Protocols
+D.1. Component ablation
+In each KRA configuration of Table 4, the forecast that con-
+structs the residual training targets is the one used for restora-
+tion, so the constant-velocity row is trained and restored with
+ˆaχ = 0, and the VPD rows with the task estimates. All four
+configurations use the current-velocity neural input and Dy-
+namicVLA’s native asynchronous streaming. The three KRA
+configurations use a constant analytic gate of one. Disabling
+VI leaves the restored chunk bA unchanged and removes only
+the offset c(t).
+Significance tests.
+The Fisher exact tests of Sec. 4.5 use
+the success counts implied by the reported rates, 466, 543,
+550, and 554 of 1,800 trials. They treat trials as independent
+and do not model the pairing of scenes across configurations
+or variation across training seeds. Matched controls that add
+the displacement to a raw-action policy or use object-relative
+actions would be needed to attribute the residual gain to a
+specific mechanism.
+D.2. Velocity measurement noise
+The Gaussian rows of Table 5 perturb every velocity mea-
+surement as
+evk = vk + ϵk,
+ϵk ∼N(0, σ2
+vI3),
+(S4)
+for each measurement k. The same corrupted measurement
+feeds the neural input, the planning-time forecast, and VI
+wherever they are enabled, so the baseline and KRA are
+perturbed in the same way. Normalization statistics, the
+centering reference, simulator motion, and task scoring are
+unchanged. The Gaussian perturbations isolate random, zero-
+mean measurement error.
+EfficientTAM-Ti velocity.
+In the last row of the table,
+simulator-state velocity is replaced, for all three policies
+and wherever velocity is used, by a causal estimate from
+EfficientTAM-Ti masks in the simulated RGB-D observa-
+tions. At the first frame, the simulator supplies a ground-
+truth instance mask for each initially visible candidate object.
+EfficientTAM-Ti propagates these masks from that single
+initialization. The benchmark supplies the active target iden-
+tity throughout the rollout. When the target changes, that
+identity selects the corresponding track if the object was
+seeded in the first frame.
+The velocity estimator fits a causal slope to each 3D
+position component over the preceding 0.16 s. If a missing
+mask or invalid depth prevents a 3D position measurement,
+the estimator clears that track’s velocity history. It resumes
+estimation after observing at least three fresh valid positions.
+Whenever the active target has no valid velocity estimate, the
+policy receives 0 m/s. This fallback also applies whenever
+an object without an initial mask becomes the active target.
+E. Controlled Hover Tracking Protocol
+Task.
+The robot follows a point 10 cm above the visual
+top of a moving apple without making contact (Figure S2a).
+The four DynamicVLA variants of Table 1 cross raw versus
+residual action coordinates with the presence or absence of
+neural velocity input. Tracking LS is sustained following,
+not a multi-object manipulation sequence.
+Demonstrations and training.
+The 300 expert demonstra-
+tions combine object-velocity feedforward with Cartesian
+position–velocity feedback mapped to joint commands by
+damped inverse kinematics. Each records scene and wrist
+RGB at 25 Hz, the instruction, proprioception, and the simu-
+lator object velocity, split 80/10/10 into training, validation,
+and test episodes. All four variants share a 75-epoch recipe
+with a 20-action horizon at 0.04 s spacing, training-split nor-
+malization, and validation-based checkpoint selection.
+15
+
+
+(a) Hover-tracking task
+(b) Tracking under faster target motion
+0.0 s
+6.0 s
+Expert demonstration · 10 cm hover offset
+Moving apple
+Hover target
+DynamicVLA
+KRA + DynamicVLA
+1×
+1.5×
+2×
+Target speed multiplier
+0
+20
+40
+60
+Time within 3 cm (%)
+Figure S2. Hover tracking. (a) Expert demonstration frames with the projected apple center and the hover target 10 cm above it. (b) Coverage
+of the velocity-conditioned DynamicVLA and KRA + DynamicVLA on the ten held-out paths of the speed sweep (Sec. 4.2), replayed at 1×,
+1.5×, and 2× the reference speed.
+Evaluation.
+Physics and scoring run at 200 Hz. After a 3 s
+expert warm-up, the policy replans every 20 camera frames
+(0.8 s) with physics paused during inference. The two KRA
+variants restore the displacement across each 0.8 s window
+using simulator velocity. All four variants disable VI and
+asynchronous streaming. CR, DA, and LS run 200 matched
+trials per variant, 2,400 rollouts in total. Coverage counts the
+whole episode, including the first scored second, and a policy
+that terminates early receives no credit for the unexecuted
+remainder of its requested horizon. All trials of Table 1
+complete their requested horizons. RMSE is the mean of
+per-episode 3D position RMSE.
+Speed sweep.
+The speed sweep of Sec. 4.2 uses ten paths
+held out from training. Each of the two velocity-conditioned
+policies runs once on each path at each speed, giving 20 trials
+across both policies per speed. The paths are replayed at the
+reference speed and at 1.5× and 2× that speed. Faster replay
+increases both velocity and acceleration along the same path.
+Coverage uses the same 3 cm threshold and whole-episode
+scoring as above. Figure S2b shows coverage at each speed.
+At 2×, all trials for both policies finish. KRA + Dynam-
+icVLA has higher coverage (10.89% vs. 7.02%), and Dy-
+namicVLA has lower position RMSE (72.50 vs. 81.78 mm).
+F. Manipulation and Real-Robot Details
+F.1. Low-clutter DOM
+Benchmark construction.
+The low-clutter suite uses
+DOM [46] scenes with at most two movable task objects
+and at most five objects in total, including destination con-
+tainers and static objects. We sort the movable rigid-object
+keys by name, retain the primary object and the first named
+distractor when present, and remove the remaining movable
+objects. All destination containers are retained. This changes
+18 of the 90 scenes. The resulting suite has 44 scenes with
+one movable object and 46 with two.
+Matched trials.
+All checkpoints in Table 2 share scene
+configurations, reset seeds, initial poses and velocities, and
+a frozen schedule of 20 prompt variants per scene. The
+adaptation preserves the physics of retained objects, cam-
+era settings, forces, and episode horizons. We regenerate
+descriptions for capped placement scenes from the retained
+geometry. Long-horizon scenes keep the “entire set” instruc-
+tion and use the trimmed target list. Evaluations run in Isaac
+Sim 4.5.0 with Isaac Lab 2.2.1. The 80 placement scenes
+have a 12 s horizon and the ten long-horizon scenes have a
+20 s horizon. The 20 repeats per scene yield 200 trials per
+condition and 1,800 trials per checkpoint.
+Success criterion.
+All configured target objects must pass
+the placement test and the end effector must return within
+0.07 m of its configured goal. An object passes when its
+center lies within the padded destination footprint and its
+lowest point lies at or below the destination’s upper bound.
+The scorer checks this geometry at a single timestep, so
+a transient placement can pass even with an unsupported
+object or an unverified grasp or release. In the recorded
+rollout videos, some logged successes show the object on the
+destination rim rather than inside it. Overall success averages
+the nine equally sized conditions. Mean termination time
+includes successes, failures, and timeouts.
+Fine-tuning.
+The common 20,000-episode fine-tuning sub-
+set contains 9,000 pick, 9,000 place, and 2,000 long-horizon
+episodes. Selection is stratified by task and object speed,
+keeps duplicate groups together, and preserves the original
+held-out split. Table S2 lists the planned budgets for this
+fine-tuning stage. The fresh DynamicVLA recipe starts from
+16
+
+
+Table S2. Recorded low-clutter DOM training recipes. The batch
+size is global. Update budgets are for ten epochs on the 20,000-
+episode subset. LR denotes the configured peak learning rate.
+Backbone
+Batch
+Updates
+Peak LR
+Weight decay
+DynamicVLA
+352
+68,380
+3 × 10−5
+10−10
+SmolVLA
+64
+376,050
+10−4
+10−10
+VLASH
+32
+752,110
+5 × 10−5
+10−10
+π0.5
+32
+752,110
+2.5 × 10−5
+10−2
+the released pretrained weights. The SmolVLA, VLASH,
+and π0.5 recipes continue from earlier training checkpoints.
+The recorded recipes use AdamW with β = (0.9, 0.95),
+ϵ = 10−8, 1,000 warm-up updates and a cosine schedule.
+The adapter schedules have a floor of 2.5 × 10−6. Contin-
+uation on the 20,000-episode subset restores the optimizer
+and parent schedule, whose decay can end before the final
+training update. We monitor held-out mean squared error of
+reconstructed 20-action chunks in physical units.
+Trainable modules.
+DynamicVLA updates the vision en-
+coder, connector, language model, action expert, and state
+projection. SmolVLA updates its action expert and state
+projection with a frozen vision encoder. VLASH updates
+its vision encoder, connector, language model, action expert,
+and projections. All 3.62 billion parameters are eligible for
+updates in our VLASH configuration. The π0.5 adapter uses
+native fine-tuning with gradient checkpointing and adds no
+parameter freezes.
+Observation and action timing.
+DynamicVLA uses
+frames at offsets −2 and 0 (−80 and 0 ms). SmolVLA and
+π0.5 use current front and wrist images. These three back-
+bones use action-label offsets 0 through 19. VLASH uses
+current images and samples a delay d ∈{0, 1, 2, 3} frames
+during training, with action labels at offsets d through d+19.
+All four recipes space action labels by 40 ms (25 Hz), so the
+first and last labels of a chunk are 760 ms apart.
+F.2. Real robot
+Data.
+The 900 demonstrations comprise 300 per object,
+collected across two box positions and two entry regions and
+including stationary grasps. Both policies are fine-tuned on
+the same 700-demonstration training partition and receive
+the EfficientTAM velocity of Sec. B.2 as their neural input.
+KRA’s projection uses the fixed deceleration estimate for the
+object and ramp height of the trial.
+Trials and counts.
+In terms of counts, Table 3 corresponds
+to 10 →13 (orange), 7 →8 (ball), and 5 →7 (marker)
+successes out of 20 at v ≈0.3 m/s, and 8 →10, 5 →7,
+and 4 →5 at v ≈0.5 m/s, for DynamicVLA and KRA
++ DynamicVLA. The Fisher exact test of Sec. 4.4 treats
+these as independent trials and does not model paired initial
+conditions or heterogeneity between cells.
+G. Computational Cost
+KRA leaves the backbone’s network, parameter count, and
+number of network evaluations per chunk unchanged; its
+additions are arithmetic on quantities available at planning
+time or at the control rate. Per planned chunk, the projec-
+tion of Algorithm S1 and the restoration of Eq. (11) cost
+O(H) vector operations on the three translational channels,
+for example H = 20 in hover tracking. Per control step, VI
+updates one prefix integral and evaluates two Euclidean-ball
+projections (Algorithm S4), with no additional policy infer-
+ence. Training adds the same projection and one subtraction
+per sampled chunk, and the reference ¯D is computed once in
+a single pass over the training chunks. These counts exclude
+the velocity source. The primary simulation experiments
+read simulator state. The RGB-D condition in Table 5 and
+the real-robot experiment each use a tracker for both the
+baseline and KRA. We do not report a controlled end-to-end
+latency comparison, so no claim about deployment overhead
+is made beyond this operation count.
+H. Further Limitations
+This section adds to the limitations stated in the main paper.
+Method.
+The constant gate keeps VI active through gripper
+closing and contact, where a translation offset can disturb
+a grasp that is being established; a phase-dependent gate
+was not evaluated. The forecast uses one fixed acceleration
+estimate for a given setup, so motion that changes regime
+within a chunk, such as the transition from ramp to table
+in Figure S1, is left to VI and the learned residual. The
+residual-flow correspondence and the covariance identity
+of Sec. C hold for unrestricted fields and do not guaran-
+tee an optimization or sample-efficiency benefit for a finite
+network.
+Evaluation.
+In simulation the velocity input belongs to
+the designated target object; in the multi-object perception
+conditions (VU, SR, MP) it can therefore also help identify
+the target. The EfficientTAM-Ti study also uses the simula-
+tor’s initial masks and active target identity (Sec. D.2). The
+low-clutter protocol and the evaluated checkpoints define
+the scope of the cross-backbone results. The physical study
+tests closed-loop pick-and-place from a ramp, not the full
+set of DOM conditions, and does not report failure counts
+by phase (interception, grasp, transport, placement). The
+increments from VPD and VI are not statistically established
+under the independent-trial analysis; paired analysis over
+17
+
+
+matched scenes, repeated training runs, and direct measure-
+ments of target variation across velocities would strengthen
+the attribution of the observed improvements.
+I. Supplementary Video
+The video presents Kinematic Residual Adaptation (KRA)
+and selected closed-loop rollouts. All four baseline VLAs
+shown receive the current 3D object velocity as a neural
+input. Success and failure labels appear when the outcome
+becomes visible, or at trial end if the outcome remains am-
+biguous. The main-paper tables report aggregate results.
+Method.
+The opening animations follow a single action
+chunk through planning, training, inference, and execution
+(Sec. 3). Velocity-profile displacement (VPD) forecasts the
+object’s translation at each scheduled action. The policy
+learns a residual after subtraction of the centered displace-
+ment. At inference, KRA restores that displacement. During
+execution, velocity innovation (VI) applies a bounded trans-
+lation offset based on the difference between measured and
+forecast motion.
+Low-clutter DOM.
+The columns show DynamicVLA,
+π0.5, VLASH, and SmolVLA from left to right. Each up-
+per clip shows the velocity-conditioned baseline. The purple
++KRA label below it identifies the same backbone with KRA.
+The three scenes illustrate closed-loop reactivity (avocado
+into a yellow box), motion perception (initially faster object
+into a red box), and motion generalization (avocado into a
+red box). Each scene is shared across eight archived clips
+selected to show baseline misses and placements with KRA.
+Selected repeats and prompt wording can differ across poli-
+cies. Visible placements and misses agree with the logged
+outcomes in these examples.
+Ablation Study 1.
+Two rollouts share a KRA checkpoint,
+VPD forecast, scene, reset seed, prompt, and repeat index.
+With VPD alone, the robot misses the avocado. With VI
+enabled, it places the avocado in the red box. Table 4 gives
+the aggregate component ablation.
+Ablation Study 2 and tracker evaluation.
+At per-axis
+Gaussian noise levels of 0.05 and 0.10 m/s, each row pairs
+a baseline miss with a KRA placement from another re-
+peat of the same scene. These examples and the simulated
+EfficientTAM-Ti clips use a separate constant-velocity KRA
+evaluation with VI disabled. Both KRA columns of Table 5
+use VPD. Because the real robot estimates velocity from
+masks and depth, we also compare the tracker against simu-
+lator ground truth. A matched pair shows the lemon-and-tray
+task. The potato rollout plots the original logged velocities.
+Its cyan outline was reconstructed from a manually traced
+first-frame outline for the replay. Sec. D.2 describes the
+simulator-provided masks used during evaluation.
+Real robot and future work.
+On the ALOHA VX300
+arm, KRA places the orange. For the striped ball and marker,
+each pair shows separate releases under similar conditions.
+Table 3 gives completion rates for all objects and speeds.
+The penultimate scene shows a matched simulated trial at
+0.01 m/s Gaussian noise per axis. DynamicVLA places the
+lemon in the tray. Constant-velocity KRA grasps it but
+misses during placement. The episode motivates studying
+when to enable motion compensation. The conclusion re-
+turns to the approach diagram in Fig. 2 of the main paper.
+18

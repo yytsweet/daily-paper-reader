@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-04</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-05</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 19 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-04 19:38:44 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-05 19:03:18 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,9 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日精读7篇、速读12篇共19篇，重点聚焦FP4量化与LLM量化综述。最值得看的是CHALICE的硬件合法代码与规模优化（9.0分），以及系统梳理量化全栈的大语言模型量化综述（9.0分）。普通读者可先读综述建立量化全局观，再对照CHALICE理解FP4落地细节。</p>
+<p>今日筛选19篇机器人论文并精读7篇、速读12篇，重点聚焦通用机器人操作与VLA后训练。</p>
+<p>最值得看的是RoboMATCH的多时间尺度协调，以及SVA-WAM用子目标与视觉动作学习未来表征，速读可关注Zetta-RSR、SkilledVLA和RAPID。</p>
+<p>普通读者建议先读两篇8.0分精读，再按兴趣补看速读中的真实世界人形操作与技能融合方向。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -81,9 +83,9 @@
     <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="CHALICE: Hardware-Legal Code and Scale Optimization for FP4 Quantization">CHALICE: Hardware-Legal Code and Scale Optimization for FP4 Quantization</span></li><li><span class="dpr-home-dashboard-paper-title" title="A Survey of Large Language Model Quantization: Representation, Optimization, System, Evaluation, Application and Frontier">A Survey of Large Language Model Quantization: Representation, Optimization, System, Evaluation, Application and Frontier</span></li><li><span class="dpr-home-dashboard-paper-title" title="SageVLA-A2: Zero-Shot Instruction Following with Unified Autoregressive Reasoning">SageVLA-A2: Zero-Shot Instruction Following with Unified Autoregressive Reasoning</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="RoboMATCH: Monitoring-Augmented Task and Control Hierarchy for Adaptive Multi-Timescale Coordination in Generalist Robot Manipulation">RoboMATCH: Monitoring-Augmented Task and Control Hierarchy for Adaptive Multi-Timescale Coordination in Generalist Robot Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="SVA-WAM: Learning Future Representations for World Action Models via Subgoals and Visual-Action">SVA-WAM: Learning Future Representations for World Action Models via Subgoals and Visual-Action</span></li><li><span class="dpr-home-dashboard-paper-title" title="T4CT: Learning to Act from Test-Time Associative Memory">T4CT: Learning to Act from Test-Time Associative Memory</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">quantization <strong>4</strong></span><span class="dpr-home-dashboard-tag">vla-control <strong>3</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>7</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,9 +96,9 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Flow2Act: Learning to Act through Geometrically Grounded Motion Anticipation">Flow2Act: Learning to Act through Geometrically Grounded Motion Anticipation</span></li><li><span class="dpr-home-dashboard-paper-title" title="Pixel Code Policy: Discovering Simple Visuomotor Programs from Demonstrations">Pixel Code Policy: Discovering Simple Visuomotor Programs from Demonstrations</span></li><li><span class="dpr-home-dashboard-paper-title" title="Eq.Bot: Model-Agnostic Canonicalization for Equivariant Robotic Manipulation">Eq.Bot: Model-Agnostic Canonicalization for Equivariant Robotic Manipulation</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Zetta-RSR: Scaling VLA Post-Training with Interface-Guided Real-Sim-Real Data Collection">Zetta-RSR: Scaling VLA Post-Training with Interface-Guided Real-Sim-Real Data Collection</span></li><li><span class="dpr-home-dashboard-paper-title" title="SkilledVLA: Integrating Classical Skills into Vision-Language-Action Models">SkilledVLA: Integrating Classical Skills into Vision-Language-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="RAPID: Architecture-Agnostic Post-Training for Real-World Humanoid Manipulation">RAPID: Architecture-Agnostic Post-Training for Real-World Humanoid Manipulation</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>11</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>12</strong></span></div>
 </section>
 </div>
 

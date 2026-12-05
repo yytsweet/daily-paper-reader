@@ -1,0 +1,2930 @@
+RoboMATCH: Monitoring-Augmented Task and Control Hierarchy for
+Adaptive Multi-Timescale Coordination in Generalist Robot Manipulation
+Zihan Yang1,2,∗
+Zhangzheng Tu1,2,∗
+Weiye Hu3
+Baijun Chen1,2
+Zanxin Chen1,2
+Xiangwei Jiang1
+Xiaokang Yang1
+Yao Mu1,2,†
+1Shanghai Jiao Tong University
+2Shanghai AI Laboratory
+3Xiamen University Malaysia
+∗Equal contribution.
+†Corresponding author: muyao@sjtu.edu.cn.
+(a) Motivation: Adaptive Timescale Coordination
+(b) Our Framework: MATCH
+(c) Results on RoboDojo
+Move
+Align & grasp
+Transport
+Unexpected slip
+Place
+When should the robot decide again?
+Move
+Align & grasp
+Transport
+Place
+Fixed short
+horizon
+Fixed long
+horizon
+Adaptive
+horizon
+Wait for batch end
+Condition violated
+Model decision
+Action batch
+Interrupt long batch
+Task &
+observation
+Generalist model
+Plan
+Actions
+Conditions
+Adaptive execution
+Large / fine steps
+Local monitor
+Evaluate task conditions
+Mean task score
+Action batches
+0.338
+0.683
+GAP Direct
+MATCH
+167.1
+126.0
+GAP Direct
+MATCH
+GAP: Astra XHigh
+MATCH: Astra Low
+Fewer Model Level
+Fewer Action Batches
+Higher Scores
+Figure 1.
+Motivation and overview of MATCH. (a) Motivation. Fixed short horizons incur redundant queries, whereas fixed long
+horizons delay reactions to unexpected events (e.g., object slip). MATCH adapts decision timing to physical states—sustaining large-step
+batches (blue) in stable stages while immediately switching to fine-step recovery (orange) when conditions are violated. (b) Framework.
+A single generalist model jointly generates subtask plans, adaptive-horizon actions, and executable conditions, while a control-rate local
+monitor evaluates task states to trigger mid-batch interruption and feedback-driven replanning. (c) Results. On RoboDojo, MATCH
+outperforms GAP Direct in both task performance and decision efficiency, even with lower reasoning effort.
+Abstract
+While general-purpose large models increasingly demon-
+strate the ability to directly generate robot actions, their
+high inference latency creates a fundamental timescale
+dilemma in continuous physical execution: short execu-
+tion horizons incur prohibitive decision overhead, whereas
+fixed long horizons suffer from open-loop blindness during
+fine-grained contact or unexpected anomalies. To resolve
+this conflict, we propose MATCH (Monitoring-Augmented
+Task and Control Hierarchy), a closed-loop multi-timescale
+framework for direct end-effector control that dynamically
+adapts high-level decision frequency to low-level physical
+states. Within MATCH, a single generalist model jointly
+synthesizes reusable subtask plans, multi-granularity ac-
+tion batches, and executable task-conditioned monitor-
+ing criteria. During execution, a lightweight local mon-
+itor evaluates physical conditions at control-step reso-
+lution—sustaining long-horizon execution in stable free-
+space phases while triggering immediate mid-batch inter-
+1
+arXiv:2611.40428v1  [cs.RO]  30 Nov 2026
+
+
+ruption and feedback-driven replanning upon anomalies or
+fine-alignment needs. Evaluated across six RoboDojo ma-
+nipulation tasks, MATCH boosts the average task score
+from 0.338 to 0.683 while reducing action decision batches
+by 24.6%, outperforming direct model control even with
+lower reasoning effort. Ablations confirm that these gains
+stem from the tight closed-loop coupling of planning, adap-
+tive horizons, and runtime monitoring rather than merely
+reducing query frequency.
+1. Introduction
+In recent years, general-purpose large models have made
+significant progress in language understanding, visual per-
+ception, spatial reasoning, and tool use [1, 18]. Their ap-
+plication to robotics has also gradually extended from high-
+level task planning to low-level action generation [4, 8, 26].
+From decomposing complex tasks using language mod-
+els [12], to understanding scenes and developing opera-
+tion plans with vision-language models [8, 10], and fur-
+ther to directly generating end-effector targets or robot ac-
+tions [4, 14, 26], general-purpose large models are increas-
+ingly demonstrating the potential to control robots directly.
+These advances also introduce a new challenge: robots
+must not only generate correct actions, but also make
+decisions at appropriate timescales. In language interac-
+tion, users can wait for a model to complete its reasoning;
+in robotic tasks, however, the system must continuously re-
+spond during motion, contact, and environmental changes.
+We observe that, when GPT-6 Astra is directly used as a
+robot policy, model calls account for more than 90% of the
+total task time, severely limiting execution efficiency. To al-
+leviate this conflict, recent hierarchical robotic systems or-
+ganize semantic reasoning, action generation, and low-level
+control at different timescales [19], allowing costly high-
+level decisions to be reused across multiple control steps.
+However, dividing a system into modules operating at
+different timescales does not necessarily enable efficient
+coordination among these levels. Fixed action execution
+horizons are difficult to adapt to the needs of different task
+stages. In relatively stable stages, such as free-space mo-
+tion, frequent calls to large models cause unnecessary in-
+ference overhead. During grasp alignment, contact manipu-
+lation, or unexpected events, however, robots require more
+timely feedback and policy adjustment. Furthermore, meth-
+ods that primarily rely on subtask completion signals to trig-
+ger replanning [6] may overlook anomalies and risks arising
+during execution. Thus, the key is not only how to assign
+operating frequencies to different levels, but also how to dy-
+namically coordinate high-level decision frequency and
+low-level execution behavior according to task progress
+and actual execution states. A robot should fully reuse
+existing decisions and execute longer action batches during
+stable stages, while obtaining timely feedback and adjusting
+subsequent actions when fine-grained correction is required
+or execution anomalies occur, thereby balancing execution
+efficiency and responsiveness.
+Based on this observation,
+we propose MATCH
+(Monitoring-Augmented Task and Control Hierarchy), a
+closed-loop multi-timescale coordination framework for di-
+rect generalist end-effector control. Rather than orchestrat-
+ing separate planners or external failure detectors, MATCH
+uses a single generalist model to jointly synthesize and se-
+lectively update reusable subtask plans, operation speci-
+fications, multi-granularity action batches, and executable
+monitoring conditions. During execution, the controller dy-
+namically alternates between large-step end-effector pose
+waypoints—such as rapidly traversing free space toward a
+target—and fine-step relative increments for delicate grasp
+alignment, contact adjustment, or recovery. At every physi-
+cal control step, a lightweight local monitor evaluates task-
+conditioned physical criteria without invoking the large
+model.
+Nominal execution sustains ongoing large-step
+batches to maximize decision reuse, whereas violated cri-
+teria or missing observations trigger immediate mid-batch
+interruption, returning structured diagnostic evidence that
+lets the model adjust local granularity, revise the active op-
+eration, or replan subsequent subtasks on demand.
+This tightly coupled design resolves three structural bot-
+tlenecks in prior paradigms. First, whereas existing hier-
+archical systems rely on static or heuristic update sched-
+ules [19] that decouple decision timing from physical state,
+MATCH turns operation-specific criteria into event-driven
+scheduling signals. Second, instead of deferring verifica-
+tion until an action chunk or subtask concludes [6]—leaving
+execution blind to intra-batch perturbations—our monitor
+checks physical conditions at control-step resolution to
+halt error accumulation mid-batch. Third, unlike post-hoc
+failure analyzers [16] or external runtime watchdogs [28]
+that sit atop separate low-level policies and merely trig-
+ger binary replanning, MATCH unifies action synthesis and
+monitoring within a single generalist model—using step-
+indexed diagnostic evidence to jointly adapt action granu-
+larity (large-step vs. fine-step), horizon length, and recov-
+ery scope across local adjustments, operation revisions, and
+subtask replanning.
+Our main contributions are as follows:
+1. Closed-Loop Timescale Adaptation.
+We formulate
+an adaptive multi-timescale coordination mechanism
+that translates control-step physical verification into dy-
+namic scheduling signals for high-level model decision
+horizons.
+2. The MATCH Framework. We instantiate this mech-
+anism in a unified generalist architecture that cou-
+ples reusable subtask planning, multi-granularity con-
+trol (large-step waypoints and fine-step increments),
+2
+
+
+and executable condition monitoring to support imme-
+diate mid-batch interruption and scoped recovery.
+3. Empirical Validation and Mechanistic Analysis.
+Across six manipulation tasks on RoboDojo, MATCH
+raises the average task score from 0.338 to 0.683 while
+cutting action decision batches by 24.6% even under
+lower reasoning effort, with systematic ablations con-
+firming that these gains arise from closed-loop coordi-
+nation rather than lower query frequency alone.
+2. Related Work
+2.1. General Models and Embodied Harness for
+Robot Control
+The application of general-purpose multimodal models in
+robotics has progressed from high-level semantic task plan-
+ning toward direct low-level action generation [4, 8]. Zhang
+et al. [26] systematically evaluated GPT-6 Astra as a zero-
+shot robot policy on RoboDojo [7], demonstrating strong
+generalization across manipulation tasks without robot-
+specific fine-tuning, while revealing persistent bottlenecks
+in fine-grained manipulation, dynamic control, and complex
+bimanual coordination. To bridge this gap, Astranomy [25]
+compared direct action generation, agentic harnesses, and
+model-supervised low-level policies, highlighting the sen-
+sitivity of manipulation performance to action representa-
+tions, execution horizons, and historical context. Subse-
+quent studies further translate model reasoning into exe-
+cutable behaviors via structured tools, spatial grounding,
+and execution feedback [20, 24, 27].
+Nevertheless, when a general-purpose model directly
+serves as the action generator, its high inference latency
+makes static execution horizons unsustainable—demanding
+principled mechanisms to govern when the model should be
+queried and how long each decision should persist.
+2.2. Multi-Timescale Architectures for Robot Con-
+trol
+To reconcile costly semantic reasoning with continu-
+ous physical control, hierarchical robotic systems typi-
+cally decouple decisions across modules operating at fixed
+timescales [2, 5, 19, 22]. Hi Robot separates high-level in-
+struction reasoning from low-level vision-language-action
+(VLA) execution [19], while GR00T N1 pairs a vision-
+language module with a fast diffusion transformer for mo-
+tor control [2]. Similarly, UniFS updates hierarchical rep-
+resentations at progressively slower frequencies to reuse se-
+mantic context [22], and the π series [3, 13] steers high-
+frequency action policies with high-level semantic goals.
+However, these architectures presuppose a dedicated,
+domain-trained low-level policy running continuously at
+fixed frequencies. In contrast, when a general-purpose large
+model directly outputs robot actions without a learned low-
+level policy, decision timing cannot be statically partitioned;
+instead, the execution horizon itself must dynamically adapt
+to stage-specific control demands.
+2.3. Execution Monitoring and Adaptive Replan-
+ning
+Execution feedback is essential for coordinating high-level
+reasoning with physical control [11].
+Early diagnostic
+frameworks like REFLECT [16] summarize multimodal
+histories to explain failures post hoc, whereas online su-
+pervisors intervene during rollouts. For instance, FastHar-
+ness [15] modulates GPT-6 Astra’s audit frequency on a
+low-level VLA using prior experience, while Chen et al. [6]
+use a lightweight visual monitor to verify subtask progress
+at chunk boundaries. Other methods enforce continuous
+runtime checks:
+Code-as-Monitor [28] compiles VLM-
+generated constraints to detect anomalies and trigger re-
+planning for an independent policy, while Auriga [23] em-
+beds generic pose-deviation checks into synthesized control
+scripts via code-as-policy.
+Positioning of MATCH. Existing feedback mecha-
+nisms address distinct aspects of closed-loop execution
+without jointly coordinating direct generalist control and
+step-level physical monitoring.
+Post-hoc analyzers like
+REFLECT [16] enable retrospective correction, while
+FastHarness [15] and Chen et al. [6] supervise separate
+VLA policies at chunk boundaries rather than interrupt-
+ing ongoing chunks.
+Runtime monitors like Code-as-
+Monitor [28] verify constraints around existing policies
+without jointly adapting the horizon of direct general-
+ist actions.
+Meanwhile, Auriga [23] supports execution-
+time verification and recovery via trajectory previews and
+movement-level tolerance checks, but relies on an execution
+harness with tool calls or synthesized programs rather than
+variable-horizon direct control. In contrast, MATCH inte-
+grates subtask planning, variable-horizon direct control, and
+executable task-conditioned monitoring within one gener-
+alist model, using step-level physical feedback to interrupt
+action batches and trigger scoped recovery.
+3. Method
+3.1. Overview and Problem Formulation
+Given a natural-language task instruction L and robot obser-
+vation ot, MATCH coordinates model decisions and phys-
+ical execution through monitored action batches. A sin-
+gle general-purpose model πθ generates task plans, oper-
+ation specifications, actions, and monitoring specifications.
+A local controller executes end-effector (EEF) commands,
+while a local monitor evaluates the active monitoring con-
+ditions at each physical control step. We distinguish the
+control step t, the action decision index k, and the decision
+time tk, measured in control steps.
+3
+
+
+1
+Planning Layer (Joint Planning by a General Model)
+2
+Execution Layer
+3
+Monitoring Layer
+(Executable Monitoring, Specified by the Model)
+“ Place all the objects into the box 
+with their front sides facing left. ”
+Observation
+GPT-6 Astra
+Task Plan Π
+k
+{ “subtask”: “place white sneaker”,
+“operation”: “Right arm: transfer, lower and release ” }
+Adaptive Action
+Ak
+{ “eef pose”: “(x, y, z, roll, pitch, yaw)
+, “mode”: “large-step” }
+Monitor Mk
+{ “condition”: n("obj.translation_n") > 0.015,……}
+Subtask
+Place white sneaker
+Operation
+Right arm: transfer……
+Mode
+Large-step
+Plan Reuse
+Reuse subtask plan
+Reuse operation
+Goal: place in box
+EEF trajectory
+(Large-step）
+Current: place sneaker
+Large-step
+( zk = Large )
+Multi-start
+IK
+Joint-space
+Path Planning
+Execute
+Fine-step
+( zk = Fine)
+Local EEF
+Increment
+Short-horizon
+Control (≤ 10 steps)
+Interrupt (if a condition is violated)
+Executable Conditions Mk
+1
+if n("obj.translation_n") > 0.015:
+2
+return { "event": "interrupt",
+3
+"reason": "object_slip" }
+4
+if n("gripper_width") > 0.04:
+5
+return { "event": "success",
+6
+"reason": "object_released" }
+Measurements (per control step)
+Object mask
+(SAM3)
+Depth
+Robot state
+Batch Feedback & Next Decision
+Batch Feedback
+ot K+1 (new observations)
+Hk (actual steps)
+(termination
+reason & evidence)
+Next Decision
+Adjust Motion
+Revise Operation
+Replan Subtask
+r K,E k
+Figure 2. Architecture of MATCH. (1) Planning Layer: A single generalist model jointly generates reusable subtask plans, operation
+specifications, adaptive-horizon actions, and executable monitoring conditions. (2) Execution Layer: The local controller executes multi-
+step waypoints (large-step) for extended motion or short-horizon increments (fine-step) for precision alignment. (3) Monitoring Layer:
+Evaluating task conditions at every control step, the local monitor triggers mid-batch interruption upon violations and feeds structured
+evidence back to guide motion adjustment, operation revision, or subtask replanning.
+The context available at the k-th decision is
+Sk =
+
+Π(k), ik, Ok, Mk, hk
+
+,
+(1)
+where Π(k) is the task plan, ik indexes the active sub-
+task, Ok specifies the current operation, Mk is the mon-
+itoring specification, and hk contains historical execution
+feedback.
+MATCH operates at three timescales: task-level con-
+text persists across batches, actions are generated at batch
+boundaries, and monitoring conditions are evaluated at
+control-step resolution. The next decision time depends on
+both the proposed execution horizon and the observed exe-
+cution state. Algorithm 1 summarizes this closed-loop ex-
+ecution and selective update process. Its INITIALIZE and
+COORDINATE routines use the same model πθ: the former
+constructs the initial context and action, whereas the latter
+processes feedback to return either task termination or an
+updated context and next action.
+3.2. Task-Level Planning and Operation Specifica-
+tion
+The model decomposes the task into ordered subtasks. The
+active subtask in Π(k) is represented as
+Π(k)
+ik = (gk, σk, ck),
+(2)
+where gk denotes the subtask goal, σk the operation strat-
+egy, and ck the high-level execution precautions.
+The
+current operation Ok specifies the manipulated object, se-
+lected arm, approach direction, and grasping or movement
+method. While the plan establishes what to achieve and in
+what order, the operation specifies the physical interaction
+used to advance that plan, and ck is subsequently grounded
+into executable monitoring specifications Mk for the active
+operation.
+This task-level context is distinct from the geometric
+commands in an action batch. For example, a placement
+subtask defines the object and destination, its operation
+specifies the arm and transport strategy, while EEF way-
+points are generated from observed states. Several batches
+can therefore pursue the same goal using different geomet-
+ric commands.
+At initialization or replanning, the model jointly gener-
+ates the relevant plan, operation specification, monitoring
+specification, and first action batch.
+Subsequent batches
+reuse the applicable task-level context, with revisions han-
+dled by the feedback-driven coordination step. Retaining
+unaffected components and emitting only selective updates
+alongside each batch avoids regenerating full specifications,
+keeping per-call output token overhead low.
+4
+
+
+3.3. Adaptive Action Generation and Execution
+Within a single model invocation (INITIALIZE or COORDI-
+NATE), conditioned on the active subtask selected from Sk
+and its associated operation, monitoring specification, and
+feedback history, the model emits any selective context up-
+dates jointly with the action batch:
+Ak = (Wk, zk, Hk)
+= πθ
+ L, otk, Π(k)
+ik , Ok, Mk, hk
+
+,
+(3)
+where Wk contains motion and gripper commands, zk ∈
+{Large, Fine} selects the execution mode, and Hk ∈Z>0
+bounds the number of control steps. Here, Π(k)
+ik selects the
+active subtask from Equation 1; the full plan remains avail-
+able to COORDINATE for task progression.
+The modes differ in both action representation and exe-
+cution horizon. In large-step mode, Wk contains EEF pose
+waypoints followed by the local controller over multiple
+steps, supporting extended execution during free-space mo-
+tion or stable transport. In fine-step mode, Wk contains rela-
+tive EEF displacements, supporting fine-grained corrections
+during grasp alignment, contact adjustment, or recovery.
+The mode determines how motion is represented, whereas
+the horizon limits how long the commands may be executed
+before another model decision.
+The model selects both the mode and horizon accord-
+ing to the current operation and execution feedback. Large-
+step horizons are limited by the remaining task and subtask
+budgets. Fine-step batches execute at most 10 control steps
+(Hk ≤10) and obey the applicable recovery requirements.
+In either mode, the proposed horizon is an upper bound, not
+a commitment to reach the commanded endpoint. Subse-
+quent actions are conditioned on the state actually reached;
+the mid-batch early-interruption mechanism is defined be-
+low.
+3.4. Task-Conditioned Monitoring and Adaptive In-
+tervention
+For the current operation, the model generates a moni-
+toring specification Mk identifying the measured objects,
+anomaly criteria, and triggering reasons. The monitoring
+conditions are restricted Python Boolean expressions over
+current, reference, and historical values of registered mea-
+surements. The system validates these expressions and their
+measurement references before use. Perception and robot-
+state interfaces supply the measurement values, and the
+monitor evaluates the conditions locally at each control step
+without invoking the general-purpose model.
+For example, during transport, potential object slippage
+can be detected using the condition ∆dog > δslip. Here,
+∆dog denotes the change in object position relative to the
+gripper from its registered reference, and δslip is the corre-
+sponding threshold. This condition should be revised be-
+Algorithm 1 MATCH: Monitored Execution and Selective
+Updates
+Require: Task instruction L, initial observation o0
+1: k ←0,
+t0 ←0
+2: (S0, A0) ←INITIALIZE(L, o0)
+3: while true do
+4:
+(Wk, zk, Hk) ←Ak
+5:
+Ek ←[ ],
+rk ←horizon
+6:
+for s = 1, . . . , Hk do
+7:
+otk+s ←CONTROLLERSTEP(Wk, zk)
+8:
+(m, e) ←EVALUATE(Mk, otk+s)
+9:
+Ek ←APPEND(Ek, (s, m, e))
+10:
+if zk = Large ∧m̸ = normal then
+11:
+rk ←m
+12:
+break
+▷Monitor intervention
+13:
+else if EXECUTIONSTOP then
+14:
+rk ←execution stop
+15:
+break
+16:
+end if
+17:
+end for
+18:
+ˆHk ←s,
+tk+1 ←tk + ˆHk
+19:
+fk ←( ˆHk, rk, Ek)
+20:
+(d, Sk+1, Ak+1) ←
+COORDINATE(L, otk+1, Sk, fk)
+21:
+if d = terminate then
+22:
+break
+23:
+end if
+24:
+k ←k + 1
+25: end while
+fore intentional release, when relative object motion is ex-
+pected. Monitoring specifications and reference states are
+reused while their measurement definitions and operational
+meaning remain applicable; revised specifications are reval-
+idated before use. Reusing a specification also preserves its
+reference state, rather than resetting the comparison base-
+line at every action decision.
+At each step, the monitor returns a status m and evi-
+dence e. The status is normal when no violation is de-
+tected, triggered when an interruption criterion is satis-
+fied, or unavailable when a required measurement cannot
+be obtained. For the transport example, evidence can in-
+clude the measured displacement and triggering threshold;
+an unavailable outcome instead identifies a missing mea-
+surement. Missing measurements are therefore not treated
+as evidence of normal execution. In large-step mode, ei-
+ther non-normal outcome interrupts the remaining actions
+and returns its interruption reason and measurement evi-
+dence. Triggered conditions activate the applicable recov-
+ery requirements. For unavailable measurements, the re-
+covery rule calls for fine-step execution until the required
+measurements are restored. In fine-step mode, monitoring
+outcomes are recorded and returned at the batch boundary
+without directly interrupting the current batch.
+5
+
+
+For an executable batch, let ¯Hk ∈{1, . . . , Hk} denote
+the uninterrupted execution length—that is, the number of
+steps before reaching Hk or satisfying EXECUTIONSTOP
+in the absence of task-monitoring interruption. In Algo-
+rithm 1, EXECUTIONSTOP covers target attainment, bud-
+get exhaustion, or a local-controller stop, and the label
+execution stop groups these three outcomes to distinguish
+them from monitoring intervention and horizon completion.
+Let τk be the first local step with a non-normal monitoring
+outcome, with τk = ∞if none is observed. The actual
+execution length ˆHk and next decision time tk+1 satisfy
+ˆHk =
+(
+min{ ¯Hk, τk},
+zk = Large,
+¯Hk,
+zk = Fine,
+tk+1 = tk + ˆHk.
+(4)
+This asymmetric interruption rule is intentional: because
+fine-step batches already have short horizons (Hk ≤10)
+and operate during grasp alignment, contact adjustment, or
+recovery where transient physical fluctuations are common,
+completing the batch yields a full step-indexed trace Ek that
+helps distinguish momentary contact noise from persistent
+failure without triggering excessive model queries.
+3.5. Feedback-Driven Coordination and Task Pro-
+gression
+At each batch boundary, MATCH returns the reached obser-
+vation otk+1 and feedback fk = ( ˆHk, rk, Ek), comprising
+the actual execution length, batch termination reason, and
+monitoring evidence. The ordered sequence Ek contains
+step-indexed records (s, m, e), preserving the timing and re-
+currence of monitoring outcomes. COORDINATE uses this
+feedback together with Sk to determine the next update and
+incorporate the execution evidence into the history hk+1.
+Updates have three scopes:
+correcting motion com-
+mands, modes, or horizons; revising the current operation
+and its monitoring specification; or replanning affected sub-
+tasks when their strategy, goals, or ordering are no longer
+applicable.
+Aside from mandatory safety overrides such
+as restoring unavailable measurements, the model selects
+the recovery scope from observations and execution history
+rather than a fixed mapping from monitoring events to re-
+planning actions, while retaining unaffected task-level con-
+text.
+Subtask completion is determined by the model, not au-
+tomatically by a monitoring event or batch interruption.
+When switching subtasks, it records completion, failure, or
+deferral together with supporting evidence, then issues the
+next subtask context and first action batch. If COORDINATE
+returns task termination, no subsequent action is executed.
+4. Experiments
+4.1. Experimental Setup and Research Questions
+We evaluate MATCH across six manipulation task cate-
+gories on the RoboDojo simulation benchmark [7] (Fig-
+ure 3): Classify Objects By Language, Build Tower, Imi-
+tate Sorting Sequence, Arrange Largest Number, Put Bot-
+tles Into Dustbin, and Pack Objects Into Box. Following
+standard evaluation protocols, each task is tested across five
+distinct layouts under Seed 0.
+Since generalist model inference dominates overall la-
+tency in physical robot control, we evaluate system effi-
+ciency by isolating algorithmic decision frequency from
+confounding infrastructure factors such as network fluctu-
+ation and server load. Specifically, we adopt two primary
+metrics: task score (Score) and action decision batches
+(Action Batches). Score denotes the environment-returned
+task completion score in [0, 1], where higher values indi-
+cate superior manipulation performance. Action Batches
+measures the average number of high-level model queries
+per episode. Because local condition monitoring operates
+at control-step frequency with negligible overhead relative
+to generalist model inference, fewer action batches directly
+translate to lower model interaction cost and higher decision
+efficiency.
+Our evaluation investigates two core research questions:
+• RQ1 (Effectiveness & Efficiency): Can closed-loop
+multi-timescale coordination simultaneously improve
+task completion performance and reduce high-level
+model decision frequency?
+• RQ2 (Mechanism Attribution):
+Do performance
+gains stem from the closed-loop synergy of adaptive
+horizons, task planning, and runtime monitoring, rather
+than merely lowering decision frequency?
+4.2. RQ1: Main Results
+We benchmark MATCH against baselines spanning two
+execution paradigms on RoboDojo.
+Our primary direct-
+control baseline is GPT-as-Policy (GAP Direct) [21],
+which directly generates robot actions from a generalist
+model using XHigh reasoning effort.
+To contextualize
+overall task difficulty, we also include two tool-augmented
+reference methods: PhysicalRSI [17], which pairs a VLA
+model with discrete manipulation tools under XHigh rea-
+soning effort, and RoboDawn [9], which leverages discrete
+tools alongside a single expert demonstration under High
+reasoning effort.
+Notably, MATCH operates purely in a
+zero-shot, demonstration-free setting using only Low rea-
+soning effort.
+Task Performance.
+As shown in Table 1, MATCH
+achieves an overall mean score of 0.683, outperforming
+both the direct-control baseline GAP Direct (0.338) and
+the demonstration-assisted reference RoboDawn (0.618).
+6
+
+
+Table 1. Task performance comparison on RoboDojo. Score denotes the average task completion score in [0, 1] across five layouts per
+task; bold indicates the best result. Methods are grouped into tool/demonstration-assisted references and direct generalist policy control.
+Tool / Demo-Assisted References
+Direct Generalist Control
+Task
+PhysicalRSI
+(XHigh)
+RoboDawn
+(High, 1-Demo)
+GAP Direct
+(XHigh, Zero-Shot)
+MATCH
+(Low, Zero-Shot)
+Classify Objects By Language
+0.10
+0.44
+0.48
+0.68
+Build Tower
+0.25
+0.54
+0.12
+0.36
+Imitate Sorting Sequence
+0.00
+0.66
+0.00
+0.83
+Arrange Largest Number
+0.32
+1.00
+0.57
+1.00
+Put Bottles Into Dustbin
+0.46
+0.88
+0.36
+0.73
+Pack Objects Into Box
+0.14
+0.19
+0.50
+0.50
+Overall (Mean)
+0.212
+0.618
+0.338
+0.683
+(a) Classify Objects By Language
+(b) Build Tower
+(c) Imitate Sorting Sequence
+(d) Arrange Largest Number
+(e) Put Bottles Into Dustbin
+(f) Pack Objects Into Box
+Figure 3. Overview of the six RoboDojo manipulation tasks.
+Evaluated on a dual-arm tabletop platform, these tasks cover
+all five official RoboDojo capability categories: Generalization,
+Memory, Precision, Long-Horizon, and Open.
+Compared with GAP Direct, MATCH boosts the average
+score by 34.5 percentage points while lowering model
+reasoning effort from XHigh to Low.
+Furthermore, de-
+spite requiring neither task-specific demonstrations nor
+pre-defined discrete manipulation skills, MATCH matches
+or surpasses RoboDawn on four of the six task cate-
+gories—including a notable margin on Pack Objects Into
+Box (0.50 vs. 0.19)—and attains the highest overall score.
+This confirms that principled closed-loop coordination be-
+tween high-level reasoning and low-level physical execu-
+tion outweighs brute-force inference scaling.
+Action Decision Efficiency.
+To assess interaction effi-
+ciency within the direct-control paradigm, Table 2 com-
+pares the average action decision batches between MATCH
+and GAP Direct. MATCH reduces model queries across
+five of the six task categories—achieving up to a 62.2% re-
+duction on Arrange Largest Number and 48.3% on Put Bot-
+tles Into Dustbin—and lowers the overall mean from 167.1
+to 126.0 batches (−24.6%).
+In Imitate Sorting Sequence, GAP Direct terminates pre-
+maturely due to unrecovered early execution failures (scor-
+ing 0.00 across 44.0 batches), resulting in an artificially
+low batch count. By contrast, MATCH detects and recov-
+ers from intermediate anomalies via local monitoring, sus-
+taining long-horizon multi-stage execution to achieve a 0.83
+task score across 140.8 batches.
+Table 2. Action decision efficiency comparison under direct
+generalist control. Batches (↓) denotes the average number of
+model queries per episode.
+Task
+GAP Direct
+(XHigh) ↓
+MATCH
+(Low) ↓
+Relative
+Change
+Classify Objects By Language
+182.8
+155.0
+−15.2%
+Build Tower
+210.2
+146.0
+−30.5%
+Imitate Sorting Sequence
+44.0†
+140.8
++220.0%
+Arrange Largest Number
+190.6
+72.0
+−62.2%
+Put Bottles Into Dustbin
+136.2
+70.4
+−48.3%
+Pack Objects Into Box
+238.8
+171.8
+−28.1%
+Overall (Mean)
+167.1
+126.0
+−24.6%
+†Premature termination due to early failure (0.00 score).
+7
+
+
+Table 3. Component ablation across two representative manipulation regimes. All variants are evaluated with GPT-6 Astra (Low)
+across five layouts per task. Bold indicates the best task score.
+Put Bottles Into Dustbin
+Build Tower
+Mean
+Variant
+Score ↑
+Batches ↓
+Score ↑
+Batches ↓
+Score ↑
+Batches ↓
+GAP (Fixed Step = 10)
+0.34
+69.6
+0.08
+126.2
+0.210
+97.9
+MATCH (Without Planning)
+0.46
+86.6
+0.08
+138.8
+0.270
+112.7
+MATCH (Without Monitoring)
+0.61
+62.0
+0.22
+110.4
+0.415
+86.2
+MATCH (Full)
+0.73
+70.4
+0.36
+146.0
+0.545
+108.2
+4.3. RQ2: Ablation and Multi-Timescale Dynamics
+We conduct ablations across two physical interaction
+regimes: Put Bottles Into Dustbin, pairing extended free-
+space transport with slip-prone grasping, and Build Tower,
+requiring high-precision sequential alignment where place-
+ment errors compound across layers. All variants use GPT-6
+Astra (Low) to eliminate reasoning-effort variance:
+• GAP (Fixed Step = 10): Doubles GAP Direct’s fixed
+decision interval from 5 to 10 steps, testing static hori-
+zon extension alone.
+• MATCH (Without Planning): Retains adaptive hori-
+zons and local monitoring but removes subtask decom-
+position and operation specifications.
+• MATCH (Without Monitoring): Retains task plan-
+ning and multi-granularity action generation but dis-
+ables mid-batch monitoring interruptions.
+• MATCH (Full): The closed-loop framework integrat-
+ing all three mechanisms.
+Adaptive Horizons and Task Planning vs. Fixed Deci-
+sion Intervals. Comparing fixed-horizon baselines against
+MATCH variants exposes an efficiency–precision dilemma
+under static intervals. With a short fixed step (GAP Direct,
+step = 5), frequent re-querying during free-space transit in-
+curs overhead (136.2 batches on Put Bottles Into Dustbin
+and 210.2 on Build Tower), while decisions lacking hier-
+archical constraints or multi-granularity actions yield low
+scores (0.36 and 0.12). Conversely, doubling the chunk in
+GAP (Fixed Step = 10) matches MATCH’s query budget
+on Put Bottles Into Dustbin (69.6 vs. 70.4 batches), yet a 10-
+step horizon induces intra-batch open-loop blindness dur-
+ing alignment and placement—preventing step shortening
+or mid-batch braking, stalling the score at 0.34 and collaps-
+ing Build Tower to 0.08.
+By contrast, coupling reusable planning with variable-
+horizon multi-granularity actions resolves this trade-off,
+with both proving essential. Removing planning (MATCH
+(Without Planning)) removes persistent cross-batch con-
+text; even with adaptive horizons and monitoring, repeated
+goal re-inference inflates decision batches (86.6 on Put Bot-
+tles Into Dustbin, +23.0% over Full, and 138.8 on Build
+Tower) while capping scores at 0.46 and 0.08. Conversely,
+retaining reusable plans alongside multi-granularity synthe-
+sis (MATCH (Without Monitoring)) lets the controller
+assign large-step pose waypoints to free-space transit and
+fine-step increments to contact alignment—lifting Put Bot-
+tles Into Dustbin to 0.61 (62.0 batches) and boosting Build
+Tower from 0.08 to 0.22 (110.4 batches) without runtime
+interruptions, unlocking multi-layer stacking.
+Multi-Granularity Mode Switching and Mid-Batch
+Horizon Truncation. Layering physical monitoring atop
+variable-horizon planning elevates batch-level adaptability
+into control-step closed-loop execution. On Put Bottles Into
+Dustbin, mid-batch monitoring catches slip-prone failures
+early, raising the score from 0.61 to 0.73 (70.4 batches). On
+contact-sensitive Build Tower, MATCH (Full) adds a +0.14
+gain (+63.6% relative improvement) over MATCH (With-
+out Monitoring) to reach 0.36 (4.5× the static-chunk base-
+line): during upper-layer stacking, chunk-boundary gran-
+ularity alone cannot absorb sudden contact perturbations,
+whereas control-step monitoring halts misaligned motions
+mid-batch before toppling lower blocks—with the extra
+queries (146.0 vs. 110.4 batches) reflecting productive re-
+covery into higher layers while still cutting queries by
+30.5% below GAP Direct (210.2 batches).
+Execution logs across five MATCH (Full) episodes on
+Put Bottles Into Dustbin (352 batches) quantify how moni-
+toring drives multi-granularity scheduling. The model al-
+locates 44.0% (155) of batches to large-step pose way-
+points for rapid free-space traversal and 56.0% (197) to
+fine-step relative increments (Hk ≤10) for precision align-
+ment. Crucially, 41 of the 155 large-step batches (26.5%)
+are truncated early mid-batch ( ˆHk < Hk) upon monitor-
+ing triggers, prompting immediate switches to fine-step re-
+covery in 28 cases (68.3%) and revised large-step resump-
+tion in 13 cases (31.7%). These statistics confirm runtime
+monitoring acts as an active closed-loop scheduler govern-
+ing multi-granularity adaptation rather than a passive failure
+alarm.
+8
+
+
+5. Conclusion
+We propose MATCH, an adaptive multi-timescale frame-
+work for generalist robot manipulation. Combining task
+planning, multi-granularity execution, and task-conditioned
+monitoring, MATCH coordinates high-level reasoning with
+low-level control, reusing decisions in stable stages while
+adapting to fine contact or anomalies for balanced perfor-
+mance and efficiency.
+On RoboDojo, MATCH improves the average task score
+by 34.5 percentage points and reduces action batches by
+24.6% over fixed-frequency direct control. Ablations fur-
+ther validate the synergy of planning and monitoring.
+While evaluated on the RoboDojo simulation bench-
+mark, extending MATCH to physical robots remains future
+work to validate our multi-timescale framework under real-
+world dynamics and real-time operational constraints.
+LLM Usage Statement
+During the preparation of this work, large language mod-
+els (LLMs), including OpenAI’s GPT models, and gener-
+ative AI tools were used strictly in an assistive capacity
+for: (1) coding assistance, debugging, and experimental
+script refactoring; (2) manuscript writing support, includ-
+ing language polishing, grammar checking, and clarity im-
+provement; (3) LATEX formatting and table/algorithm type-
+setting; and (4) drafting and refining illustrative figures and
+diagrams. All core research ideas, framework designs, ex-
+perimental evaluations, data analyses, and scientific claims
+were conceived, verified, and authored by the human au-
+thors, who take full responsibility for the content of this pa-
+per.
+References
+[1] Jin-Ze Bai, Shuai Bai, Yun-Fei Chu, Zeyu Cui, Kai Dang,
+Xiaodong Deng, Fan Yang, Wenhang Ge, Yu Han, Fei
+Huang, Binyuan Hui, Luo Ji, Mei Li, Jun-Yang Lin, Run-
+Ji Lin, Dayiheng Liu, Gao Liu, Chengqiang Lu, K. Lu,
+Jian-Xin Ma, Rui Men, Xingzhang Ren, Xuancheng Ren,
+Chuan-Qi Tan, Si-Nan Tan, Jian-Hong Tu, Peng Wang, Shi-
+jie Wang, Wei Wang, Shengguang Wu, Benfeng Xu, Jin Xu,
+An Yang, Hao Yang, Jian Yang, Jian Yang, Shu-Sheng Yang,
+Yang Yao, Bo-Wen Yu, Yu Bowen, Hongyi Yuan, Zheng
+Yuan, Jian-Wei Zhang, Xing-Xuan Zhang, Yi-Chang Zhang,
+Zhen-Ru Zhang, Chang Zhou, Jing-Ren Zhou, Xiao-Huan
+Zhou, and Tianhang Zhu. Qwen technical report. ArXiv,
+abs/2309.16609, 2023. 2
+[2] Johan Bjorck, Fernando Casta˜neda, Nikita Cherniadev,
+Xing-Ye Da, Runyu Ding, Linxi Jim Fan, Yu Fang, Dieter
+Fox, Feng-Yuan Hu, Spencer Huang, Joel Jang, Zhenyuan
+Jiang, Jan Kautz, Kaushil Kundalia, Lawrence Lao, Zhi-Qi
+Li, Zongyu Lin, Kevin Lin, Gui-Lin Liu, Edith Llontop, Loic
+Magne, Ajay Mandlekar, Avnish Narayan, Soroush Nasiri-
+any, Scott Reed, You Tan, Guanzhi Wang, Zu Wang, Jing
+Wang, Qi Wang, Jiannan Xiang, Yuqi Xie, Yin-Zhen Xu,
+Zhen-Teng Xu, Seonghyeon Ye, Zhi-Ding Yu, Ao Zhang,
+Hao Zhang, Yi-Zhou Zhao, Rui-Jie Zheng, and Yu-Ke Zhu.
+Gr00t n1: An open foundation model for generalist hu-
+manoid robots. ArXiv, abs/2503.14734, 2025. 3
+[3] Kevin Black, Noah Brown, Danny Driess, Adnan Esmail,
+Michael Robert Equi, Chelsea Finn, Niccolo Fusai, Lachy
+Groom, Karol Hausman, Brian Ichter, Szymon Jakubczak,
+Tim Jones, Liyiming Ke, Sergey Levine, Adrian Li-Bell,
+Mohith Mothukuri, Suraj Nair, Karl Pertsch, Lucy Xiaoyang
+Shi, James Tanner, Quan Vuong, Anna Walling, Hao-Huan
+Wang, and Ury Zhilinsky. π0: A vision-language-action flow
+model for general robot control.
+ArXiv, abs/2410.24164,
+2024. 3
+[4] Anthony Brohan, Noah Brown, Justice Carbajal, Yevgen
+Chebotar, Krzysztof Choromanski, Tianli Ding, Danny
+Driess, Kumar Avinava Dubey, Chelsea Finn, Peter R.
+Florence, Chuyuan Kelly Fu, Montse Gonzalez Arenas,
+Keerthana Gopalakrishnan, Kehang Han, Karol Hausman,
+Alexander Herzog, Jasmine Hsu, Brian Ichter, Alex Irpan,
+Nikhil J. Joshi, Ryan C. Julian, Dmitry Kalashnikov, Yuheng
+Kuang, Isabel Leal, Sergey Levine, Henryk Michalewski,
+Igor Mordatch, Karl Pertsch, Kanishka Rao, Krista Rey-
+mann, Michael S. Ryoo, Grecia Salazar, Pannag R. Sanketi,
+Pierre Sermanet, Jaspiar Singh, Anikait Singh, Radu Soricut,
+Huong Tran, Vincent Vanhoucke, Quan Ho Vuong, Ayzaan
+Wahid, Stefan Welker, Paul Wohlhart, Ted Xiao, Tian-He
+Yu, and Brianna Zitkovich.
+Rt-2: Vision-language-action
+models transfer web knowledge to robotic control. ArXiv,
+abs/2307.15818, 2023. 2, 3
+[5] Ji-Song Cai, Yao Mu, Gan-Lin Yang, Zhe Cao, Zhang-Zheng
+Tu, Xing Gao, Kailin Li, Xinyu Zhan, Lixin Yang, Yang-
+Kun Zhu, Hao-Xiang Ma, Ming Zhou, Qiao-Jun Yu, Yu-Fei
+Xue, Li-Qun He, Yi-Fei Yao, Yi-Fan Zhu, Long Ling, Bing-
+Qi Jiang, Hao-Yu Guo, Xue-Yue Zhu, Bo-Wen Zhou, Bin
+Zhao, Tian-Fan Xue, Chun-Hua Shen, and Wei-Nan Zhang.
+Internw0: A foundational physical world model for efficient
+real-world interactions. ArXiv, abs/2609.27656, 2026. 3
+[6] Bing Chen, Haoquan Fang, and C. Karen Liu.
+Can astra
+solve robomme without breaking the bank? 2026. 2, 3
+[7] Tian-Xing Chen, Yue Chen, Zi-Xuan Li, Jun-Yuan Tang,
+Kai-Lun Su, Haoran Lu, Wei-Jie Wan, Bai-Jun Chen, Song-
+Lin Liu, Hao Yan, Hong-Hao Su, Zhiyang Dou, Kai-Xuan
+Wang, Dan Zhang, Yunze Liu, Yan-Jiao Qin, Qi-Wei Liang,
+Qi-Wei Wu, Ziji Lin, Wen-Wei Lin, Yu-Ran Wang, Ming-
+Hua He, Tian-Shu Wu, Rui-Hai Wu, Jing Zhou, Kai-Xun
+Lei, Hai-Bao Yu, Yuan-Feng Ji, Wei-Yang Jin, Guan-Yu
+Lin, Xiao-Fan Li, Qian-Kai Xiong, Ren-Jing Xu, Zhongyu
+Li, Wen-Hao Chai, En-Ze Xie, Ziwei Wang, Yao Mu, Hao
+Dong, Wojciech Matusik, Mingyu Ding, Wen-Bo Ding, Ping
+Luo, and Masayoshi Tomizuka. Robodojo: A unified sim-
+and-real benchmark for comprehensive evaluation of gen-
+eralist robot manipulation policies. ArXiv, abs/2607.04434,
+2026. 3, 6
+[8] Danny Driess,
+F. Xia,
+Mehdi S. M. Sajjadi,
+Corey
+Lynch, Aakanksha Chowdhery, Brian Ichter, Ayzaan Wahid,
+Jonathan Tompson, Quan Ho Vuong, Tian-He Yu, Wen-Long
+Huang, Yevgen Chebotar, Pierre Sermanet, Daniel Duck-
+9
+
+
+worth, Sergey Levine, Vincent Vanhoucke, Karol Hausman,
+Marc Toussaint, Klaus Greff, Andy Zeng, Igor Mordatch,
+and Peter R. Florence. Palm-e: An embodied multimodal
+language model. In International Conference on Machine
+Learning, 2023. 2, 3
+[9] Meng-Hao Guo, Zhe-Han Mo, Jia-Jun Wang, Yi Zhang, Ke-
+Jin Wang, Yi-Xuan Deng, Jia-Peng Zhang, Yong-Ming Rao,
+and Shi-Min Hu. Transferring the intelligence of vlms to
+robotic control. ArXiv, abs/2609.22966, 2026. 6
+[10] Ying-Dong Hu, Fanqi Lin, Tong Zhang, Li Yi, and Yang
+Gao. Look before you leap: Unveiling the power of gpt-4v
+in robotic vision-language planning. ArXiv, abs/2311.17842,
+2023. 2
+[11] Wen-Long Huang, F. Xia, Ted Xiao, Harris Chan, Jacky
+Liang, Peter R. Florence, Andy Zeng, Jonathan Tompson,
+Igor Mordatch, Yevgen Chebotar, Pierre Sermanet, Noah
+Brown, Tomas Jackson, Linda Luu, Sergey Levine, Karol
+Hausman, and Brian Ichter. Inner monologue: Embodied
+reasoning through planning with language models. ArXiv,
+abs/2207.05608, 2022. 3
+[12] Brian Ichter, Anthony Brohan, Yevgen Chebotar, Chelsea
+Finn, Karol Hausman, Alexander Herzog, Daniel Ho, Ju-
+lian Ibarz, Alex Irpan, Eric Jang, Ryan C. Julian, Dmitry
+Kalashnikov, Sergey Levine, Yao Lu, Carolina Parada, Kan-
+ishka Rao, Pierre Sermanet, Alexander T. Toshev, Vincent
+Vanhoucke, F. Xia, Ted Xiao, Peng Xu, Mengyuan Yan,
+Noah Brown, Michael Ahn, Omar Cortes, Nicolas Siev-
+ers, Clayton Tan, Si-Chun Xu, Diego Reyes, Jarek Retting-
+house, Jornell Quiambao, Peter Pastor, Linda Luu, Kuang-
+Huei Lee, Yuheng Kuang, Sally Jesmonth, Nikhil J. Joshi,
+Kyle Jeffrey, Rosario M Jauregui Ruano, Jasmine Hsu,
+Keerthana Gopalakrishnan, Byron David, Andy Zeng, and
+Chuyuan Kelly Fu. Do as i can, not as i say: Grounding lan-
+guage in robotic affordances. ArXiv, abs/2204.01691, 2022.
+2
+[13] Physical Intelligence, Kevin Black, Noah Brown, James
+Darpinian, Karan Dhabalia, Danny Driess, Adnan Es-
+mail, Michael Robert Equi, Chelsea Finn, Niccolo Fusai,
+Manuel Y. Galliker, Dibya Ghosh, Lachy Groom, Karol
+Hausman, Brian Ichter, Szymon Jakubczak, Tim Jones, Liy-
+iming Ke, Devin LeBlanc, Sergey Levine, Adrian Li-Bell,
+Mohith Mothukuri, Suraj Nair, Karl Pertsch, Allen Z. Ren,
+Lucy Xiaoyang Shi, Laura M. Smith, Jost Tobias Sprin-
+genberg, Kyle Stachowicz, James Tanner, Quan Vuong,
+Homer Rich Walke, Anna Walling, Hao-Huan Wang, Li-Li
+Yu, and Ury Zhilinsky. π0.5: a vision-language-action model
+with open-world generalization.
+ArXiv, abs/2504.16054,
+2025. 3
+[14] Jacky Liang, Wen-Long Huang, F. Xia, Peng Xu, Karol
+Hausman, Brian Ichter, Peter R. Florence, and Andy Zeng.
+Code as policies: Language model programs for embodied
+control. 2023 IEEE International Conference on Robotics
+and Automation (ICRA), pages 9493–9500, 2022. 2
+[15] Tao Lin, Yu-Xin Du, Hao-Xiao Wang, Zi-Le Zhong, and Bo
+Zhao. Fastharness: Experience-driven review scheduling for
+vision-language-action policies. 2026. 3
+[16] Ze-Yi Liu, Arpit Bahety, and Shu-Ran Song. Reflect: Sum-
+marizing robot experiences for failure explanation and cor-
+rection. ArXiv, abs/2306.15724, 2023. 2, 3
+[17] MMLab & PhysicalRSI contributors. Physical RSI 1.0: Re-
+cursive Self-Harness for Scaling Embodied Skills, 2026. 6
+[18] OpenAI, Josh Achiam, Steven Adler, Sandhini Agarwal,
+Lama Ahmad, Ilge Akkaya, Florencia Leoni Aleman,
+Diogo M. Almeida, Janko Altenschmidt, Sam Altman, Shya-
+mal Anadkat, Red Avila, Igor Babuschkin, Suchir Balaji, Va-
+lerie Balcom, Paul Baltescu, Haim ing Bao, Mo Bavarian,
+Jeff Belgum, Irwan Bello, Jake Berdine, Gabriel Bernadett-
+Shapiro, Christopher Berner, Lenny Bogdonoff, Oleg A.
+Boiko, Made laine Boyd, Anna-Luisa Brakman, Greg Brock-
+man, Tim Brooks, Miles Brundage, Kevin Button, Trevor
+Cai, Rosie Campbell, Andrew Cann, Brittany Carey, Chelsea
+Carlson, Rory Carmichael, Brooke Chan, Che Chang, Fo-
+tis Chantzis, Derek Chen, Sully Chen, Ruby Chen, Jason
+Chen, Mark Chen, Benjamin Chess, Chester Cho, Casey
+Chu, Hyung Won Chung, Dave Cummings, Jeremiah T.
+Currier, Yunxing Dai, Cory Decareaux, Thomas Degry,
+Noah Deutsch, Damien Deville, Arka Dhar, David Do-
+han, Steve Dowling, Sheila Dunning, Adrien Ecoffet, Atty
+Eleti, Tyna Eloundou, David Farhi, Liam Fedus, Niko Felix,
+Sim´on Posada Fishman, Juston Forte, Is abella Fulford, Leo
+Gao, Elie Georges, Christian Gibson, Vik Goel, Tarun Gogi-
+neni, Gabriel Goh, Raphael Gontijo-Lopes, Jonathan Gor-
+don, Morgan Grafstein, Scott Gray, Ryan Greene, Joshua
+Gross, Shixiang Shane Gu, Yu-Fei Guo, Chris Hallacy,
+Jesse Han, Jeff Harris, Yu-Chen He, Mike Heaton, Johannes
+Heidecke, Chris Hesse, Alan Hickey, Wade Hickey, Pe-
+ter Hoeschele, Brandon Houghton, Kenny Hsu, Sheng-Li
+Hu, Xin Hu, Joost Huizinga, Shantanu Jain, Shawn Jain,
+Joanne Jang, Angela Jiang, Roger Jiang, Hao-Zhun Jin,
+Denny Jin, Shino Jomoto, Billie Jonn, Heewoo Jun, Tomer
+Kaftan, Lukasz Kaiser, Ali Kamali, Ingmar Kanitscheider,
+Nitish Shirish Keskar, Tabarak Khan, Logan Kilpatrick,
+Jong Wook Kim, Christina Kim, Yongjik Kim, Jan Hendrik
+Kirchner, Jamie Ryan Kiros, Matthew Knight, Daniel Koko-
+tajlo, Lukasz Kondraciuk, Andrew Kondrich, Aris Konstan-
+tinidis, Kyle Kosic, Gretchen Krueger, Vishal Kuo, Michael
+Lampe, Ikai Lan, Teddy Lee, Jan Leike, Jade Leung, Daniel
+Levy, Chak Li, Rachel Lim, Molly Lin, Stephanie L. Lin,
+Mateusz Litwin, Theresa Lopez, Ryan Lowe, Patricia Lue,
+Anna Makanju, Kim Malfacini, Sam Manning, Todor M.
+Markov, Yaniv Markovski, Bianca Martin, Katie Mayer,
+Andrew Mayne, Bob McGrew, Scott Mayer McKinney,
+Christine McLeavey, Paul McMillan, Jake McNeil, David
+Medina, Aalok Mehta, Jacob Menick, Luke Metz, An-
+drey Mishchenko, Pamela Mishkin, Vinnie Monaco, Evan
+Morikawa, Daniel P. Mossing, Tong Mu, Mira Murati, Oleg
+Murk, David M´ely, Ashvin Nair, Reiichiro Nakano, Ra-
+jeev Nayak, Arvind Neelakantan, Richard Ngo, Hyeonwoo
+Noh, Long Ouyang, Cullen O’Keefe, Jakub W. Pachocki,
+Alex Paino, Joe Palermo, Ashley Pantuliano, Giambattista
+Parascandolo, Joel Parish, Emy Parparita, Alexandre Pas-
+sos, Mikhail Pavlov, Andrew Peng, Adam Perel-man, Fil-
+ipe de Avila Belbute-Peres, Michael Petrov, Henrique Pond´e
+de Oliveira Pinto, Michael Pokorny, Michelle Pokrass,
+Vitchyr H. Pong, Tolly Powell, Alethea Power, Boris Power,
+10
+
+
+Elizabeth Proehl, Raul Puri, Alec Radford, Jack W. Rae,
+Aditya Ramesh, Cameron Raymond, Francis Real, Kendra
+Rimbach, Carl Ross, Bob Rotsted, Henri Roussez, Nick Ry-
+der, Mario David Saltarelli, Ted Sanders, Shibani Santurkar,
+Girish Sastry, Heather Schmidt, David Schnurr, John D.
+Schulman, Daniel Selsam, Kyla Sheppard, Toki Sherbakov,
+Jessica Shieh, Sarah Shoker, Pranav Shyam, Szymon Sidor,
+Eric Sigler, Maddie Simens, Jordan Sitkin, Katarina Slama,
+Ian Sohl, Benjamin Sokolowsky, Yang Song, Natalie M.
+Staudacher, Felipe Petroski Such, Natalie Summers, Ilya
+Sutskever, Jie Tang, Nikolas A. Tezak, Madeleine B Thomp-
+son, Phil Tillet, Amin Tootoonchian, Elizabeth Tseng, Pre-
+ston Tuggle, Nick Turley, Jerry Tworek, Juan Felipe Ceron
+Uribe, Andrea Vallone, Arun Vijayvergiya, Chelsea Voss,
+Carroll L. Wainwright, Justin Wang, Alvin Wang, Ben Wang,
+Jonathan Ward, Jason Wei, CJ Weinmann, Akila Welihinda,
+Peter Welinder, Jia-Yi Weng, Li-Lian Weng, Matt Wiethoff,
+Dave Willner, Clemens Winter, Samuel Wolrich, Hannah
+Wong, Lauren Workman, Sherwin Wu, Jeff Wu, Michael
+Wu, Kai Xiao, Tao Xu, Sarah Yoo, Kevin Yu, Qim ing Yuan,
+Wojciech Zaremba, Rowan Zellers, Chong Zhang, Marvin
+Zhang, Sheng-Jia Zhao, Tian-Hao Zheng, Jun-Tang Zhuang,
+William Zhuk, and Barret Zoph.
+Gpt-4 technical report.
+2023. 2
+[19] Lucy Xiaoyang Shi, Brian Ichter, Michael Robert Equi,
+Liyiming Ke, Karl Pertsch, Quan Vuong, James Tanner,
+Anna Walling, Hao-Huan Wang, Niccolo Fusai, Adrian Li-
+Bell, Danny Driess, Lachy Groom, Sergey Levine, and
+Chelsea Finn.
+Hi robot: Open-ended instruction follow-
+ing with hierarchical vision-language-action models. ArXiv,
+abs/2502.19417, 2025. 2, 3
+[20] Rui-Yang Si, Jian-Xin Bi, Shun-Yu Yang, Rui Ni, Wen-Bo
+Huang, Qiang Wang, Shu-Long Jiang, Yintianrun Zhang,
+Fei-Xiang Ruan, Ke-Wei Zhang, Duo-Min Wang, Xiu-Yu Li,
+Hai-Wen Feng, Zhen Dong, and Da-Quan Zhou. Fewer to-
+kens, better action: Gpt-6 astra robot agents with 14% higher
+success rate but 65% fewer tokens. 2026. 3
+[21] Jiayi Su, Yixin Zheng, Mi Yan, Li Yi, Zhizheng Zhang, and
+He Wang. GPT 6 Astra as an embodied policy. Technical
+report and code, 2026. 6
+[22] Lin Sun, Zhi-Wei Guan, Cong-Lin Wang, Zihong Chen,
+Jian-Hai Yu, Zong-Sheng Li, Bo He, Tao Sun, Jia-Le Cao,
+and Li-Ge Liu.
+Unifs:
+Unified fast-to-slow hierarchi-
+cal architecture for vision-language-action models. ArXiv,
+abs/2606.22794, 2026. 3
+[23] Cheng-Cheng Wang, Yuheng Shi, Siyu Xu, Yu-Tong Wang,
+Jin-Jing Zhao, Cheng-Hao Xia, Jin-Qi Liao, Jian-Kun Peng,
+Li-Gong Bi, Yue-Chuan Ma, Jia-Qi Liu, Wen-Bo Wang,
+Zi-Jian Wang, Yue-Min Wu, Min-Jing Dong, Xiu Su, Tao
+Huang, Jian-Yuan Guo, Cheng-Bin Du, Yun-Ke Wang, and
+Chang Xu. Auriga technical report: A task-agnostic agent
+harness for zero-shot embodied manipulation. 2026. 3
+[24] Qiang Wang, Jian-Xin Bi, Shu-Long Jiang, Rui-Yang Si,
+Wen-Bo Huang, Kai-Qi Chen, Jia-Xin Li, Li-Yun Li, Xuan-
+Yi Li, and Da-Quan Zhou. Pyrua-real: Robot exploration
+and adaptive learning through rsi in the real world. 2026. 3
+[25] Jenai Xuning Yang, Ashna Khetan, and Shun Zhang. As-
+tranomy: The study of GPT-6 Astra as a native robot pol-
+icy. https://research.nvidia.com/labs/srl/
+projects/astranomy/, 2026. Blog post. 3
+[26] Wen-Bo Zhang, Kai-Xuan Wang, Yu-Tao Ouyang, Xiao-
+Yu Huang, Li-Yang Li, Kai-Lun Su, Wei-Yang Jin, Wen-
+Hao Chai, Haotian Liang, Zhi-Yang Dou, Yue Chen, and
+Tian-Xing Chen. An unexpected robot policy: Early eval-
+uations of gpt-6 astra on robodojo and beyond.
+ArXiv,
+abs/2609.24170, 2026. 2, 3
+[27] Yi-Xian Zhang, Huan Zhang, Feng Gao, Xiao Li, Zhi-
+Hao Liu, Yi-Su Nie, Chun-Yang Zhu, Jia-Xing Qiu, Yu-
+Chen Yan, Ji-Yuan Liu, Wenhao Tang, Jia-Ji Rao, Zheng-
+Ru Fang, Chang-Xu Wei, Yu Wang, Wen-Bo Ding, and
+Chao Yu.
+Harness vla: Steering frozen vlas into reliable
+manipulation primitives via memory-guided agents. ArXiv,
+abs/2607.08448, 2026. 3
+[28] En-Shen Zhou, Qi Su, Cheng Chi, Zhi-Zheng Zhang,
+Zhongyuan Wang, Tie-Jun Huang, Lu Sheng, and He
+Wang. Code-as-monitor: Constraint-aware visual program-
+ming for reactive and proactive robotic failure detection.
+2025 IEEE/CVF Conference on Computer Vision and Pat-
+tern Recognition (CVPR), pages 6919–6929, 2024. 2, 3
+11
+
+
+RoboMATCH: Monitoring-Augmented Task and Control Hierarchy
+for Adaptive Multi-Timescale Coordination in Generalist Robot Manipulation
+Supplementary Material
+Zihan Yang et al.
+This supplementary material provides implementation
+details, runtime analyses, and additional experimental ev-
+idence supporting MATCH:
+• Sections A–C detail the model input/prompt struc-
+ture, hierarchical planning-to-action grounding, task-
+conditioned monitoring interface, and perception/low-
+level control mechanisms.
+• Sections D–F specify the RoboDojo evaluation proto-
+col, baseline configurations, per-layout results across
+six tasks, and full ablation and sensitivity analyses.
+• Sections G–H present runtime, latency, and token mea-
+surements alongside representative mid-batch interven-
+tion traces, interruption statistics, and failure attribution.
+A. Implementation and Prompt Details
+This section supplements the system implementation and
+prompt design in Sections 3–4 of the main paper. Following
+the closed-loop cycle—“task instruction and initial observa-
+tion →joint planning and action submission →runtime val-
+idation and execution →feedback-driven next decision”—
+we detail how MATCH progressively grounds high-level
+task plans into robot end-effector actions and returns con-
+trol to the general-purpose model when needed.
+A.1. Experimental Configuration and Model Inputs
+Consistent with Sections 4.2–4.3 of the main paper,
+MATCH uses GPT-6 Astra (Low) as the sole general-
+purpose decision model across all main experiments and
+ablation variants (Table 3), operating zero-shot without
+demonstrations.
+Within an accepted subtask, consecu-
+tive decisions share a continuous dialogue context. Upon
+switching to a new subtask, a fresh session is initialized;
+the runtime carries over only the current physical state, task
+progress, concise preceding evidence, and active monitor-
+ing/protection states. This subtask-scoped session bound-
+ary prevents unbounded visual-token accumulation and at-
+tention dilution over long-horizon rollouts (often exceeding
+100 decision turns), while preserving exact physical conti-
+nuity through structured state handoff.
+At every decision turn, the MATCH runtime supplies
+four decoupled input channels (Table S1), separating static
+control rules, dynamic physical feedback, raw visual obser-
+vations, and structured output constraints. All model out-
+puts are strictly validated against the tool schema before
+physical actuation, rejecting malformed parameters in place
+to guarantee execution safety and reproducibility.
+A.2. Prompt Design and Ablation Implementation
+Core System-Prompt Rules.
+Box A.1 excerpts the core
+system-prompt rules governing large-/fine-step mode selec-
+tion and the hierarchical contract (Mission →Subtask
+→Operate →Action). Crucially, the mode-selection
+rules enforce evidence-grounded scheduling: they explicitly
+prohibit defaulting to conservative fine-step execution out
+of generic uncertainty or inertia from prior batches, ensur-
+ing that the controller promptly resumes large-step traversal
+once feedback-sensitive contact phases conclude. The full
+prompt additionally specifies cross-subtask occlusion anal-
+ysis, action-conditioned risk review, and monitoring regis-
+tration (Appendix B). Prompt- and interface-level modifi-
+cations for the Table 3 ablation variants are consolidated in
+Table S11 (Appendix F.1).
+Turn-Level Decision Templates.
+During closed-loop ex-
+ecution, the runtime prompts the model with two user tem-
+plates depending on whether the system is at a subtask
+boundary (Box A.2).
+The initial turn (step 0) and post-
+switch planning turns use the initialization template; sub-
+sequent turns within the same subtask use the continua-
+tion template, requiring the model to reassess operate
+from the latest observation and jointly submit the next
+action.
+Both templates explicitly enforce single-turn ac-
+tion commitment—forbidding passive summarization turns
+without an executable tool call—so that every model invo-
+cation directly advances physical execution or declares an
+explicit blocker.
+12
+
+
+Table S1. Four decoupled input channels provided to the decision model at each turn.
+Input channel
+Update timing
+Core contents
+Boundary & constraints
+System instruction
+Fixed at subtask session
+initialization
+Control modes, large-/fine-step rules,
+planning–operation–action contract, monitoring
+rules, and visible task instruction
+Restricted to the visible task contract;
+no hidden poses, contact ground truth,
+or rewards
+Dynamic observation
+JSON
+Updated every decision turn
+Physical step and remaining budget, robot/EEF
+state, prior-batch tracking and motion feedback,
+registered-object measurements, and alarm-recovery
+state
+Contains only observed and executed
+feedback
+Raw camera images
+Updated every decision turn
+Three raw RGB views (top-view, left-wrist, and
+right-wrist cameras)
+Passed as an independent visual
+modality
+Tool schema
+Fixed at the interface layer
+Parameter structures and type constraints for action
+submission, motion diagnostics, and task
+termination
+Enforces structured outputs via tool
+calling
+Box A.1: Core Control Rules and Hierarchical Contract (MATCH System Prompt)
+CONTROL MODES AND BASIC RULES
+- Normal:
+choose duration from current evidence and remaining native episode steps, with no fixed batch-step
+ceiling; request at least 25 cycles, or all remaining cycles if fewer than 25 remain.
+- Fine:
+explicitly choose 1 to fine step limit cycles from current visual evidence.
+CONTROL MODE SELECTION
+- Large-step:
+use for continuous motion along an evidence-supported route; resume it when the feedback-sensitive
+phase ends, without requiring every preparation pose to be exact.
+- Small-step:
+required for the next batch after a response=notify condition triggers.
+Otherwise, use it when
+the next observation can materially change the immediate interaction or recovery decision, or when recovery
+requires it.
+Generic uncertainty, an old alarm, unfinished free-space rotation or the previous mode alone does
+not justify small-step control.
+MISSION, SUBTASK, OPERATE AND ACTION CONTRACT
+The same control model publishes the first subtask, its operate and the first action together.
+Every later
+observation requires a newly reassessed operate and a new action submission; the current subtask remains fixed
+until a subtask switch is published.
+OPERATE: Operation goal is a verifiable local outcome; one operation may span several action batches.
+Before
+every action submission, publish plan.operate={operation id, subtask id, goal, observation step, arm reachability,
+interaction decisions} using the current observation step.
+The same operation id may continue when the local
+method remains valid, but its interaction decisions must be refreshed from the latest evidence.
+Change
+operation id and provide reset when the interaction method or local goal changes.
+ACTION: Bind each action to the active subtask and the freshly published current operation id.
+Use the current
+operate to constrain every waypoint.
+The active EEF arm must appear in its action choice.
+A.3. From Planning to Actions: Hierarchical Bind-
+ing and Physical Grounding
+Building on Sections 3.2–3.3 of the main paper, MATCH
+grounds abstract plans into concrete end-effector com-
+mands via explicit identifier binding and per-turn reassess-
+ment (Table S2).
+First-Turn Joint Submission and Identifier Lifecycle.
+In the initial turn, the model jointly submits the mission
+plan, first subtask, initial operation specification, monitor-
+ing configuration, and first action batch in a single call. In
+subsequent batches, the active subtask remains fixed while
+the operation specification updates as follows:
+• Reuse operation ID: When the local goal and interac-
+tion method remain valid, the model retains the opera-
+tion ID, updates the observation step, and refreshes in-
+teraction decisions without triggering a reset.
+• Replace operation ID: When the local goal completes,
+fails, or requires a strategy change within the same sub-
+task, the model publishes a new operation ID with a re-
+set record (prior ID, outcome, and evidence); failures
+additionally specify the failure stage, cause, and correc-
+tive plan.
+• Subtask switching and replanning: After logging the
+current subtask outcome from observational evidence,
+the model publishes the next subtask or revises the plan.
+Deferred or failed subtasks are rescheduled under their
+original IDs once dependencies are met.
+Physical Grounding into Waypoints, Gripper Com-
+mands, and Monitors.
+Constraints propagate to execu-
+tion through three mechanisms:
+1. Arm and waypoint constraints: The operation spec-
+ification evaluates left-arm, right-arm, and bimanual
+reachability to select the preferred arm, then defines
+action choices (contact part, mode, approach direction,
+and release timing). The active EEF arm must match the
+13
+
+
+Box A.2: Turn-Level User Prompt Templates (Raw Camera Images Passed Separately)
+[Initialization / New Planning Round (initial or next subtask)]
+Submit complete mission and subtask decision, a freshly reassessed operate for the current observation, and EEF
+waypoints together through submit action(mode, plan).
+Current observation step:
+{step}; remaining native steps:
+{remaining native steps}.
+Apply the standing control
+rules.
+Use the attached current execution result to choose and submit the next action in this turn.
+Do not stop after
+summarizing the previous action.
+If no safe evidence-supported action exists, explicitly state the blocker.
+{observation json}
+[Continue Current Subtask]
+Continue the current subtask.
+Before every action, reassess and publish operate for the current observation
+together with EEF actions; plan next subtask=true schedules the next planning turn.
+Record completed, failed or
+deferred with reason and evidence when switching.
+Current observation step:
+{step}; remaining native steps:
+{remaining native steps}.
+Apply the standing control
+rules.
+Use the attached current execution result to choose and submit the next action in this turn.
+Do not stop after
+summarizing the previous action.
+If no safe evidence-supported action exists, explicitly state the blocker.
+{current observation json}
+Table S2. Hierarchical information flow, identifier binding, and update lifecycles in MATCH.
+Level
+Core information carried
+Binding and update lifecycle
+Subtask
+Subtask ID, goal, overall strategy, and cross-subtask
+occlusion dependencies
+Immutable once published; remains active across batches until
+explicitly switched (completed, failed, or deferred)
+based on observational evidence
+Operate
+Operation ID, parent subtask, observation step, bimanual
+reachability, interaction decisions, and optional reset
+record
+Bound to the active subtask; must be reassessed and republished
+after every new observation
+Action
+Execution mode, step limit, ordered EEF waypoints
+(position, quaternion, gripper opening, step granularity,
+grasped-object binding), and rationale
+Strictly bound to the active subtask and current turn’s operation
+ID; each submission drives one physical batch
+Monitor
+Segment ID, target, inline perception registration, Boolean
+abnormality predicates, and response level
+Submitted jointly with the action; reused across batches when
+target, entities, and failure semantics are unchanged to preserve
+baselines, or replaced with a revision reason
+current action choice (kinematics detailed in Section 3.3
+of the main paper).
+2. Gripper and swept-volume constraints: Gripper clo-
+sure is determined from visual finger alignment and pro-
+prioception; translational and rotational waypoints ac-
+count for the swept collision volume of the open fingers.
+3. Risk-to-monitor mapping: Risks identified during op-
+eration specification (e.g., unintended lifting, slippage,
+tipping, or collision) are compiled prior to action sub-
+mission into batch monitoring predicates via three risk
+reviews (object–object, robot–object, and object-state;
+Appendix B).
+A.4. Counting Conventions for Batches and Model
+Calls
+To distinguish algorithmic decision frequency from low-
+level system overhead, Table S3 defines our two counting
+conventions.
+Through a serialized closed-loop temporal protocol, the
+unified action interface guarantees strict one-to-one equality
+between these two quantities along normal execution paths:
+• Single joint submission: Planning updates, operation
+reassessment, actions, and monitoring rules are submit-
+Table S3. Counting conventions for action batches and model de-
+cision turns.
+Convention
+Definition
+Action Batches
+A group of executable actions validated and
+accepted once via the unified action interface
+(along with its planning update, operation
+reassessment, and monitoring rules), then
+executed continuously by the episode loop for
+multiple control steps before returning one
+execution receipt.
+Model Decision
+Turns
+A protocol-level decision turn initiated by the
+MATCH runtime, characterizing the total number
+of runtime–model interactions.
+ted together in one call; no separate planning or moni-
+toring turns are opened.
+• Immediate turn closure: Upon validating and accept-
+ing an action submission, the runtime closes the current
+decision turn before dispatching the batch, ensuring at
+most one accepted batch per model call.
+• Serialized execution and bundled feedback: The exe-
+cution loop runs one batch to completion, then bundles
+the execution receipt, updated observation, and next-
+14
+
+
+step instruction into the subsequent model call without
+separate analysis turns.
+• Exception boundary: Model decision turns strictly
+equal accepted action batches whenever calls are valid.
+Raw API calls slightly exceed accepted batches only
+when an occasional schema or parameter validation er-
+ror triggers an in-place retry on the same observation.
+B. Monitoring Interface Details
+This section supplements Section 3.4 of the main paper
+with measurement variable definitions, restricted expres-
+sion syntax, reference-value lifecycles, and runtime inter-
+vention mechanics. While Figure 2 of the main paper il-
+lustrates monitoring logic with intuitive pseudocode, run-
+time execution uniformly evaluates the restricted Boolean-
+expression interface defined below.
+B.1. Measurement Variables, Expression Syntax,
+and Units
+Monitoring predicates construct dynamic measurement
+keys from element aliases declared in the active segment (A,
+B denote registered visual targets or robot-body elements; R
+denotes a robotic arm). All spatial quantities use SI me-
+ters (m) and radians (rad). Table S4 lists all supported key
+families.
+Expression Syntax.
+Each predicate is a restricted Python
+Boolean expression statically validated via AST parsing be-
+fore installation. Allowed calls are restricted to measure-
+ment accessors (m, ref, prev, pred, valid) and nu-
+meric helpers (abs, min, max). Permitted operators in-
+clude arithmetic (+, -, *, /), unary negation (-), compar-
+isons (<, <=, >, >=, ==, !=), and Boolean logic (and,
+or, not). Exponentiation (**), attribute access, indexing,
+loops, imports, and non-key string literals are prohibited,
+ensuring safe, low-latency step-level evaluation.
+B.2. Reference-Value Semantics and Monitoring-
+Segment Lifecycle
+Accessor Semantics.
+Within an installed monitoring seg-
+ment, the five accessors operate as follows:
+• m(k): Returns the finite, valid value of key k in the
+current evaluation frame.
+• ref(k): Latches the first finite value observed after
+segment installation as the baseline across steps and
+batches.
+• prev(k): Returns the value from the immediately pre-
+ceding distinct evaluation frame.
+• pred(k): Returns the kinematic prediction for the
+next proposed action step.
+• valid(k): Checks whether key k has a valid mea-
+surement in the current frame.
+Lifecycle and Reset Mechanism.
+Monitoring segments
+are stateful by identifier: submitting an identical ID and
+specification reuses the existing state and ref() baseline;
+submitting a new ID requires a revision reason and
+clears ordinary ref() and prev() caches. Opening the
+gripper automatically clears that arm’s relative pose and
+grasp reference, whereas persistent SAM3 world and grasp
+references remain independently bound and unaffected by
+ordinary resets.
+B.3.
+Runtime
+Evaluation
+and
+Execution-
+Intervention Mechanism
+Following Section 3.4 and Algorithm 1 of the main paper,
+runtime intervention depends on the active control mode
+and evaluation state:
+• Large-step mode: The runtime installs or reuses the
+monitoring segment and evaluates every enabled pred-
+icate prior to each physical step and at batch end; any
+anomaly triggers immediate truncation.
+• Fine-step mode: Within-batch monitoring interruption
+is disabled. Step-level evaluations are logged and sum-
+marized at the end of the short batch for model review,
+while low-level native safety checks remain active.
+Table S5 summarizes how each evaluation state affects
+Large-step execution and subsequent decisions. Table S6
+presents four representative trajectories from the main ex-
+periments, illustrating distinct monitoring mechanisms and
+both typical recovery paths (Fine-step correction, or diag-
+nosing a tracking-drift false positive, revising the monitor,
+and resuming Large-step). All thresholds are autonomously
+chosen by the model based on operation risk and physical
+units; the runtime contains no hard-coded cross-task thresh-
+olds.
+C. Perception and Low-Level Control Details
+This section supplements Sections 3.3–3.4 of the main pa-
+per with local perception configurations, multi-granularity
+control interfaces, and batch-level closed-loop feedback.
+C.1. Perception Configuration, Robot State, and
+Observation Boundary
+• Camera and depth inputs:
+Three cameras (top-
+view cam high, left-wrist cam left wrist, and
+right-wrist cam right wrist) each output 640 ×
+480 uint8 RGB images and float32 optical-axis
+Z depth maps (in meters), paired with intrinsics K
+and camera-to-environment extrinsics Tenv←cam. Depth
+maps are consumed exclusively by the local perception
+layer for 3D reconstruction; the decision model receives
+only raw RGB images.
+• SAM3 segmentation and 3D geometry: Local per-
+ception segments and tracks objects using SAM3 (de-
+15
+
+
+Table S4. Supported measurement-key families in the task-conditioned monitoring interface.
+Measurement-key family
+Meaning
+Applicability and semantics
+A.x, A.y, A.z
+Element center in the environment frame
+Registered visual targets and robot-body elements
+A.relative left.{x,y,z},
+A.relative right.{x,y,z}
+Element center in the left/right EEF control
+frame
+All elements relative to a measured EEF pose
+A.frame {x,y,z}.{x,y,z}
+Unit-axis components of the robot frame in
+the environment frame
+Robotic-arm elements only
+A.axis.{x,y,z}, A.normal.{x,y,z}
+Fitted-line direction or plane normal
+components
+Visual elements with a valid line/plane fit
+distance:A:B
+Euclidean distance between element
+centers
+Any pair of available elements
+surface distance:A:B
+Geometry-supported surface distance
+Pairs of a visible sampled surface and a nominal gripper
+pad/finger outer wall
+plane distance:A:B
+Distance from A’s center to B’s fitted plane
+Available when B has a fitted plane normal
+A.sam3 motion.
+{dx,dy,dz,translation m},
+rotation rad, single view
+Object surface motion relative to a
+persistent world reference
+Visual elements bound to a persistent world-motion
+reference (reliability reported independently)
+A.sam3 grasp motion.
+{dx,dy,dz,translation m},
+rotation rad, single view
+Surface motion in the gripper frame
+relative to a persistent grasp reference
+Visual elements bound to an arm-specific grasp
+reference ({id, arm})
+pred(’distance:A:R’),
+pred(’lower surface
+distance:A:R’),
+pred(’commanded surface
+distance:R:A’)
+Kinematic prediction for the next proposed
+step (lower surface distance
+subtracts swept motion;
+commanded surface distance
+evaluates at commanded pose)
+Pre-step checks only (accessed via pred()); purely
+kinematics-based predictions
+Table S5. Effect of runtime monitoring states on Large-step execution and subsequent decisions.
+State
+Trigger condition
+Effect on current Large-step batch and next decision
+normal
+All required measurements are valid; no predicate
+triggers
+Execution proceeds as planned until the target is reached or the step
+budget is exhausted
+triggered
+At least one abnormality predicate evaluates to true
+Immediately truncates the batch, returns the trigger reason and
+evidence, hands control to the model, and activates recovery gating
+unavailable
+A required measurement is missing or invalid
+Immediately truncates the batch, reports the missing key, and enforces
+Fine-step recovery until the measurement is restored
+fault sampling cap: 48 points). Back-projected 3D point
+clouds undergo 2-mm voxel downsampling, 1-cm cross-
+view depth-consistency verification, and statistical out-
+lier filtering to extract surface geometry.
+• Robot
+state:
+Proprioceptive
+state
+comes
+from
+simulator-provided 14-DoF joint and gripper-opening
+readings; end-effector poses (position and wxyz quater-
+nion) are computed via forward kinematics in a unified
+control frame.
+• Observation boundary: All RGB-D inputs, calibra-
+tions, and proprioceptive readings mirror standard real-
+robot sensors.
+Privileged simulator states—ground-
+truth object poses, segmentation masks, contact/colli-
+sion states, and environment rewards—are strictly iso-
+lated from perception and decision-making. Benchmark
+scoring and termination remain independent of policy
+execution.
+C.2. Comparison of Large-step and Fine-step Con-
+trol Interfaces
+Table S7 compares the two execution modes across action
+representation, step horizon, low-level tracking, and within-
+batch monitoring behavior. (Note: Figure 2 of the main pa-
+per illustrates end-effector orientation conceptually as Eu-
+ler angles for readability; the actual runtime interface uses
+wxyz unit quaternions.)
+C.3. Batch Termination and Closed-Loop Feedback
+Process
+Corresponding to Algorithm 1 of the main paper, each com-
+pleted batch returns the reached state, executed step count,
+and termination reason to drive the next decision:
+• Normal termination and monitoring interruption: A
+Large-step batch runs until target arrival, budget exhaus-
+tion, or a monitoring interruption. Based on the updated
+observation and monitoring evidence, the model either
+enters Fine-step for precise correction or revises the tar-
+get and continues in Large-step.
+16
+
+
+Table S6. Representative runtime monitoring and recovery cases from the main experiments.
+Task (Layout)
+Batches
+Mechanism & original expression
+Req. →Exec.
+Truncation cause & recovery
+Put Bottles Into Dustbin
+(L1)
+B17→B18
+Relative gripper displacement:
+abs(m(’B.relative left.x’)
+-ref(’B.relative left.x’)) >
+0.025 or
+abs(m(’B.relative left.z’)
+-ref(’B.relative left.z’)) >
+0.025
+40 →21
+Left-gripper z-displacement relative to
+pink bottle reached ≈27.35 mm
+(>25 mm); switched to Fine-step (8
+steps).
+Build Tower (L3)
+B2→B3
+Pre-step distance lower bound:
+pred(’lower surface
+distance:A:P’) < 0.025
+25 →1
+Predicted lower bound from support
+block to left gripper pad was 24.607 mm
+(<25 mm); confirmed alarm and ran
+Fine-step (3 steps).
+Imitate Sorting
+Sequence (L2)
+B48→B49
+EEF position deviation:
+abs(m(’R.x’)-0.2365) > 0.008 or
+abs(m(’R.y’)+0.133) > 0.008 or
+m(’R.z’) < 0.800
+25 →5
+While lifting the watch, right-EEF
+y-deviation reached ≈8.49 mm (>8 mm);
+confirmed alarm and executed Fine-step
+lateral correction (3 steps).
+Classify Objects By
+Language (L2)
+B14→B15
+Placed-object surface excursion:
+m(’O.z’)-ref(’O.z’) > 0.015 or
+(m(’O.x’)-ref(’O.x’))*
+(m(’O.x’)-ref(’O.x’))+(m(’O.y’)
+-ref(’O.y’))*
+(m(’O.y’)-ref(’O.y’)) > 0.0016
+30 →9
+Placed watch surface exceeded reference;
+visual review diagnosed tracking-drift
+false positive, re-registered inline,
+and resumed Large-step (25 req., 9 exec.
+to target).
+Table S7. Comparison of Large-step and Fine-step control interfaces.
+Dimension
+Large-step (normal mode)
+Fine-step (fine mode)
+Action representation
+World-frame EEF target pose (position and unit
+quaternion) and gripper opening [0, 1]
+Local EEF relative-pose increments and gripper opening
+[0, 1]
+Step limit (Horizon)
+Constrained by remaining task/subtask budget (typically
+requests ≥25 steps)
+Short-step limit (Hk ≤10 steps), dynamically chosen
+from current visual evidence
+Low-level tracking
+Bounded IK solving with joint-space interpolation
+tracking
+Local bounded EEF-increment tracking
+Within-batch monitoring
+Evaluated at every step; immediately truncates the batch
+upon triggered or unavailable
+Logs step-level results and returns an aggregate at batch
+end without interrupting execution
+• Low-level motion limitation: When a target pose vio-
+lates workspace boundaries, joint limits, or kinematic
+constraints, the low-level controller safely terminates
+the batch. Partial progress returns the reached pose and
+solver diagnostics; completely unreachable targets re-
+turn zero physical steps and a structured blocking diag-
+nostic for replanning. Zero-step submissions still count
+as Action Batches while consuming no physical steps.
+• Interface-validation correction: Occasional schema
+or parameter validation rejections return an error un-
+der the original observation state, prompting an in-place
+retry.
+D. RoboDojo Benchmark and Evaluation Pro-
+tocol
+This section supplements Sections 4.1–4.3 of the main
+paper with benchmark task specifications, baseline result
+sources, and the ablation protocol.
+D.1. Evaluation Tasks, Layout Variations, and Na-
+tive Scoring Rules
+We evaluate six bimanual tabletop manipulation tasks in
+RoboDojo covering all five official capability dimensions
+(Generalization, Memory, Precision, Long-Horizon, and
+Open). All methods are evaluated across five layouts per
+task under Seed 0: the seed selects the candidate scene
+pool, and each layout-reset seed uniquely determines ini-
+tial object categories, poses, and physical properties (used
+strictly for reproducible initialization, never as policy in-
+put). Native environment scores follow a stage-transition
+rubric (0–100, normalized to [0, 1] in Table 1 of the main pa-
+per) independent of the model’s self-assessment (Table S8).
+D.2. Baseline Result Sources and System-Level
+Comparison
+Evaluation Setting and Sources.
+All four methods in Ta-
+ble 1 of the main paper share the Seed 0, five-layout-per-
+task protocol:
+• GAP Direct and RoboDawn: Official evaluation re-
+17
+
+
+Table S8. RoboDojo evaluation tasks, layout variations, step budgets, and native stage-scoring rubrics.
+Task name
+Core objective
+Layout variations
+Max steps
+Native stage scores (0–100)
+Classify Objects By
+Language
+Place three object categories into
+left, middle, and right baskets per
+language instruction, then reset
+arms
+Category combinations,
+instance counts, initial poses
+1,100
+10 / 40 / 100 (1–3 categories placed
+with grippers open)
+Build Tower
+Stack wooden blocks and boards
+into a multi-level tower layer by
+layer
+Initial block and board
+positions/orientations
+1,050
+10 / 30 / 100 (layer-by-layer stability
+criteria met)
+Imitate Sorting Sequence
+Observe and memorize the
+demonstrated placement order of
+five objects, then replicate it
+Demonstration order, initial
+tabletop arrangement
+1,600
+5 / 15 / 30 / 50 / 100 (1–5 objects
+placed in order, grippers open)
+Arrange Largest Number
+Arrange 4 or 5 digit blocks
+left-to-right on the mat to form the
+largest integer
+Digit values, block count
+(4/5), standard/random layout
+1,050
+4 blocks: 5 / 15 / 30 / 100; 5 blocks: 5
+/ 15 / 25 / 40 / 100
+Put Bottles Into Dustbin
+Pick up four bottles and drop them
+into the dustbin, using bimanual
+handover if needed
+Bottle styles, tabletop spatial
+distribution
+700
+10 / 25 / 40 / 100 (1–4 bottles placed,
+grippers open)
+Pack Objects Into Box
+Pack four objects into an upright
+cardboard box with all front faces
+pointing left
+Object combinations, poses,
+standard/random variants
+1,300
+10 / 25 / 50 / 100 (box upright and 1–4
+objects packed, grippers open)
+sults under this setting (normalized from 0–100 to
+[0, 1]).
+Following official reporting, RoboDawn re-
+places Layout 4 of Imitate Sorting Sequence with a sta-
+ble layout.
+• PhysicalRSI: External reference evaluated privately
+under the exact same Seed 0, five-layout protocol.
+Configuration Differences and Comparison Scope.
+Ta-
+ble S9 contrasts each method’s reasoning strength, ac-
+tion representation, and observation/tool permissions. Ta-
+bles 1–2 of the main paper are positioned as system-
+level comparisons, testing whether MATCH—operating at
+lower reasoning strength (Low), zero-shot, and without pre-
+defined skill libraries—outperforms a stronger-reasoning
+(XHigh) direct-control baseline and competes with tool- or
+demonstration-augmented systems. Controlled component-
+level attribution is isolated in Table 3.
+D.3. Table 3 Ablation Protocol
+All ablation variants in Table 3 were executed indepen-
+dently in the same environment using GPT-6 Astra (Low),
+controlling for reasoning strength to isolate each compo-
+nent’s incremental contribution. We select two complemen-
+tary tasks: Put Bottles Into Dustbin (long-range transport
+with slip-prone grasps) and Build Tower (high-precision
+contact alignment with cross-layer error accumulation).
+Complete variant configurations and mechanism boundaries
+are detailed in Appendix F (Table S11).
+E. Per-Layout Results
+Table S10 reports per-layout task scores, action batches, and
+physical control steps across all six tasks and five layouts
+under Seed 0.
+Why GAP Direct Exhibits Low Batch Counts on Imi-
+tate Sorting Sequence.
+Consistent with Section 4.2 of the
+main paper, per-layout step counts confirm that GAP Di-
+rect’s lower batch count (44.0 vs. 140.8) stems from early
+failure rather than higher decision efficiency: GAP Di-
+rect advances only 450 / 104 / 378 / 54 / 98 steps across
+the five layouts (mean 216.8 steps, <13.6% of the 1,600-
+step budget) and scores 0.00 on every run. By contrast,
+MATCH’s step-level monitoring corrects intermediate devi-
+ations in time, sustaining 1,070–1,600 steps and achieving
+strong task completion.
+F. Full Ablations and Sensitivity Analysis
+This section supplements Section 4.3 and Table 3 of the
+main paper with the complete ablation configuration matrix,
+mechanism boundaries, and key parameter observations.
+F.1. Complete Configuration Matrix for Ablations
+and Controls
+Table S11 consolidates the planning, monitoring, prompt,
+and interface differences across all Table 3 ablation variants
+and the main-experiment direct-control baseline.
+F.2. Mechanism Boundaries of Core Ablation Vari-
+ants
+• GAP (Fixed Step = 10): Under unified Low reasoning,
+statically extends direct control from 5 to 10 steps with-
+out hierarchical planning, adaptive horizons, or within-
+batch interruption. Because it cannot shorten steps or
+brake midway during contact alignment, it suffers from
+open-loop blind spots during fine manipulation, causing
+sharp score degradation.
+• MATCH (w/o Planning): Retains all physical observa-
+18
+
+
+Table S9. System-level configuration comparison across evaluated methods.
+Method
+Reasoning & demos
+Action representation & control
+Observation & tool permissions
+MATCH (Ours)
+Low, Zero-Shot
+Variable-step, multi-granularity EEF control
+Three RGB views + local depth/SAM3 perception
+and step-level conditional monitoring (no skill
+library)
+GAP Direct
+XHigh, Zero-Shot
+Fixed 5-step, 14-DoF direct EEF control
+without hierarchical planning or monitoring
+Three RGB views for direct decisions; no VLA or
+local monitoring
+PhysicalRSI
+XHigh, Zero-Shot
+VLA combined with discrete operation tools
+Predefined discrete operation-skill interfaces
+RoboDawn
+High, 1-Demo
+Discrete operation tools guided by a single
+expert demonstration
+Discrete operation tools and task-demonstration
+input
+Table S10. Per-layout task scores, action batches, and control steps across all six RoboDojo tasks (Seed 0).
+MATCH (Ours)
+GAP Direct
+Task
+Layout
+Score
+Batches
+Steps
+Score
+Batches
+Steps
+Classify Objects By Language
+L0
+1.00
+145
+1,080
+0.40
+220
+1,100
+L1
+0.40
+173
+1,097
+0.00
+56
+257
+L2
+1.00
+140
+995
+1.00
+159
+791
+L3
+0.00
+172
+1,059
+0.00
+283
+1,100
+L4
+1.00
+145
+982
+1.00
+196
+978
+Mean
+0.68
+155.0
+1,042.6
+0.48
+182.8
+845.2
+Build Tower
+L0
+1.00
+148
+992
+0.10
+210
+1,050
+L1
+0.10
+138
+1,050
+0.00
+210
+1,050
+L2
+0.10
+146
+1,050
+0.30
+210
+1,050
+L3
+0.30
+156
+1,050
+0.10
+211
+1,050
+L4
+0.30
+142
+1,050
+0.10
+210
+1,050
+Mean
+0.36
+146.0
+1,038.4
+0.12
+210.2
+1,050.0
+Imitate Sorting Sequence
+L0
+1.00
+149
+1,425
+0.00
+90
+450
+L1
+1.00
+155
+1,510
+0.00
+22
+104
+L2
+0.30
+169
+1,600
+0.00
+76
+378
+L3
+1.00
+89
+1,070
+0.00
+11
+54
+L4
+—‡
+142
+—†
+0.00
+21
+98
+Mean
+0.825‡
+140.8
+1,401.3†
+0.00
+44.0
+216.8
+Arrange Largest Number
+Std L0
+1.00
+83
+700
+1.00
+176
+877
+Std L1
+1.00
+67
+433
+1.00
+147
+735
+Rand L0
+1.00
+66
+578
+0.30
+210
+1,050
+Rand L1
+1.00
+79
+515
+0.25
+210
+1,050
+Rand L2
+1.00
+65
+550
+0.30
+210
+1,050
+Mean
+1.00
+72.0
+555.2
+0.57
+190.6
+952.4
+Put Bottles Into Dustbin
+L0
+1.00
+74
+686
+0.40
+140
+700
+L1
+1.00
+45
+457
+1.00
+121
+602
+L2
+0.40
+78
+678
+0.00
+140
+700
+L3
+1.00
+67
+587
+0.00
+140
+700
+L4
+0.25
+88
+691
+0.40
+140
+700
+Mean
+0.73
+70.4
+619.8
+0.36
+136.2
+680.4
+Pack Objects Into Box
+L0
+0.50
+159
+1,300
+0.50
+260
+1,300
+L1
+1.00
+179
+1,300
+1.00
+222
+1,109
+L2
+0.50
+172
+1,300
+0.50
+260
+1,300
+L3
+0.25
+172
+1,300
+0.00
+260
+1,300
+L4
+0.25
+177
+1,300
+—‡
+192
+960
+Mean
+0.50
+171.8
+1,300.0
+0.50‡
+238.8
+1,193.8
+‡ Missing scores (logging anomaly): Due to logging anomalies in the official evaluation script, the raw evaluation records for MATCH L4 (Imitate Sorting Sequence) and GAP
+Direct L4 (Pack Objects Into Box) did not emit valid final scores (marked ---), even though both episodes executed normally (142 and 192 action batches, respectively, rather
+than crashing prematurely). Task means (0.825, rounded to 0.83 in Table 1 of the main paper, and 0.50) are therefore averaged over the four valid layouts L0–L3, whereas
+batch counts average all five layouts.
+† Missing steps: For the same official script logging anomaly, the raw log for MATCH L4 (Imitate Sorting Sequence) lacked a valid step count; the mean (1,401.3) averages
+L0–L3.
+tions (three RGB views, robot state, SAM3 perception,
+and monitoring feedback) while removing structured
+planning (Subtask decomposition, Operate specifi-
+cations, switching/reset protocols, and subtask budgets).
+Without persistent local constraints across batches, the
+model repeatedly re-infers strategy each turn, increasing
+decision batches and hurting long-horizon scores.
+• MATCH (w/o Monitoring): Retains hierarchical plan-
+ning and Large-/Fine-step action generation while dis-
+abling automated runtime monitoring (within-batch in-
+19
+
+
+Table S11. Complete configuration matrix for all ablation variants and direct-control baselines.
+Variant
+Planning / context
+Monitoring / perception
+Prompt & interface
+Reasoning
+MATCH (Full)
+Full hierarchy (Mission /
+Subtask / Operate) and
+switching protocol
+SAM3 perception + step-level
+conditional monitoring
+Full planning, multi-granularity
+action, and monitoring
+interfaces
+GPT-6 Astra
+(Low)
+MATCH (w/o Planning)
+Overall goal
+(mission outline) only;
+removes Subtask/Operate
+SAM3 perception + step-level
+conditional monitoring
+Overall-task prompt only;
+removes planning fields and
+ID-binding checks
+GPT-6 Astra
+(Low)
+MATCH (w/o
+Monitoring)
+Full hierarchical planning and
+operation specifications
+Automatic monitoring pipeline
+and interruption disabled
+Removes monitoring
+instructions, registration,
+review, and protection fields
+GPT-6 Astra
+(Low)
+GAP (Fixed Step = 10)
+Direct control + work history
+No automatic runtime monitoring
+Reuses GAP Direct prompt with
+fixed horizon increased from 5
+to 10 steps
+GPT-6 Astra
+(Low)
+GAP Direct (Fixed Step =
+5)
+Direct control + work history
+Three RGB views + robot state;
+no runtime monitoring
+Fixed 5-step direct-control
+prompt and interface
+GPT-6 Astra
+(XHigh)
+terruption, pre-step kinematic prediction, monitoring re-
+ports, and recovery gating), isolating the value of step-
+level closed-loop intervention over batch-level planning
+alone.
+F.3. Key-Parameter Sensitivity and Runtime Ob-
+servations
+Main-experiment and exploratory logs reveal three key pa-
+rameter behaviors:
+• Fine-step limit: Defaulting to 10 steps (observed max-
+imum: 10 steps/batch), enabling rapid visual feedback
+during contact alignment and anomaly recovery.
+• Large-step horizon: Advances adaptively with lower
+bound min(25, remaining steps) (observed maximum:
+44 steps/batch).
+In an exploratory run capping both
+modes at min(10, remaining steps) while retaining full
+planning and monitoring, long-range free-space mo-
+tion fragments into short batches and frequently trig-
+gers partial-progress fallback, substantially inflating de-
+cision overhead.
+• Adaptive monitoring thresholds:
+The model au-
+tonomously calibrates thresholds to contact risk, span-
+ning millimeter to centimeter scales—e.g., 25 mm rela-
+tive slip for bottle insertion, 25 mm pre-step proximity
+for tower building, 10 mm support disturbance for upper
+tower layers, and 35 mm proximity for digit blocks—
+demonstrating phase-aware tolerance adaptation.
+F.4. Attribution Summary
+Under unified Low reasoning, Table 3 cleanly isolates
+each component’s contribution: hierarchical planning (w/o
+Planning →Full) reduces redundant decisions and
+boosts long-horizon completion; step-level runtime mon-
+itoring (w/o Monitoring →Full) intercepts free-
+space slippage and multi-layer contact drift; and GAP
+(Fixed Step = 10) confirms that static step length-
+ening cannot trade off efficiency and precision. Crucially,
+MATCH (w/o Planning) retains the exact same RGB-
+D/SAM3 perception and monitoring pipeline as MATCH
+(Full) yet drops sharply in performance (mean score
+0.270 vs. 0.545), directly ruling out the hypothesis that
+MATCH’s gains stem solely from 3D perception. Because
+GAP Direct and MATCH in Table 1 differ in reasoning
+strength and system configuration, Table 1 reflects end-to-
+end system gains, whereas component-level attribution rests
+on Table 3.
+G. Runtime, Latency, and Token Analysis
+Action Batches quantify the frequency of high-level deci-
+sions. Although this metric does not correspond directly
+to wall-clock time, it is unaffected by fluctuations in net-
+work latency and server load, making it a central measure
+of multi-timescale scheduling efficiency. Because the main-
+experiment logs in Table S10 did not record wall-clock tim-
+ing or token telemetry, we conduct an additional instru-
+mented single-episode profiling run on Pack Objects Into
+Box (L1) to measure end-to-end runtime, API token usage,
+and per-invocation component latencies. These measure-
+ments illustrate how reducing action decision batches trans-
+lates into practical runtime and context-efficiency gains.
+G.1. End-to-End Runtime and Component-Level
+Latency
+In the instrumented single-episode comparison on Pack Ob-
+jects Into Box (L1) (Figure S1), both methods achieve a task
+score of 1.00, while MATCH (Low reasoning effort) com-
+pletes execution in 88.74 minutes compared with 117.53
+minutes for GAP Direct (XHigh reasoning effort), saving
+28.79 minutes (24.5%). Over this profiled run, MATCH
+requires 113 action batches compared with 222 for GAP
+Direct (a reduction of 49.1%); note that due to stochastic
+model sampling, this instrumented rerun uses fewer batches
+than the main-experiment run on the same layout in Ta-
+ble S10 (179 batches, also scoring 1.00), so we further an-
+20
+
+
+Wall-Clock Time
+Action Batches
+Total Tokens
+0
+20
+40
+60
+80
+100
+120
+140
+Time (min)
+117.53
+GAP Direct
+(XHigh)
+88.74
+MATCH
+(Low)
+−24.5%
+0
+50
+100
+150
+200
+250
+300
+# Action Batches
+222
+GAP Direct
+(XHigh)
+113
+MATCH
+(Low)
+−49.1%
+0
+5
+10
+15
+20
+25
+30
+35
+Tokens (Million)
+30.48
+GAP Direct
+(XHigh)
+15.01
+MATCH
+(Low)
+−50.8%
+Figure S1. Episode-level comparison of wall-clock time, action batches, and total token consumption between GAP Direct (XHigh) and
+MATCH (Low) on an additional instrumented profiling run of Pack Objects Into Box (L1), where both methods achieve a task score of
+1.00.
+alyze per-invocation latencies below to illustrate why re-
+duced decision frequency translates into general runtime
+savings.
+Component-level latency measurements from the same
+profiled run (Figure S2) further show that model responses
+are substantially more time-consuming per invocation than
+local processing:
+• Model response: 28.07 s per response on average.
+• Action submission (local tool processing, including
+retries): 2.47 s per invocation on average, including
+mean latencies of 1.71 s for inline object registration and
+0.473 s for retained IK path-preparation reports.
+• Monitoring evaluation: 0.277 s per evaluation on av-
+erage.
+5
+10
+15
+20
+25
+30
+Time (s)
+28.07 s
+(91.1%)
+2.47 s
+(8.0%)
+0.277 s (0.9%)
+Key Statistics (per invocation)
+Component
+Count
+Mean (s)
+Model response
+Action submission
+(including retries)
+Monitoring evaluation
+113
+113
+1,132
+28.07
+2.47
+0.277
+Figure S2. Average per-invocation latency of model responses,
+action submissions, and monitoring evaluations in MATCH. Per-
+centage shares are normalized by the sum of the three component
+means rather than cumulative episode runtime.
+The mean latency of a model response (28.07 s) is
+roughly an order of magnitude greater than that of an
+action submission (2.47 s) and two orders of magnitude
+greater than an individual monitoring evaluation (0.277 s).
+By combining adaptive Large-step execution with task-
+conditioned monitoring, MATCH reduces costly high-level
+action decisions by 24.6% on average across the main ex-
+periments. Even when monitoring triggers additional cor-
+rective batches in contact-intensive tasks, individual local
+evaluations remain lightweight relative to model responses.
+G.2. Episode-Level Token Consumption
+For the same profiled episode (Figure S3), MATCH (Low
+reasoning effort) substantially reduces both input and total
+token consumption relative to the original GAP Direct eval-
+uation (XHigh reasoning effort):
+• Input
+tokens:
+14,929,823
+for
+MATCH
+versus
+30,435,661 for GAP Direct, a reduction of 50.9%.
+• Cached input tokens: 12,908,800 for MATCH versus
+30,032,384 for GAP Direct.
+• Non-cached input tokens: 2,021,023 for MATCH ver-
+sus 403,277 for GAP Direct.
+• Output tokens: 81,274 for MATCH versus 45,543 for
+GAP Direct.
+• Total
+tokens:
+15,011,097
+for
+MATCH
+versus
+30,481,204 for GAP Direct, a reduction of 50.8%.
+This reduction aligns with fewer action decisions and
+subtask-scoped session resets, which keep historical con-
+text compact and prevent excessive token growth within a
+single long-running session. Reinitializing context at sub-
+task boundaries increases non-cached input tokens, while
+jointly generating planning updates, actions, and monitor-
+ing specifications increases output tokens; together, this de-
+sign maintains a compact context and cuts total token con-
+sumption by more than half while preserving the task score.
+Across the main experiments, MATCH also achieves a
+higher mean task score than GAP Direct, demonstrating
+strong overall efficiency across task performance, execution
+time, and token usage.
+21
+
+
+GAP Direct
+MATCH
+30.03 M
+(98.5%)
+12.91 M
+(86.0%)
+2.02 M
+(13.5%)
+Tokens (Million)
+Cached input
+Non-cached input
+Output
+Token Usage (Million)
+Component
+GAP Direct
+MATCH
+Cached input
+30.032
+12.909
+Non-cached input
+0.403
+2.021
+Output
+0.046
+0.081
+Total
+30.481
+15.011
+Figure S3.
+Token consumption breakdown for GAP Direct
+(XHigh) and MATCH (Low) on the instrumented Pack Objects
+Into Box (L1) run (cached input is a subset of input; reasoning to-
+kens are included in output).
+H. Qualitative Traces and Failure Analysis
+This section analyzes representative intervention traces,
+interruption statistics, and failure modes across our Ro-
+boDojo rollouts using logged execution telemetry and cam-
+era views. Throughout, B denotes submitted action batches
+and t denotes executed environment control steps.
+H.1. Representative Mid-Batch Intervention Traces
+Height-Deviation Interruption and Recovery (Pack Ob-
+jects Into Box, L2).
+As illustrated in Figure S4, while the
+right gripper carried a toothbrush across the cardboard box
+rim, B100 requested 35 Large-step cycles but was inter-
+rupted at step 6 (t = 669): the end-effector height dipped
+below 1.005 m and the estimated toothbrush-to-pad distance
+exceeded 25 mm.
+In B101, the model kept the gripper
+closed and issued 4 strictly vertical upward Fine-step cy-
+cles, clearing the rim before resuming transfer and placing
+the toothbrush inside the box facing left.
+Structure-Preserving Monitoring and Recovery (Build
+Tower, L0).
+As illustrated in Figure S5, during the lift-
+ing of a white support block in B47, one end of the pre-
+viously assembled base board was unintentionally lifted,
+threatening the stability of the existing structure. The pro-
+tection monitor tracks a point B on the base board, with
+an alarm condition defined as a vertical displacement ex-
+ceeding 8 mm or a lateral (x-axis) displacement exceeding
+12 mm.
+In B48, the model reversed the lifting motion,
+restoring the board to a near-horizontal configuration. It
+subsequently shifted the grasping position approximately
+21 mm outward while maintaining the gripper orientation,
+regrasped the support, performed a trial lift, and success-
+fully placed it on the base board.
+This case illustrates
+how structure-aware monitoring and adaptive regrasping
+can mitigate unintended disturbances to previously com-
+pleted subtasks.
+H.2. Per-Layout Breakdown of Mid-Batch Inter-
+ruptions
+To substantiate the multi-granularity scheduling statistics in
+Section 4.3 of the main paper, Table S12 audits all five Put
+Bottles Into Dustbin (L0–L4) main-experiment rollouts. An
+event is counted as an interruption when a Large-step batch
+executes at least one physical step and ends early due to
+a monitor trigger before exhausting its requested limit or
+executable plan (excluding zero-step blocks).
+Table S12. Per-layout audit of monitor-related mid-batch interrup-
+tions across Put Bottles Into Dustbin (L0–L4, MATCH Full).
+Layout Pos.-step Large Interruptions
+Next: Fine Next: Large
+L0
+36
+18
+6
+12
+L1
+22
+4
+4
+0
+L2
+32
+7
+6
+1
+L3
+33
+5
+5
+0
+L4
+32
+7
+7
+0
+Total
+155
+41 (26.5%) 28 (68.3%)
+13 (31.7%)
+Across the 41 interruptions, 39 were triggered by abnor-
+mality predicates (including pre-step predictive bounds) and
+2 by unavailable measurements. All 28 immediate Fine-
+step follow-ups executed to their requested short horizons.
+Among the 13 immediate Large-step follow-ups, 5 reached
+the target pose, 2 executed partial routes, and 6 were inter-
+rupted again.
+H.3. Limitations and Failure Attribution
+Table S13 summarizes the four recurring monitoring- and
+perception-level limitations observed in our execution logs.
+Figure S6 complements Table S13 with four representa-
+tive end-to-end failure trajectories spanning both monitor-
+ing gaps and higher-level planning or recovery bottlenecks:
+(a) a missing box-displacement monitor condition during
+arm withdrawal in Pack Objects Into Box (L0, correspond-
+ing to the monitor coverage gap in Table S13); (b) delayed
+bimanual utilization in Classify Objects By Language (L3),
+where the right arm did not begin handling watches un-
+til B102, leaving a watch unplaced at episode termination
+(t = 1,059); (c) a suboptimal post-interruption recovery
+choice in Put Bottles Into Dustbin (L2), where the planner
+set down a still-grasped yellow bottle outside the bin and
+incurred a costly regrasp; and (d) an unresolved slip alert in
+Build Tower (L2), where the robot spent its final 38 steps
+rotating in Fine-step mode without placing the upper board.
+Overall, runtime monitoring reliably returns control
+early upon predicted risk, missing perception, or realized
+disturbance, while ultimate task recovery further depends
+on tracking stability, predicate coverage, physical regrasp
+capability, and timely high-level recovery planning.
+22
+
+
+Height-deviation interruption and recovery  (Pack Objects Into Box, L2)
+Right gripper carrying
+the toothbrush across
+the cardboard box rim
+!
+End-effector height
+dipped below 1.005 m
+!
+Estimated
+toothbrush-to-pad
+distance exceeded 25 mm
+!
+Monitor interrupted
+the large-step transfer
+B99 · step 663
+Before interruption
+(large-step transfer)
+B100 · step 669
+Interruption
+(height & distance threshold)
+B101 · step 673
+Recovery
+(4 vertical fine-step cycles)
+B109 · step 717
+Successful placement
+(in the box, facing left)
+Observed issue: while the right gripper carried a toothbrush across the cardboard box rim, the end-effector height
+dipped below 1.005 m and the estimated toothbrush-to-pad distance exceeded 25 mm.
+Effect: B100 requested 35 large-step cycles but was interrupted at step 6 (t = 669) by the monitor.
+Recovery: in B101, the model kept the gripper closed and issued 4 strictly vertical upward fine-step cycles, clearing
+the rim before resuming transfer and placing the toothbrush inside the box facing left.
+Figure S4. Height-deviation interruption and recovery during toothbrush placement in Pack Objects Into Box (L2).
+Structure-preserving monitoring and recovery  (Build Tower, L0)
+B47 · step 337
+Right gripper lifts
+the white support
+Observed disturbance
+Base board tilts
+Protection monitor
+B: tracked point on the base board
+Alarm condition:
+|m(B.z) − ref(B.z)| > 8 mm
+OR
+|m(B.x) − ref(B.x)| > 12 mm
+If the condition is met:
+Interrupt the large-step motion
+and return control to the model.
+Step 327
+Before lift
+Initial structure
+Step 337
+Base-board tilt
+During B47
+Step 345
+Reverse lowering
+During B48
+Step 372
+Outward regrasp
+~21 mm outward
+Step 377
+Trial lift
+Same orientation
+Step 449
+Support placed
+After release
+Observed issue: Lifting the white support disturbed the previously placed base board.
+Recovery: The model lowered the support, shifted its grasp ~21 mm outward without changing gripper orientation,
+Monitoring role: Detect structural displacement and interrupt hazardous large-step motion before it progresses.
+then regrasped, performed a trial lift and placed the support on the board.
+Figure S5. Structure-preserving monitoring and recovery during support-block manipulation in Build Tower (L0).
+23
+
+
+Table S13. Taxonomy of recurring system limitations and failure sources supported by logged execution traces.
+Failure / limitation source
+Representative logged trace and mechanism
+Visual tracking drift
+Put Bottles Into Dustbin (L0, B27–B28): During the receiving arm’s approach, B27 was interrupted at 2/25 steps (t = 298). Visual
+review showed the tracker had switched identity to a nearby yellow bottle while the held white bottle remained stable; B28 dismissed
+the affected predicate and resumed the approach.
+Measurement unavailability
+Put Bottles Into Dustbin (L3, B27 and B61): Both batches halted early (t = 248, 550) because the required bottle-to-bin distance
+became unavailable, triggering conservative Fine-step fallback. A stationary refresh restored tracking after B27, whereas B61
+remained unavailable after the first Fine-step recovery batch.
+Monitor coverage gap
+Pack Objects Into Box (L0, B31): The cardboard box visibly shifted during empty-hand departure, yet B31 completed normally (33/45
+steps, t = 359) because the active rules monitored finger–box proximity and vertical shoe motion rather than direct box
+displacement. The subsequent turn detected the shift visually and scheduled a re-check.
+Physical retention loss
+Pack Objects Into Box (L0, B148): Truncated at 2/25 steps when the toy car’s tracked hand-relative displacement exceeded 15 mm.
+Wrist-camera review confirmed grasp loss; a subsequent regrasp briefly supported a trial lift before losing the car again, leaving
+placement incomplete.
+(a)  Pack Objects Into Box | L0
+B30  /  t=326
+Before withdrawal
+B31  /  t=359
+Box shifts during withdrawal
+B32  /  t=365
+Next batch approaches the car
+Missing monitor condition:  With no stop condition for box displacement, the gripper continued withdrawing after the box shifted.
+(b) Classify Objects By Language | L3
+B44  /  t=283
+Left arm working; right arm idle
+B102  /  t=587
+Right arm starts watch handling
+B172  /  t=1059
+Last frame: watch outside basket
+B172  /  t=1059
+Left wrist: watch still held
+Single-arm schedule:  The right arm first handled watches in batch 102. A watch was still outside its basket in the last frame.
+(c)  Put Bottles Into Dustbin | L2
+B36  /  t=350
+Right opens; left takes the bottle
+B37  /  t=358
+Left wrist: grip retained after stop
+B41  /  t=378
+Bottle set down outside the bin
+B76  /  t=648
+Bottle dropped into bin after regrasp
+Poor recovery choice:  The planner chose to set down the still-held yellow bottle, requiring a regrasp before it could be placed in the bin.
+(d)  Build Tower | L2
+B140  /  t=1002
+Gripper holds the upper board
+B141  /  t=1012
+Slip alert cuts the batch short
+B144  /  t=1037
+Fine-step rotation continues
+B146  /  t=1050
+Step limit: board still suspended
+Slip alert left unresolved:  The slip alert remained active. The robot spent its last 38 steps rotating in fine mode and did not place the board.
+Figure S6. Representative failure cases across four RoboDojo tasks: (a) missing monitor condition for box displacement in Pack Objects
+Into Box (L0); (b) delayed bimanual scheduling in Classify Objects By Language (L3); (c) suboptimal post-interruption recovery choice in
+Put Bottles Into Dustbin (L2); and (d) unresolved persistent slip alert near the step limit in Build Tower (L2).
+24
