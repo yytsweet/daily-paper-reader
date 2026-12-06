@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-05</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-06</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 19 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-05 19:03:18 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-06 18:52:46 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,9 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日筛选19篇机器人论文并精读7篇、速读12篇，重点聚焦通用机器人操作与VLA后训练。</p>
-<p>最值得看的是RoboMATCH的多时间尺度协调，以及SVA-WAM用子目标与视觉动作学习未来表征，速读可关注Zetta-RSR、SkilledVLA和RAPID。</p>
-<p>普通读者建议先读两篇8.0分精读，再按兴趣补看速读中的真实世界人形操作与技能融合方向。</p>
+<p>今日共筛选 19 篇论文，其中精读 7 篇、速读 12 篇，重点集中在视觉-语言-动作模型的高效适配与物理预测方向。最值得关注的是 ProLA 通过本体感知感知低秩适配来增强 VLA 模型（8.0/10），以及利用技能条件世界令牌提前预测物理后果，以支撑机器人操作（8.0/10）。普通读者可先看这两篇精读文章，再通过 AUC-CoT、MetricBridge 等速读文章，了解动作不确定性推理与跨本体迁移的思路。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -83,7 +81,7 @@
     <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="RoboMATCH: Monitoring-Augmented Task and Control Hierarchy for Adaptive Multi-Timescale Coordination in Generalist Robot Manipulation">RoboMATCH: Monitoring-Augmented Task and Control Hierarchy for Adaptive Multi-Timescale Coordination in Generalist Robot Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="SVA-WAM: Learning Future Representations for World Action Models via Subgoals and Visual-Action">SVA-WAM: Learning Future Representations for World Action Models via Subgoals and Visual-Action</span></li><li><span class="dpr-home-dashboard-paper-title" title="T4CT: Learning to Act from Test-Time Associative Memory">T4CT: Learning to Act from Test-Time Associative Memory</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="ProLA: Proprioception-Aware Low-Rank Adaptation for Vision-Language-Action Models">ProLA: Proprioception-Aware Low-Rank Adaptation for Vision-Language-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="Anticipating Physical Consequences: Skill-Conditioned World Tokens for Robotic Manipulation">Anticipating Physical Consequences: Skill-Conditioned World Tokens for Robotic Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="KnowinAgent-for-RoboDojo Technical Report">KnowinAgent-for-RoboDojo Technical Report</span></li></ul>
   </div>
   <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>7</strong></span></div>
 </section>
@@ -96,7 +94,7 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Zetta-RSR: Scaling VLA Post-Training with Interface-Guided Real-Sim-Real Data Collection">Zetta-RSR: Scaling VLA Post-Training with Interface-Guided Real-Sim-Real Data Collection</span></li><li><span class="dpr-home-dashboard-paper-title" title="SkilledVLA: Integrating Classical Skills into Vision-Language-Action Models">SkilledVLA: Integrating Classical Skills into Vision-Language-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="RAPID: Architecture-Agnostic Post-Training for Real-World Humanoid Manipulation">RAPID: Architecture-Agnostic Post-Training for Real-World Humanoid Manipulation</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="AUC-CoT: Action-Uncertainty-Conditioned Chain-of-Thought Reasoning for Vision-Language-Action Models">AUC-CoT: Action-Uncertainty-Conditioned Chain-of-Thought Reasoning for Vision-Language-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="MetricBridge: Metric State Readout from a Frozen Embodied Model for Multi-Embodiment Manipulation">MetricBridge: Metric State Readout from a Frozen Embodied Model for Multi-Embodiment Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="RCVA: Reality-Consistent Visual Augmentation for Trajectory-Compatible Task Transfer and Instruction Grounding in VLA Models">RCVA: Reality-Consistent Visual Augmentation for Trajectory-Compatible Task Transfer and Instruction Grounding in VLA Models</span></li></ul>
   </div>
   <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>12</strong></span></div>
 </section>
