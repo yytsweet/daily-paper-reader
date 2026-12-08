@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-06</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-08</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 19 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-06 18:52:46 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-08 19:47:14 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日共筛选 19 篇论文，其中精读 7 篇、速读 12 篇，重点集中在视觉-语言-动作模型的高效适配与物理预测方向。最值得关注的是 ProLA 通过本体感知感知低秩适配来增强 VLA 模型（8.0/10），以及利用技能条件世界令牌提前预测物理后果，以支撑机器人操作（8.0/10）。普通读者可先看这两篇精读文章，再通过 AUC-CoT、MetricBridge 等速读文章，了解动作不确定性推理与跨本体迁移的思路。</p>
+<p>2026-12-08 日报精选 19 篇机器人学习论文，精读 7 篇、速读 12 篇，重点聚焦 VLA 与分层控制。最值得看的是两篇 9.0 分工作：带程序记忆的混合主动分层机器人控制，以及面向配电作业的进度引导、执行感知 VLA 框架 PowerVLA。普通读者可先读这两篇精读文章，再沿速读中的视频预训练与执行经验检索方向延伸。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -81,7 +81,7 @@
     <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="ProLA: Proprioception-Aware Low-Rank Adaptation for Vision-Language-Action Models">ProLA: Proprioception-Aware Low-Rank Adaptation for Vision-Language-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="Anticipating Physical Consequences: Skill-Conditioned World Tokens for Robotic Manipulation">Anticipating Physical Consequences: Skill-Conditioned World Tokens for Robotic Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="KnowinAgent-for-RoboDojo Technical Report">KnowinAgent-for-RoboDojo Technical Report</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Mixed-Initiative Hierarchical Robot Control with Procedural Memory">Mixed-Initiative Hierarchical Robot Control with Procedural Memory</span></li><li><span class="dpr-home-dashboard-paper-title" title="PowerVLA: A Progress-Guided and Execution-Aware Vision-Language-Action Framework for Power Distribution Operations">PowerVLA: A Progress-Guided and Execution-Aware Vision-Language-Action Framework for Power Distribution Operations</span></li><li><span class="dpr-home-dashboard-paper-title" title="Compositional Scene-Task Transfer for Multi-Task Multi-Scene Robot Learning">Compositional Scene-Task Transfer for Multi-Task Multi-Scene Robot Learning</span></li></ul>
   </div>
   <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>7</strong></span></div>
 </section>
@@ -94,9 +94,9 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="AUC-CoT: Action-Uncertainty-Conditioned Chain-of-Thought Reasoning for Vision-Language-Action Models">AUC-CoT: Action-Uncertainty-Conditioned Chain-of-Thought Reasoning for Vision-Language-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="MetricBridge: Metric State Readout from a Frozen Embodied Model for Multi-Embodiment Manipulation">MetricBridge: Metric State Readout from a Frozen Embodied Model for Multi-Embodiment Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="RCVA: Reality-Consistent Visual Augmentation for Trajectory-Compatible Task Transfer and Instruction Grounding in VLA Models">RCVA: Reality-Consistent Visual Augmentation for Trajectory-Compatible Task Transfer and Instruction Grounding in VLA Models</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Praxis-1: From Video Pretraining to Robot Control">Praxis-1: From Video Pretraining to Robot Control</span></li><li><span class="dpr-home-dashboard-paper-title" title="CARE-VLA: Context-Aware Retrieval of Execution Experience for Agentic VLA Planning">CARE-VLA: Context-Aware Retrieval of Execution Experience for Agentic VLA Planning</span></li><li><span class="dpr-home-dashboard-paper-title" title="StriPE: A Phase-Aware Two-Stage Training Framework for Effective and Efficient Robotic Manipulation">StriPE: A Phase-Aware Two-Stage Training Framework for Effective and Efficient Robotic Manipulation</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>12</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>10</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>2</strong></span></div>
 </section>
 </div>
 

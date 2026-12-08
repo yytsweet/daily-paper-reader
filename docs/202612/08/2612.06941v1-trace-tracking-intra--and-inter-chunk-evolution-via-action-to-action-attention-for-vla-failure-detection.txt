@@ -1,0 +1,2464 @@
+TRACE: Tracking Intra- and Inter-Chunk Evolution
+via Action-to-Action Attention for VLA Failure Detection
+Mingxiang Shen, Tianhao Lyu, Yutong Fu, Yuting Chen, Qingchen Li,
+Guanglei Ding, Jiajia Chen, Yijia Zhang∗, Guanghui He, Ningyi Xu∗
+Abstract
+Vision-language-action (VLA) policies enable language-
+conditioned robotic manipulation, yet may still fail silently
+during closed-loop execution, where mis-grasps, stagnation,
+or collisions lead to unpredictable consequences and call for
+reliable online failure detection. Existing detectors commonly
+rely on external vision-language models, repeated action sam-
+pling, or compact policy-internal representations; the former
+two incur substantial overhead, while the latter discard the
+dependencies among future actions within each chunk. We
+show that these dependencies are directly exposed by action-
+to-action attention in the VLA action expert, and that their evo-
+lution provides a signal of execution health: successful rollouts
+exhibit regular, progress-tracking dynamics, whereas failures
+are often precededby stalled,oscillatory,or dispersedpatterns.
+Based on this observation, we propose TRACE (Tracking
+Intra- and Inter-Chunk Evolution), a lightweight online de-
+tector that extracts relational information within each action
+chunk and causally models its temporal evolution across suc-
+cessive replanning steps. TRACE reuses attention maps from
+a single policy forward pass, requiring neither external VLMs
+nor repeated sampling. Across π0, π0.5, and RhinoVLA on
+LIBERO and real-world tasks, TRACE achieves the strongest
+overall accuracy and timeliness among all compared detectors
+and generalizes to unseen tasks, with negligible inference-
+latency overhead.
+1
+Introduction
+Vision-language-action (VLA) models map camera observa-
+tions, robot state, and a natural-language instruction to robot
+actions, and have become a practical interface for language-
+conditioned manipulation (Zitkovich et al. 2023; Kim et al.
+2024; Octo Model Team et al. 2024). Within this family,
+flow-matching-based policies, represented by the π0 and π0.5
+series (Black et al. 2024, 2025), have achieved strong perfor-
+mance and become a mainstream VLA architecture, owing in
+part to their ability to model continuous, multimodal action
+distributions: starting from a sequence of random noise, the
+policy integrates a learned velocity field—the flow-matching
+process—to generate an action chunk, a short sequence of
+future actions that the robot executes before the next policy
+query.
+Although existing VLA models possess a certain degree
+of generalization, they may still fail to complete tasks during
+closed-loop execution because of mis-grasping, stagnation,
+∗Corresponding authors.
+(a) Observation-based
+verification
+External
+VLM
+Input signals: observations
+Heavyweight
+Late detection via observation
+(b) Trajectory-uncertainty
+monitoring
+executed trajectory
+sampled futures
+Input signals: action / trajectory
+uncertainty
+Discards rich internal signals
+Costly repeated sampling
+(c) Policy internal
+representation-based
+VLA
+⋯
+internal features
+obs.
+lang.
+Input signals: internal policy
+features
+Lightweight and low-latency
+Early failure evidence
+Inside (c)
+Other internal methods (e.g. SAFE)
+Hidden states of successive chunks
+⋯
++
+⋯
++
+⋯
+MLP / LSTM
+Failure score
+Mainly focus on inter-chunk information,
+discard action-to-action relations
+Less sensitive to future action-plan consistency
+TRACE (ours)
+Attention maps of successive chunks
++
++
+⋯
+Intra-chunk Feature Extraction
+Inter-chunk Causal Modeling
+Failure score
+Focus both within and across chunks
+Sensitive to future action-plan consistency
+?
+!
+!
+!
+Figure 1: Comparison of VLA failure-detection paradigms.
+External verification (a) is heavyweight and late; uncer-
+tainty monitoring (b) needs costly repeated sampling; inter-
+nal methods (c) are lightweight and early. Within (c), prior
+detectors compress each chunk into a 1D vector, whereas
+TRACE tracks 2D action-to-action attention maps across
+chunks.
+or collisions (Agia et al. 2024; Liu, Bahety, and Song 2023).
+Moreover, after a failure occurs, standard VLA policies often
+lack the ability to perceive it: with no explicit error signal,
+the policy may fall into repeated attempts or other abnormal
+behaviors, leading to unpredictable consequences (Gu et al.
+2025; Zheng et al. 2026). A detector that can promptly deter-
+mine whether a VLA policy has entered a failure state during
+execution is therefore essential for deployment.
+Existing VLA failure-detection methods follow three main
+paradigms (Figure 1). Observation-based verification uses
+arXiv:2612.06941v1  [cs.RO]  4 Dec 2026
+
+
+an external vision-language model (VLM), separate from
+the VLA policy, to judge a rollout from rendered frames (Du
+et al. 2023; Liu, Bahety, and Song 2023; Duan et al. 2024),but
+incurs substantial computation and GPU-memory overhead
+and typically reacts only after a failure becomes visually ap-
+parent. Trajectory-uncertainty monitoring estimates failure
+risk from uncertainty or inconsistency in predicted actions
+and trajectories (Agia et al. 2024; Römer et al. 2025). Some
+methods require repeated action sampling, while others rely
+only on output-level trajectory signals and leave the VLA’s
+rich internal features unused. Policy internal representation-
+based detection combines low overhead with timely detec-
+tion: it assesses latent features produced during the VLA’s
+normal forward pass, as in SAFE, TDQC, and Hide-and-
+Seek (Gu et al. 2025; Francis-Meretzki et al. 2026; Park
+et al. 2026).
+However, most existing internal-feature detectors focus on
+temporal relationships across action chunks. They typically
+extract hidden states from the policy at successive control
+steps and model their temporal evolution to identify abnormal
+execution. Such methods capture inter-action-chunk dynam-
+ics but seldom consider intra-chunk structure, and thus leave
+the relationships among future actions within each chunk
+less explicit. We therefore seek to model temporal evolution
+while also preserving intra-action-chunk action-to-action re-
+lationships. To obtain these relationships, we turn to action-
+to-action attention maps. They are readily available from the
+policy’s normal forward pass, and attention weights directly
+quantify information exchange and dependencies among ac-
+tion tokens, making them a natural representation of the re-
+lational structure within an action chunk.
+We find that successful and failed rollouts exhibit clearly
+different attention dynamics. During successful execution,
+the attention maps evolve in a stable, regular manner as the
+task progresses. Failed rollouts, by contrast, often exhibit
+abnormal dynamics, such as stalled attention patterns, oscil-
+lation, and diffusion. These anomalies often emerge before
+the terminal failure becomes observable. We therefore use
+the temporal evolution of action-to-action attention as a di-
+rect internal signal for assessing the execution state of a VLA
+rollout.
+To exploit this signal, we propose TRACE (Tracking Intra-
+and Inter-Chunk Evolution), a lightweight relation-aware
+temporal failure detector composed of two components.
+First, a feature extractor captures action-to-action correla-
+tions from each attention map, modeling the dependencies
+within an action chunk. A causal temporal model then pro-
+cesses these features across consecutive control steps to cap-
+ture the dynamics between action chunks and predict failure
+risk online using only current and past information.
+Based on this architecture, we build an online failure-
+detection system that runs alongside the VLA policy with
+low overhead. Systematic experiments in simulation and on a
+real-robot platform, covering π0, π0.5, and RhinoVLA with a
+Qwen3-VL backbone (Zhang et al. 2026), show that TRACE
+has a better overall performance than the baselines on AUC,
+bACC, and TWA and remains effective across policy archi-
+tectures and deployment settings.
+Our contributions are:
+• We analyze action-to-action attention in the action expert
+of flow-matching-based VLAs and reveal a strong associ-
+ation between its temporal evolution and rollout failures.
+• We propose TRACE, a lightweight causal detector that
+learns failure-relevant intra- and inter-chunk dynam-
+ics from action-to-action attention map sequences and
+achieves the best overall performance in both simulation
+and real-robot experiments.
+• We integrate TRACE into a VLA closed-loop control
+system for online failure detection and measure its effect
+on closed-loop action throughput.
+2
+Related Work
+Vision-Language-Action Policies.
+VLA policies map
+multimodal observations and language instructions to robot
+actions (Zitkovich et al. 2023; Kim et al. 2024; Octo Model
+Team et al. 2024). Flow-matching policies such as π0 and π0.5
+generate continuous action chunks by integrating a learned
+velocity field and currently define the state of the art in gen-
+eralist manipulation (Black et al. 2024, 2025). Our work
+assumes a fixed, pretrained flow-matching VLA and studies
+online failure detection during its deployment.
+Failure Detection for Vision-Language-Action Models.
+Existing VLA failure detection methods can be broadly
+categorized into three groups: observation-based verifica-
+tion, trajectory-uncertainty monitoring, and policy internal
+representation-based detection.
+Observation-based verification methods use external per-
+ception or reasoning models to assess task success. Rep-
+resentative works include SuccessVQA (Du et al. 2023),
+REFLECT (Liu, Bahety, and Song 2023), AHA (Duan
+et al. 2024), Code-as-Monitor (Zhou et al. 2025), I-
+FailSense (Grislain et al. 2026), and Robometer (Liang et al.
+2026), which leverage VLMs, LLMs, or geometric con-
+straints for failure detection and task-success prediction. Such
+methods rely on additional visual-model inference and thus
+incur non-negligible overhead.
+Trajectory-uncertainty monitoring methods estimate pol-
+icy reliability from uncertainty or inconsistency in predicted
+actions and trajectories. Existing approaches include meth-
+ods such as STAC (Agia et al. 2024) and FIPER (Römer et al.
+2025). Some require repeated action sampling, whereas oth-
+ers monitor only output-level trajectory signals, leaving the
+VLA’s rich internal features unused.
+Policy internal representation-based detection methods ex-
+ploit latent features from VLA models for lightweight on-
+line monitoring. Representation-based metrics such as Ma-
+halanobis distance (Lee et al. 2018) and cosine k-NN (Gu
+et al. 2025), as well as learned detectors including FAIL-
+Detect (Xu et al. 2025), SAFE (Gu et al. 2025), and
+TDQC (Francis-Meretzki et al. 2026), together with Hide-
+and-Seek (Park et al. 2026), demonstrate that internal policy
+representations encode information relevant to failure de-
+tection. However, these methods typically compress policy
+states or action sequences into compact representations and
+do not explicitly model the structured interactions among
+action tokens within predicted action chunks. In contrast,
+
+
+Figure 2: Layer-12 action-to-action attention during a suc-
+cessful rollout (top) and a failing rollout (bottom). Each step
+pairs the simulator frame with the head-averaged attention
+map (query actions as rows, key actions as columns). Blue
+dots mark the mass centers of the clustered attention.
+our method preserves the action expert’s action-to-action at-
+tention as the intra-chunk structure and tracks its evolution
+across chunks.
+3
+Insight: Attention Drift as a Failure Signal
+Attention maps have long been read as a window into how
+transformer models organize their computation (Clark et al.
+2019; Olsson et al. 2022; Xiao et al. 2024). In a flow-
+matching VLA, it is natural to turn to the action expert’s
+action-to-action attention: each entry quantifies how strongly
+one action token attends to another, so the map reveals the
+information exchange during chunk generation and reflects
+the policy’s short-horizon organization of upcoming actions
+within the chunk. This is the structure that compact hidden-
+state summaries discard, and our ablation confirms its value:
+replacing the maps with pooled hidden states degrades de-
+tection on all three metrics (Section 5.6). We examine how
+these maps evolve as the rollout proceeds.
+In Figure 2, below each frame is the layer-12 attention
+map captured at that replanning step (the layer choice is
+analyzed in Section 5.6). Entry (i, j) is the attention between
+the actions planned for steps t+i and t+j: the brighter the
+entry, the more tightly the policy couples the two future
+actions, and bright regions typically gather actions serving
+the same upcoming moment, e.g., the steps around a grasp.
+To track how this structure evolves, we mark the mass
+center of each map with a blue dot. Since the origin of each
+map is the current time step, the same action–action entry
+shifts toward the upper left as execution steps forward. In
+successful rollouts, the dots indeed move steadily toward the
+origin (Figure 2, top), meaning that the coupling between the
+same pair of actions barely changes across steps—the policy
+holds one consistent short-horizon plan and executes through
+it.
+In failed rollouts, the dots lose this regularity: they stall,
+wander, or slip backward while the attention mass disperses
+(Figure 2, bottom; Appendix C renders a full failing episode
+frame by frame). The couplings among the same future ac-
+tions are being continually revised, indicating that the pol-
+icy fails to maintain a coherent plan. These anomalies often
+emerge well before failure is evident in the task outcome, so
+the stability of this drift provides a natural signal for online
+failure detection.
+Based on this observation, we design TRACE, a
+lightweight detector: at each replan, a convolutional encoder
+compresses the selected layer’s attention map into a compact
+vector, reading off the intra-chunk organization captured by
+the snapshot. A causal Transformer then models the inter-
+chunk evolution of this vector sequence, tracking whether
+the plan keeps flowing forward; because it attends only to
+chunks generated so far, its judgment is available online by
+construction. TRACE emits a failure score at every execution
+step. The next section formalizes this pipeline.
+4
+Method
+4.1
+Preliminaries
+A VLA policy πθ maps an observation ot and a language in-
+struction g to robot actions. Flow-matching VLAs (Black
+et al. 2024, 2025) generate an action chunk At
+=
+(at, . . . , at+H−1) ∈RH×da, where H is the chunk length
+and da is the action dimension. Starting from A(0)
+t
+∼
+N(0, I), the policy uses Nd Euler steps to integrate a learned
+velocity field over flow time τ ∈[0, 1]:
+A(τ+δ)
+t
+= A(τ)
+t
++ δ vθ(A(τ)
+t
+, τ | ot, g),
+δ = 1/Nd.
+The velocity field is produced by an L-layer Transformer
+action expert. At denoising step n, its hidden states evolve as
+X(ℓ)
+t,n = F (ℓ)(X(ℓ−1)
+t,n
+),
+ℓ= 1, . . . , L,
+where X(ℓ)
+t,n is the token representation after layer ℓand F (ℓ)
+is the corresponding Transformer layer. The self-attention
+module of each F (ℓ) computes attention weights among
+all tokens, of which we focus only on the action-to-action
+part—the sub-block whose queries and keys are both action
+tokens—denoted
+M (ℓ)
+t,n ∈[0, 1]Nh×H×H,
+where Nh is the number of attention heads. The robot ex-
+ecutes the first ∆r actions before replanning. A rollout is
+successful if the task predicate is satisfied before timeout
+and failed otherwise.
+4.2
+Architecture
+As shown in Figure 3, the detector fϕ consists of two com-
+ponents: intra-chunk signal extraction and inter-chunk causal
+
+
+Figure 3: TRACE architecture.
+modeling. At each replanning step t, its input is the selected-
+layer attention averaged over denoising steps and normalized
+per head with training-set statistics,
+zt = Norm
+ 
+1
+Nd
+Nd
+X
+n=1
+M (ℓ⋆)
+t,n
+!
+∈RNh×H×H,
+and its output is
+pfail,t = fϕ(z1:t) ∈[0, 1],
+the predicted probability that the current rollout will ulti-
+mately fail, using only current and past signals.
+Intra-chunk signal extraction.
+A small CNN with Bs
+strided convolution blocks encodes each zt into a df-
+dimensional embedding that summarizes the action-to-action
+dependencies within the current chunk. A suitable layer ℓ⋆
+can be selected either by visually inspecting the attention
+drift or by the heuristic criterion in Section 5.6.
+Inter-chunk causal modeling.
+A Bt-layer Transformer
+with causal attention and rotary position embeddings (RoPE)
+aggregates the embedding sequence into a representation ut
+that attends only to steps 1, . . . , t. Two output heads share
+this trunk and differ only in their final MLPs: a failure head
+pfail,t = σ(hfail(ut)) and a progress head ˆρt = hprog(ut),
+whose stalling progress estimate directly reflects the hesi-
+tation of the Insight section; Section 5.6 shows it improves
+overall detection.
+From score to trigger.
+At deployment, the raw probability
+is converted into a discrete alarm by smoothing and tempo-
+ral confirmation. With an exponential-moving-average coef-
+ficient α ∈(0, 1], the smoothed score is
+st = α pfail,t + (1 −α) st−1,
+initialized at the first raw score, and the alarm fires at the first
+step t such that st′ > τ for all t′ ∈{t −k + 1, . . . , t}: the
+smoothed score must exceed the threshold τ for k consecutive
+replanning steps. The operating rule is specified by (τ, k, α)
+and calibrated on validation rollouts; larger τ and k and
+smaller α all make the alarm more conservative.
+4.3
+Training Details
+We train with rollout-level outcome labels: successful roll-
+outs receive failure label 0 at every replanning step, and
+Algorithm 1 Online attention-map failure detection
+Require: policy πθ, detector fϕ, rule (τ, k, α)
+1: c ←0
+2: for replanning step t = 1, 2, 3, . . . do
+3:
+At, ˜
+Mt ←πθ(ot, g) {one forward pass; ˜
+Mt: layer-ℓ⋆
+attention}
+4:
+zt ←Norm
+ cropH(meandenoise( ˜
+Mt))
+
+5:
+pt ←fϕ(z1:t) {causal; uses current and past maps
+only}
+6:
+st ←α pt + (1 −α) st−1 {s1 = p1}
+7:
+if st > τ then
+8:
+c ←c + 1
+9:
+else
+10:
+c ←0
+11:
+end if
+12:
+if c ≥k then
+13:
+raise failure alarm {monitor or halt}
+14:
+end if
+15:
+execute the first ∆r actions of At
+16: end for
+failed rollouts receive label 1. This supervision is coarse—
+early frames of a failed rollout may not yet contain evidence
+of failure—so we evaluate the detector as an online alarm
+rather than assuming every frame is separable (Appendix A
+additionally reports a label-refinement study that estimates a
+latent failure onset).
+The loss combines the two heads,
+L = Lfail + λp Lprog + λm Lmono,
+where Lfail is class-weighted binary cross-entropy between
+pfail,t and the rollout outcome, with weights inversely pro-
+portional to class frequency so that the rarer failures are not
+swamped; Lprog is a Huber loss regressing ˆρt to the nor-
+malized timestep t/T on successful rollouts only (on failed
+rollouts progress is undefined and the term is masked); and
+Lmono = P
+t max(0, ˆρt−1 −ˆρt) is a monotonicity regu-
+larizer encouraging progress estimates that only accumulate
+(λp = 1, λm = 0.5). RoPE’s relative positions discourage
+the trivial strategy of counting absolute timesteps, which the
+progress objective would otherwise invite.
+4.4
+Online Deployment
+Algorithm 1 summarizes the online deployment loop, which
+takes the policy πθ, the detector fϕ, and the rule (τ, k, α) as
+input and raises a failure alarm online. Lines 3–5 form the
+core: each policy forward pass yields the action chunk and the
+layer-ℓ⋆attention, which is reduced to zt and scored by fϕ;
+the remaining lines apply the smoothing-and-confirmation
+rule. Since TRACE reuses attention from the policy’s normal
+forward pass, it requires no additional policy queries and
+incurs minimal overhead (Section 5.5).
+5
+Experiments
+5.1
+Experimental Setup
+Simulation.
+We evaluate on LIBERO (Liu et al. 2023),
+using LIBERO-10 as the main benchmark and the goal, ob-
+
+
+ject, and spatial suites for cross-suite evaluation. Experiments
+cover the π0 and π0.5 series (Black et al. 2024, 2025), and
+RhinoVLA (Zhang et al. 2026), whose VLM backbone is
+Qwen3-VL. We report seen-task validation and unseen-task
+test results; calibration conventions are stated with each table
+and detailed in Appendix A.
+Real robot.
+Real-world experiments use our fine-tuned
+π0.5 policy deployed on an AgiBot manipulator (AgiBot-
+World-Contributors et al. 2025). The tasks are language-
+conditioned pick-and-place operations, including single and
+multiple grasps, different target objects, and different object
+colors. Full settings are provided in Appendix A.
+Comparisons.
+We compare representatives of all three
+paradigms: Robometer (Liang et al. 2026) for observation-
+based verification, evaluated on paired rollouts (proto-
+col in Appendix A); FIPER (Römer et al. 2025) for
+trajectory-uncertainty monitoring; and SAFE (Gu et al.
+2025), TDQC (Francis-Meretzki et al. 2026), Hide-and-
+Seek (Park et al. 2026), and training-free embedding base-
+lines for policy internal representation-based detection, all
+evaluated on shared rollouts. SAFE refers to its LSTM vari-
+ant in the simulation tables. Because SAFE reports similar
+MLP and LSTM performance while the MLP’s cumulative
+score can encode rollout length, detailed SAFE-MLP com-
+parisons are deferred to Appendix A. Hide-and-Seek is not
+open-sourced, so we quote its published results where avail-
+able.
+5.2
+Metrics
+We report three complementary metrics: episode AUC for
+threshold-free discrimination, bACC for class-balanced per-
+formance at the deployed rule, and TWA for evaluating alarm
+timeliness.
+AUC.
+Episode-level ROC-AUC computed from the max-
+imum online failure score in each rollout. It measures how
+well failed rollouts are ranked above successful ones, inde-
+pendently of a decision threshold.
+bACC.
+Balanced accuracy at the deployed rule, bACC =
+1
+2(TPR + TNR). It gives equal weight to detecting failed
+rollouts and correctly classifying successful ones, making it
+suitable for imbalanced data.
+TWA.
+Balanced timestep-wise accuracy, introduced by
+FIPER (Römer et al. 2025), is
+TWA = 1
+2
+ 
+1
+|P|
+X
+i∈T P
+
+1 −ti
+T
+
++ |T N|
+|N|
+!
+,
+where P and N are failed and successful rollouts, ti is the
+first alarm time, and T is the evaluation horizon. Undetected
+failures receive zero credit, so TWA rewards early correct
+alarms while penalizing missed failures and false alarms.
+Following FIPER, we refer to this balanced form as TWA.
+5.3
+Simulation
+π series on LIBERO-10.
+Table 1 compares detectors un-
+der π0 and π0.5. TRACE ranks first in AUC and bACC across
+Seen
+Unseen
+Method
+AUC↑bACC↑TWA↑AUC↑bACC↑TWA↑
+π0 policy
+Ours
+.992
+.965
+.821
+.975
+.904
+.674
+SAFE NeurIPS’25
+.928
+.920
+.806
+.685
+.574
+.514
+Hide-and-Seek†
+—
+.885
+.693
+—
+.892
+.705
+TDQC ICML’26
+LSTM-TD0
+.988
+.957
+.791
+.838
+.738
+.592
+MLP-TD0
+.962
+.915
+.802
+.668
+.542
+.471
+Mahalanobis NeurIPS’18
+.977
+.942
+.836
+.774
+.683
+.559
+Cosine k-NN
+.958
+.926
+.809
+.604
+.503
+.470
+FIPER NeurIPS’25
+.920
+.881
+.618
+.807
+.590
+.400
+π0.5 policy
+Ours
+.990
+.934
+.699
+.964
+.864
+.616
+SAFE NeurIPS’25
+.778
+.763
+.640
+.681
+.618
+.497
+Hide-and-Seek
+—
+—
+—
+—
+—
+—
+TDQC ICML’26
+LSTM-TD0
+.954
+.913
+.694
+.897
+.840
+.678
+MLP-TD0
+.924
+.867
+.676
+.754
+.663
+.544
+Mahalanobis NeurIPS’18
+.901
+.818
+.713
+.706
+.500
+.500
+Cosine k-NN
+.800
+.780
+.653
+.457
+.468
+.428
+FIPER NeurIPS’25
+.881
+.873
+.640
+.826
+.543
+.420
+Table 1: Failure detection with the π series on LIBERO-
+10 (seen/unseen). SAFE denotes its LSTM variant; † marks
+paper-reported results from unavailable code.
+Method
+AUC↑
+bACC↑
+TWA↑
+Med. fire↓
+Ours
+.982
+.935
+.705
+.505
+Robometer RSS’26
+.968
+.895
+.651
+.549
+Table 2: Paired TRACE–Robometer comparison on 200
+LIBERO-10 rollouts under the same π0.5 policy. Med. fire is
+the normalized first-alarm position among correctly detected
+failures (lower is earlier).
+all policy–split settings and first or second in TWA. Under the
+matched π0.5 protocol, it improves AUC over the strongest
+baseline by 3.6 points on seen tasks and 6.7 points on unseen
+tasks. The main split holds out tasks {0, 3, 9} as unseen. Ap-
+pendix D reports results for five alternative splits. Table 2
+additionally compares TRACE with Robometer, an external
+4B video-language reward model, on 200 paired LIBERO-
+10 rollouts under the same π0.5 policy. TRACE outperforms
+Robometer across all detection metrics and alarms slightly
+earlier.
+π0.5 on all four LIBERO suites.
+Using the same held-out
+task IDs, one detector is trained jointly on the seen tasks of
+all four LIBERO suites.
+Despite their heterogeneous trajectory lengths, Table 3
+shows that TRACE maintains strong generalization, with
+unseen-task AUC ranging from .825 to 1.000 across suites.
+RhinoVLA on LIBERO-10.
+RhinoVLA (Zhang et al.
+2026) replaces the PaliGemma-family backbone with
+Qwen3-VL. In Table 4, TRACE leads seen-task AUC and
+bACC; on unseen tasks, it achieves the best TWA while re-
+maining within .005 of the best AUC. This indicates that
+attention drift remains informative across VLM backbones.
+
+
+Seen
+Unseen
+Suite
+AUC↑bACC↑TWA↑AUC↑bACC↑TWA↑
+LIBERO-10
+.990
+.977
+.776
+.987
+.981
+.699
+Goal
+1.000
+1.000
+.791
+.825
+.845
+.589
+Object
+1.000
+1.000
+.775
+.938
+.938
+.754
+Spatial
+1.000
+1.000
+.803 1.000
+1.000
+.663
+Table 3: Cross-suite failure detection with π0.5 on seen and
+unseen tasks (mean over three seeds).
+Seen
+Unseen
+Method
+AUC↑bACC↑TWA↑AUC↑bACC↑TWA↑
+Ours
+.984
+.943
+.682
+.966
+.859
+.629
+SAFE NeurIPS’25
+.963
+.907
+.681
+.959
+.839
+.592
+Hide-and-Seek
+—
+—
+—
+—
+—
+—
+TDQC ICML’26
+LSTM-TD0
+.978
+.942
+.649
+.945
+.762
+.552
+MLP-TD0
+.929
+.868
+.605
+.872
+.749
+.601
+Mahalanobis NeurIPS’18
+.973
+.920
+.690
+.844
+.589
+.511
+Cosine k-NN
+.940
+.919
+.600
+.969
+.900
+.568
+FIPER NeurIPS’25
+.939
+.867
+.593
+.971
+.592
+.377
+Table 4: Failure detection with RhinoVLA (Qwen3-VL back-
+bone) on LIBERO-10 seen and unseen tasks.
+Method
+AUC↑bACC↑TWA↑
+Ours
+.995
+.988
+.688
+SAFE NeurIPS’25
+.939
+.841
+.549
+TDQC MLP-TD0 ICML’26
+.944
+.837
+.634
+TDQC LSTM-TD0 ICML’26
+.476
+.468
+.453
+FIPER-RND NeurIPS’25
+.817
+.524
+.395
+FIPER-ACE NeurIPS’25
+.503
+.587
+.501
+FIPER-AND NeurIPS’25
+.663
+.492
+.255
+Mahalanobis NeurIPS’18
+.503
+.508
+.457
+Cosine k-NN
+.688
+.500
+.500
+Table 5: Real-robot failure detection on 30 held-out AgiBot
+trajectories (means over seeds).
+5.4
+Real-World Tasks
+Using the same detector design as in simulation, Table 5
+shows that TRACE ranks first in AUC, bACC, and TWA on
+the real AgiBot platform, exceeding the strongest baseline by
+5.1 AUC points and 14.7 bACC points.
+5.5
+Deployment Efficiency
+TRACE adds only 0.015% parameters and 21 MiB of GPU
+memory, allowing the detector and policy to run on the same
+GPU without additional policy queries. With TRACE, the
+policy executes actions at 25.1 Hz, compared with 25.2 Hz
+for the policy alone. The controller executes five actions
+per replanning step. Figure 4 plots the added overhead per
+replanning step against the resulting action execution rate.
+The internal-representation methods operate within 0.1 Hz
+of the policy-only rate. FIPER’s extra action sampling and
+the external VLM reduce this rate. Appendix A gives a per-
+method latency breakdown.
+10−1
+100
+101
+102
+103
+Added overhead per replanning step (ms, log scale)
+5
+10
+15
+20
+25
+Avg. control freq. (Hz)
+policy only: 25.2 Hz
+Ours (0.28)
+TDQC (0.26)
+SAFE (0.26)
+Cosine k-NN (0.24)
+Mahalanobis (0.22)
+Robometer (109)
+FIPER (818)
+Figure 4: Added overhead per replanning step vs. the re-
+sulting average action execution rate (RTX 5090; the gray
+curve is the closed-loop relation). FIPER’s overhead includes
+∼798 ms for its four extra policy action samples; Robometer
+is single-stream serving including VLM inference.
+Detector
+π0 AUC↑
+π0.5 AUC↑
+SAFE
+.890±.052
+.649±.064
+Hidden states + causal Transformer
+.923±.034
+.853±.076
+Ours
+.964±.036
+.980±.011
+Table 6: Input-signal ablation: unseen AUC across the five
+task splits of Appendix D (mean±std over splits, three seeds
+per split).
+Front-end
+Seen AUC
+Unseen AUC
+dstat-dim. math features
+0.977
+0.922
+Nh-head maps + CNN encoder
+0.992
+0.975
+Table 7: Signal-representation ablation under the π0
+seen/unseen protocol.
+5.6
+Ablation Studies
+Does intra-chunk attention help?
+We replace the atten-
+tion maps with the last-layer hidden state used by SAFE and
+train the same causal Transformer. Across the five task splits
+of Appendix D (Table 6), this variant already improves over
+SAFE on all three metrics for both policies, confirming the
+benefit of modeling inter-chunk evolution; TRACE improves
+further on all three, indicating that attention maps preserve
+intra-chunkinformationthat hiddenstateslose,whichishelp-
+ful for failure detection.
+Does the CNN front-end help?
+Table 7 shows that the
+CNN encoder retains comparable seen-task performance
+while improving unseen-task AUC from .922 to .975 over
+hand-crafted summary features.
+Which attention layer to choose?
+The layer can be se-
+lected by visually inspecting the attention maps, and we ad-
+ditionally design a heuristic score to assist the selection; it
+requires neither failure labels nor detector training. Our mo-
+tivation is that in a good layer, the high-attention regions
+of successful rollouts migrate visibly toward the upper-left
+
+
+Split
+Layer S(ℓ)
+AUC↑
+bACC↑
+TWA↑
+Seen
+6
+.408 .932±.039 .899±.038 .624±.053
+Seen
+12
+.790 .962±.021 .921±.023 .682±.050
+Seen
+17
+.403 .913±.022 .876±.015 .699±.061
+Unseen 6
+.408 .643±.055 .685±.027 .530±.029
+Unseen 12
+.790 .787±.016 .722±.021 .521±.009
+Unseen 17
+.403 .572±.150 .652±.093 .536±.025
+Table 8: Attention-layer ablation after retraining the detector
+for each captured layer (mean±std over three seeds).
+Figure 5: Online trace of the two-head detector on a failing
+LIBERO-10 rollout. Four frames sampled at roughly 150-
+step intervals are aligned with predicted progress, failure
+score, its EWMA, and the alarm time.
+corner—the progress signature of the Insight section, exhib-
+ited most clearly by the mid-depth layers in Figure 7. The
+heuristic quantifies this migration. Over the replanning steps
+of a successful rollout, we track two trajectories in normal-
+ized map coordinates: the center of mass c of the head-mean
+attention block, and the block position b, the mass-weighted
+mean of its top-K smoothed local maxima. Each trajectory
+is scored by its up-left monotonicity µ, the negated mean
+Spearman correlation of its coordinates against time, and its
+up-left displacement δ, the net travel over the rollout. Consis-
+tent motion and visible travel must both hold, so the per-layer
+score couples them geometrically,
+S(ℓ) = E
+hp
+[µ(c)]+ [δ(c)]+ +
+p
+[µ(b)]+ [δ(b)]+
+i
+,
+with [x]+ = max(x, 0) and the expectation over successful
+rollouts; ℓ⋆= arg maxℓS(ℓ) (computation details in Ap-
+pendix A). Table 8 shows that the layer ranked highest by the
+heuristic also yields the best AUC and bACC on both seen
+and unseen tasks, suggesting that the heuristic can effectively
+identify a good layer, preferably in combination with visual
+inspection in practice.
+Does the progress-aware second head help?
+Table 9
+shows that the progress-aware head improves all reported
+metrics: for example, bACC increases from .933 to .944
+while the false-positive rate decreases from 8.0% to 6.7%.
+Figure 5 further shows a rollout that fails precisely by stalling:
+Objective
+AUC↑bACC↑TWA↑Rec. %↑FPR %↓
+Two-head
+0.990
+0.944
+0.712
+95.5
+6.7
+Failure-only
+0.989
+0.933
+0.699
+94.6
+8.0
+Table 9: Paired online ablation of the progress-aware and
+failure-only objectives on the same 500 LIBERO-10 rollouts.
+as the actions cease to make progress, the estimated progress
+plateaus and the failure score rises, providing an interpretable
+indication of abnormal execution.
+6
+Conclusion
+This paper identifies a pattern in VLA action attention that
+can be used for online monitoring: healthy execution ex-
+hibits stable, progress-tracking attention dynamics, whereas
+these dynamics show early hesitation—stalled drift, oscilla-
+tion, dispersion—before failure. Based on this pattern, we
+design a lightweight two-head failure detector that outper-
+forms reproduced baselines across multiple VLA policies in
+simulation and on a real robot. The study also argues that
+VLA failure detectors should be evaluated as online systems
+with explicit trigger rules and alarm-timing metrics, rather
+than as offline classifiers alone.
+Although our method can detect failures with relatively
+high accuracy and issue timely alarms, we do not investigate
+failure recovery. Future work may explore rollback mech-
+anisms and attempts to select a better policy based on the
+alarm and progress signals this study provides.
+References
+Agia, C.; Sinha, R.; Yang, J.; Cao, Z.-a.; Antonova, R.;
+Pavone, M.; and Bohg, J. 2024. Unpacking Failure Modes
+of Generative Policies: Runtime Monitoring of Consistency
+and Progress. In Conference on Robot Learning.
+AgiBot-World-Contributors; Bu, Q.; Cai, J.; Chen, L.; Cui,
+X.; Ding, Y.; Feng, S.; Gao, S.; He, X.; Hu, X.; et al. 2025.
+AgiBot World Colosseo: A Large-scale Manipulation Plat-
+form for Scalable and Intelligent Embodied Systems. arXiv
+preprint arXiv:2503.06669.
+Black, K.; Brown, N.; Darpinian, J.; Dhabalia, K.; Driess, D.;
+Esmail, A.; Equi, M.; Finn, C.; Fusai, N.; Hausman, K.; et al.
+2025. π0.5: A Vision-Language-Action Model with Open-
+World Generalization. In Conference on Robot Learning.
+Black, K.; Brown, N.; Driess, D.; Esmail, A.; Equi, M.; Finn,
+C.; Fusai, N.; Groom, L.; Hausman, K.; Ichter, B.; et al.
+2024. π0: A Vision-Language-Action Flow Model for Gen-
+eral Robot Control. arXiv preprint arXiv:2410.24164.
+Clark, K.; Khandelwal, U.; Levy, O.; and Manning, C. D.
+2019. What Does BERT Look at? An Analysis of BERT’s At-
+tention. In Proceedings of the ACL Workshop BlackboxNLP:
+Analyzing and Interpreting Neural Networks for NLP.
+Du, Y.; Konyushkova, K.; Denil, M.; Raju, A.; Landon,
+J.; Hill, F.; de Freitas, N.; and Cabi, S. 2023.
+Vision-
+Language Models as Success Detectors.
+arXiv preprint
+arXiv:2303.07280.
+
+
+Duan, J.; Pumacay, W.; Kumar, N.; Wang, Y. R.; Tian, S.;
+Yuan, W.; Krishna, R.; Fox, D.; Mandlekar, A.; and Guo, Y.
+2024. AHA: A Vision-Language-Model for Detecting and
+Reasoning Over Failures in Robotic Manipulation. arXiv
+preprint arXiv:2410.00371.
+Francis-Meretzki, S.; Mutti, M.; Romano, Y.; and Tamar, A.
+2026. Temporal Difference Calibration in Sequential Tasks:
+Application to Vision-Language-Action Models. In Interna-
+tional Conference on Machine Learning.
+Grislain, C.; Rahimi, H.;Sigaud, O.; andChetouani, M.2026.
+I-FailSense: Towards General Robotic Failure Detection with
+Vision-Language Models. In IEEE International Conference
+on Robotics and Automation.
+Gu, Q.; Ju, Y.; Sun, S.; Gilitschenski, I.; Nishimura, H.;
+Itkina, M.; and Shkurti, F. 2025. SAFE: Multitask Failure
+Detection for Vision-Language-Action Models. In Advances
+in Neural Information Processing Systems.
+Kim, M. J.; Pertsch, K.; Karamcheti, S.; Xiao, T.; Balakr-
+ishna, A.; Nair, S.; Rafailov, R.; Foster, E.; Lam, G.; Sanketi,
+P.; Vuong, Q.; Kollar, T.; Burchfiel, B.; Tedrake, R.; Sadigh,
+D.; Finn, C.; Levine, S.; and Liang, P. 2024. OpenVLA:
+An Open-Source Vision-Language-Action Model.
+arXiv
+preprint arXiv:2406.09246.
+Lee, K.; Lee, K.; Lee, H.; and Shin, J. 2018. A Simple Uni-
+fied Framework for Detecting Out-of-Distribution Samples
+and Adversarial Attacks. In Advances in Neural Information
+Processing Systems.
+Liang, A.; Korkmaz, Y.; Zhang, J.; Hwang, M.; Anwar, A.;
+Kaushik, S.; Shah, A.; Huang, A. S.; Zettlemoyer, L.; Fox,
+D.; Xiang, Y.; Li, A.; Bobu, A.; Gupta, A.; Tu, S.; Bıyık, E.;
+and Zhang, J. 2026. Robometer: Scaling General-Purpose
+Robotic Reward Models via Trajectory Comparisons.
+In
+Robotics: Science and Systems.
+Liu, B.; Zhu, Y.; Gao, C.; Feng, Y.; Liu, Q.; Zhu, Y.; and
+Stone, P. 2023. LIBERO: Benchmarking Knowledge Trans-
+fer for Lifelong Robot Learning.
+In Advances in Neural
+Information Processing Systems.
+Liu, Z.; Bahety, A.; and Song, S. 2023. REFLECT: Summa-
+rizing Robot Experiences for Failure Explanation and Cor-
+rection. In Conference on Robot Learning.
+Octo Model Team; Ghosh, D.; Walke, H.; Pertsch, K.; Black,
+K.; Mees, O.; Dasari, S.; Hejna, J.; Xu, C.; Luo, J.; et al.
+2024. Octo: An Open-Source Generalist Robot Policy. In
+Robotics: Science and Systems.
+Olsson, C.; Elhage, N.; Nanda, N.; Joseph, N.; DasSarma,
+N.; Henighan, T.; Mann, B.; Askell, A.; Bai, Y.; Chen, A.;
+et al. 2022. In-context Learning and Induction Heads. arXiv
+preprint arXiv:2209.11895.
+Park, S.; Li, W.; Oh, C.; Yeh, S.; Kira, Z.; Hagenow, M.;
+and Li, S. 2026. Hide-and-Seek in Trajectories: Discovering
+Failure Signals for VLA Runtime Monitoring. arXiv preprint
+arXiv:2605.30834.
+Römer, R.; Kobras, A.; Worbis, L.; and Schoellig, A. P. 2025.
+Failure Prediction at Runtime for Generative Robot Policies.
+In Advances in Neural Information Processing Systems.
+Xiao, G.; Tian, Y.; Chen, B.; Han, S.; and Lewis, M. 2024.
+Efficient Streaming Language Models with Attention Sinks.
+In International Conference on Learning Representations.
+Xu, C.; Nguyen, T. K.; Dixon, E.; Rodriguez, C.; Miller, P.;
+Lee, R.; Shah, P.; Ambrus, R.; Nishimura, H.; and Itkina,
+M. 2025. Can We Detect Failures Without Failure Data?
+Uncertainty-Aware Runtime Failure Detection for Imitation
+Learning Policies. In Robotics: Science and Systems.
+Zhang, C.; Zhou, C.; Ding, G.; He, G.; Gao, H.; Chen, J.;
+Zhang, J.; Yu, L.; Xu, N.; Xu, P.; et al. 2026. RhinoVLA
+Technical Report. arXiv preprint arXiv:2606.07383.
+Zheng, M.; Marri, S.; Choudhuri, A.; Planche, B.; Gao,
+Z.; Nguyen, V. N.; Chen, T.; Chowdhary, G.; and Wu, Z.
+2026. Failing Forward: Adaptive Failure-Informed Learn-
+ing for Vision-Language-Action Models.
+arXiv preprint
+arXiv:2605.08434.
+Zhou, E.; Su, Q.; Chi, C.; Zhang, Z.; Wang, Z.; Huang, T.;
+Sheng, L.; and Wang, H. 2025. Code-as-Monitor: Constraint-
+aware Visual Programming for Reactive and Proactive
+Robotic Failure Detection.
+In IEEE/CVF Conference on
+Computer Vision and Pattern Recognition.
+Zitkovich, B.; Yu, T.; Xu, S.; Xu, P.; Xiao, T.; Xia, F.; Wu,
+J.; Wohlhart, P.; Welker, S.; Wahid, A.; et al. 2023. RT-2:
+Vision-Language-Action Models Transfer Web Knowledge
+to Robotic Control. In Conference on Robot Learning.
+A
+Appendix A: Experimental Details,
+Calibration, and Additional Results
+Simulation protocol and data splits.
+LIBERO tasks
+{1, 2, 4, 5, 6, 7, 8} are treated as seen and tasks {0, 3, 9}
+as unseen. The seen rollouts are divided 3:1 into training
+and validation sets; evaluation uses seen-task validation and
+all unseen-task rollouts. The LIBERO-10 policy comparison
+uses this split, while the cross-suite experiment applies the
+same held-out task indices to the goal, object, and spatial
+suites. All compared detectors receive the same rollouts. Ex-
+cept where a table explicitly reports a per-suite best operating
+point, thresholds and temporal rules are selected using seen-
+task validation and transferred unchanged to unseen tasks.
+Real-robot data protocol.
+The AgiBot tasks are language-
+conditioned pick-and-place operations over colored objects,
+with six command variants using black, red, white, and their
+pairwise combinations. We recorded 120 trajectories in six
+sessions: 90 trajectories are used for training and 30 for test-
+ing (21 successes and 9 failures). The split is session-level,
+so no collection session occurs on both sides. The policy
+is our fine-tuned π0.5 model with 18 action-expert layers
+and 8 attention heads; the remaining evaluation procedure
+follows the simulation protocol. Reported entries are means
+over seeds with standard deviation at most .090, and SAFE
+uses the available real-robot MLP reproduction.
+External-VLM comparison protocol.
+The Robometer
+comparison in Table 2 uses the released Robometer-4B-
+LIBERO checkpoint, which is fine-tuned on all LIBERO
+suites. For a matched all-seen comparison, TRACE is trained
+for 35 fixed epochs on 500 historical LIBERO-10 rollouts (50
+
+
+Test metric
+Robometer
+TRACE
+AUC
+.9680
+.9818
+bACC
+.8951
+.9353
+TWA
+.6514
+.7050
+Recall
+86.67%
+90.00%
+TNR
+92.35%
+97.06%
+FPR
+7.65%
+2.94%
+TP / FP / TN / FN
+26 / 13 / 157 / 4 27 / 5 / 165 / 3
+Median fire fraction (TP only)
+.5485
+.5049
+Table 10: Detailed operating-rule results for the paired
+TRACE–Robometer comparison. Median fire fraction is
+computed over true positives only.
+10−1
+100
+101
+102
+103
+Added overhead per replanning step (ms, log scale)
+FIPER
+Robometer
+Ours
+TDQC
+SAFE
+Cosine k-NN
+Mahalanobis
+818.3
+109.0
+0.28
+0.26
+0.26
+0.24
+0.22
+Ours
+Internal-representation
+Trajectory-uncertainty
+Observation-based
+Figure 6: Total added overhead per replanning step (log
+scale), colored by paradigm. FIPER includes ∼798 ms for
+its four extra policy action samples; Robometer is single-
+stream serving including VLM inference.
+per task; 391 successes and 109 failures). Calibration uses
+50 disjoint rollouts (42 successes and 8 failures), and eval-
+uation uses another 200 paired rollouts (170 successes and
+30 failures). Each pair observes the exact same π0.5 pol-
+icy execution. The reported Robometer rule uses a 12-step
+correlation window, correlation threshold −0.3, and k = 1;
+TRACE uses (τ, k, α) = (0.945, 1, 1.0).
+Robometer’s separate terminal task-completion head
+reaches 95.0% accuracy at its native 0.5 threshold. This is a
+supplementary completion-prediction result rather than the
+online failure-alarm task evaluated above. Robometer has
+4,447,004,940 parameters; its 109.04 ms latency is averaged
+over 2,998 single-stream calibration replans and includes pre-
+processing, HTTP transport, and VLM inference. TRACE
+has 542,562 parameters and costs 0.28 ms per replan, in-
+cluding 0.05 ms of map preparation and 0.23 ms of detector
+inference.
+Per-method latency breakdown.
+Figure 6 reports the total
+added overhead per replanning step behind Figure 4, mea-
+sured on a shared RTX 5090 benchmark with identical timing
+boundaries (score computation plus on-device input prepa-
+ration plus any extra feature acquisition). SAFE denotes its
+LSTM variant, whose per-step cost we measured to be iden-
+tical to TDQC LSTM-TD0’s (the two share the same LSTM
+architecture).
+SAFE-MLP and rollout length.
+SAFE reports similar
+performance for its MLP and LSTM variants (Gu et al. 2025).
+We use the LSTM variant as SAFE in the main text because
+SAFE-MLP accumulates per-step scores and can therefore
+encode rollout length. This is a strong shortcut on LIBERO:
+failed rollouts reach the step cap, whereas successful rollouts
+terminate early. Table 11 isolates the effect by reporting both
+complete rollouts and SAFE’s length-controlled protocol,
+which truncates every rollout at the task-specific minimum
+length.
+Seen
+Unseen
+Protocol and method
+AUC↑bACC↑TWA↑AUC↑bACC↑TWA↑
+π0 policy
+Full: Ours
+.992
+.965
+.821
+.975
+.904
+.674
+Full: SAFE-MLP
+1.000
+1.000
+.519 1.000
+1.000
+.519
+Length-ctrl.: Ours
+.881
+.892
+.840
+.643
+.581
+.525
+Length-ctrl.: SAFE-MLP
+.686
+.706
+.520
+.593
+.500
+.500
+π0.5 policy
+Full: Ours
+.990
+.934
+.699
+.964
+.864
+.616
+Full: SAFE-MLP
+.900
+.872
+.531
+.822
+.653
+.516
+Length-ctrl.: Ours
+.808
+.762
+.578
+.598
+.580
+.530
+Length-ctrl.: SAFE-MLP
+.740
+.677
+.509
+.702
+.550
+.367
+RhinoVLA policy
+Full: Ours
+.984
+.943
+.682
+.966
+.859
+.629
+Full: SAFE-MLP
+1.000
+1.000
+.505 1.000
+1.000
+.505
+Length-ctrl.: Ours
+.763
+.725
+.589
+.779
+.569
+.526
+Length-ctrl.: SAFE-MLP
+.589
+.612
+.282
+.748
+.500
+.103
+Table 11: SAFE-MLP comparison on LIBERO-10 under full-
+rollout and task-minimum length-controlled protocols.
+On π0 and RhinoVLA, full-rollout SAFE-MLP nearly du-
+plicates a length-only classifier: AUC and bACC saturate at
+1.000, but TWA stays near .5 because alarms arrive close
+to the step cap. The advantage largely disappears after trun-
+cation. Our detector retains substantially stronger balanced
+accuracy or timeliness in the length-controlled comparisons.
+Implementation constants and symbol mapping.
+The
+main text uses symbols to separate the method from one
+policy instantiation. In our experiments, the selected zero-
+indexed action-expert layer is ℓ⋆= 12 among L = 18 layers;
+the input has Nh = 8 attention heads and action horizon
+H = 80; each policy call uses Nd = 10 denoising steps and
+the controller replans every ∆r = 5 environment steps. The
+detector uses Bs = 3 spatial CNN blocks, a df = 192 per-
+frame embedding, and a Bt = 3-layer temporal Transformer.
+The compressed baseline has dstat = 21 statistics, while the
+fused final-layer hidden state has width dhid = 1024.
+Layer-selection
+heuristic:
+computation
+details.
+The
+score S(ℓ) of the main text is computed as follows. For each
+successful rollout and each candidate layer, the head-mean
+action-to-action attention at replanning step r = 1, . . . , R is
+normalized into a distribution Pr over the H × H grid, with
+all coordinates divided by H −1 so that the maps live on
+the unit square (origin at the upper-left corner). The center
+of mass cr is the mean position of Pr. For the block po-
+sition br, Pr is smoothed by a Gaussian filter (σ = 1); its
+local maxima (under a 3 × 3 maximum filter) are pruned
+
+
+by greedy non-maximum suppression with a minimum dis-
+tance of 8 cells, and the strongest K = 3 surviving peaks are
+kept, each weighted by the mass of Pr in an 11 × 11 win-
+dow around it; br is the weight-averaged position of these
+peaks, falling back to cr when no peak is found. For a tra-
+jectory with components (rowr, colr), the monotonicity is
+µ = −1
+2[ρs(row, r) + ρs(col, r)], where ρs is the Spearman
+rank correlation against the frame index, and the displace-
+ment is δ = −1
+2[(rowlast −rowfirst) + (collast −colfirst)],
+where the averages are over the first and last ⌊R/5⌋frames,
+which makes δ robust to per-frame jitter. Positive µ and δ
+indicate consistent and visible motion toward the upper-left
+corner. Both quantities are computed for c and b, combined
+per rollout as in the main-text formula, and S(ℓ) averages this
+combination over successful rollouts. The procedure uses
+successful rollouts only and has no learned parameters.
+Rule parameters.
+An operating rule is a triple (τ, k, α)
+applied to the per-replanning-step failure scores pfail,t (Al-
+gorithm 1):
+• α ∈(0, 1] is the exponential-moving-average coefficient
+of the smoothed score st = α pfail,t+(1−α) st−1. α = 1
+disables smoothing (the raw score is used); smaller values
+average over a longer history and suppress single-step
+spikes.
+• τ ∈(0, 1) is the alarm threshold that the smoothed score
+st must exceed.
+• k ≥1 is the temporal-confirmation length: the alarm fires
+only after st > τ holds for k consecutive replanning steps,
+so transient threshold crossings shorter than k steps are
+ignored.
+Larger τ and k and smaller α all make the rule more
+conservative—fewer false alarms at the cost of later detec-
+tion.
+Score saturation and threshold range.
+The failure prob-
+ability pfail saturates high: on failing rollouts it approaches
+0.99, while on successful rollouts it plateaus around a me-
+dian of 0.35 with occasional excursions. Useful thresholds
+therefore lie in the upper range of [0, 1], and a low default
+threshold (e.g. 0.5) produces excessive false alarms. All cal-
+ibration grids extend to τ = 0.98.
+Calibration grid.
+Operating rules are selected over a grid
+of twelve thresholds (τ from 0.30 to 0.80 in steps of 0.10,
+then 0.85, 0.90, 0.92, 0.94, 0.96, 0.98), confirmation lengths
+k ∈{1, 2, 3}, and EWMA coefficients α ∈{1.0, 0.5, 0.3},
+by maximizing balanced accuracy on the calibration split
+(seen-task validation for the seen/unseen and SAFE-matched
+experiments; held-out validation rollouts for the all-suite ex-
+periments). The selected rule is then transferred unchanged
+to the test split.
+Operating points of the main comparison (Table 1).
+For
+the π0.5 main comparison, our detector’s rule is selected per
+seed on seen-task validation by maximizing TWA subject
+to FPR ≤15%, over an extended grid (τ from 0.30 to 0.99
+in steps of 0.005, k ∈{1, . . . , 5}, α ∈{1.0, 0.7, 0.5, 0.3});
+baseline rules are selected on the same split by maximiz-
+ing bACC, following each method’s convention. The se-
+lected rules (τ, k, α) for the three seeds are (0.865, 2, 1.0),
+(0.900, 2, 1.0), and (0.940, 4, 0.7); all are transferred un-
+changed to the unseen tasks. Seed 2 saturates later and
+therefore selects a higher threshold—score calibration varies
+across training runs, so a single fixed threshold shared across
+seeds is not viable, and per-seed validation calibration is
+required. At the conventional bACC-maximizing points the
+same checkpoints read bACC .959/.920 and TWA .624/.610
+(seen/unseen); the TWA calibration trades a 2.5-point seen-
+bACC cost for earlier alarms.
+Online visualization and paired head-ablation protocol.
+Figure 5 uses (τ, k, α) = (0.98, 3, 0.3). For Table 9, both
+detectors score the same 500 fresh LIBERO-10 rollouts (389
+successes and 111 failures) under the shared rule (τ, k, α) =
+(0.88, 4, 0.5).
+Baseline reproduction details.
+SAFE features are cap-
+tured at the last denoising step (the official configuration
+averages all Nd); SAFE-MLP uses one seed. For each pol-
+icy, SAFE-LSTM uses its official one-layer, 256-dimensional
+full-history LSTM for 1,000 epochs and three seeds; we
+sweep the official learning-rate/regularization grid, select by
+mean seen-task AUC under SAFE’s validation protocol, and
+report the frozen configuration under the full-rollout view.
+TDQC MLP-TD0 and LSTM-TD0 run on the same features
+with the same last-denoising-step deviation (3 seeds each),
+together with the training-free Mahalanobis and cosine k-NN
+embedding baselines from SAFE’s baseline suite. FIPER
+combines RND-OE trained on successful rollouts only (3
+seeds) with its deterministic action-chunk-entropy score per
+its AND rule via empirical-CDF normalization, with the
+observation embedding taken from the same pre-projection
+features and B=5 sampled chunks as collected. Thresholds
+for all methods are selected on seen-task validation only and
+transferred unchanged to unseen tasks. Simulation SAFE-
+MLP results are reported separately in Table 11; the simu-
+lation main comparison reports the three-seed SAFE-LSTM
+reproduction under the shorter name SAFE. Hide-and-Seek
+is the only non-public baseline, so its available entries are
+quoted from the paper rather than reproduced.
+Per-suite rules for the cross-suite experiment.
+Table 3
+reports bACC and TWA at the per-suite best operating rule
+over the extended grid (τ ∈[0.30, 0.995] in steps of 0.005,
+k ∈{1, . . . , 5}, α ∈{1.0, 0.7, 0.5, 0.3}), following the con-
+vention of Table 8. Calibrating the rules on seen-task val-
+idation instead (maximizing TWA subject to FPR ≤15%,
+transferred unchanged) is limited by the small per-suite cal-
+ibration sets—goal, object, and spatial contribute only 3/2/1
+validation failures—and yields bACC/TWA of .932/.656 on
+LIBERO-10, .971/.646 on spatial, and .870/.723 on object,
+but collapses on goal (.644/.468), whose unseen tasks shift
+the success-score scale upward relative to its seen tasks. Mak-
+ing absolute-threshold rules robust to such per-suite score
+shift is an open problem.
+Operating-point sweep on LIBERO-10.
+Table 12 shows
+operating points on 500 frozen LIBERO-10 rollouts (413
+
+
+Rule (τ, k, α)
+Rec. %↑
+FPR %↓
+bACC
+TWA
+(0.980, 3, 0.3)
+93.1
+1.9
+0.956
+0.664
+(0.954, 3, 0.3)
+96.6
+4.6
+0.960
+0.711
+(0.951, 2, 1.0)
+98.9
+6.1
+0.964
+0.743
+(0.888, 3, 0.3)
+97.7
+9.7
+0.940
+0.795
+(0.793, 3, 0.3)
+98.9
+12.1
+0.934
+0.805
+Table 12: LIBERO-10 online operating points on 500 frozen
+rollouts.
+Split
+Objective
+AUC↑
+bACC↑
+Rec. %↑FPR %↓
+Seen
+two-head .990±.007 .959±.010 97.5±2.3 5.6±2.4
+Seen
+fail-only
+.987±.007 .960±.013 96.7±1.5 4.7±3.7
+Unseen two-head .964±.024 .920±.040 91.9±2.9 7.9±8.9
+Unseen fail-only
+.976±.010 .924±.011 86.9±1.4 2.0±2.1
+Table 13: Seen/unseen task generalization on LIBERO-10
+(mean±std over three seeds).
+successes and 87 failures; episode AUC 0.995, or 0.994 af-
+ter EWMA smoothing). The most conservative rule detects
+93.1% of failures at 1.9% FPR. Lowering the threshold trades
+false positives for earlier alarms: at τ = 0.7930 the detector
+catches 98.9% of failures, raising TWA from 0.664 to 0.805
+while FPR grows to 12.1%. The choice among these points
+is application-dependent; we use validation-calibrated points
+for all comparisons.
+Threshold sensitivity on LIBERO-10.
+On the 500 frozen
+LIBERO-10 rollouts, recall is nearly threshold-insensitive
+(97–100% across τ ∈[0.6, 0.98]); the threshold instead con-
+trols the false-positive rate and the alarm time. Raising τ
+from 0.60 to 0.98 reduces FPR from 19% to 1% at the cost
+of substantially later alarms. The bACC-optimal rule on this
+set is (0.951, 2, 1.0) with bACC 0.964 (Table 12).
+Seen/unseen transfer across seeds and objectives.
+Ta-
+ble 13 reports mean±std over three random seeds for both
+training objectives under the seen/unseen split, with oper-
+ating points selected on seen-task validation by bACC. The
+seen-task validation set contains 223 rollouts (approximately
+110 failures), and the unseen test set contains 315 rollouts (33
+failures) from tasks absent during training. Seen-task detec-
+tion is essentially preserved (AUC ≈0.99), and unseen-task
+AUC remains 0.96–0.98. A single-seed online spot check
+confirms the transfer trend (seen AUC 0.991, unseen 0.817
+over 100 fresh rollouts), but the unseen group contained
+only four failures, so we treat online unseen performance as
+indicative. Unseen-task alarms also tend to arrive later, con-
+sistent with the detector relying on task-generic late failure
+signatures when task-specific context is unavailable.
+Composition
+of
+the
+compressed
+front-end.
+The
+dstat=21-dimensional baseline of Table 7 summarizes each
+replanning step’s head-averaged H × H attention map
+by seven global moments (row/column center of mass,
+row/column spread, row-column correlation, normalized
+entropy, and mean action-block mass), the top three atten-
+tion peaks after smoothing and non-maximum suppression
+(position, weight, and spread each; 12 dimensions), and
+the frame-to-frame velocity of the center of mass (2
+dimensions). Besides the unseen-task gap reported in the
+main text, the compressed variant also overfits much earlier
+than the CNN front-end (validation-selected epoch 5 vs. 25).
+Earliness weighting.
+Upweighting early-frame failure loss
+(weight we) is a tempting way to force earlier alarms, but it
+asks the model to be confident before evidence exists. On the
+LIBERO-10 validation subset, we=0 is best on all of AUC
+(0.996 vs. 0.986–0.991), bACC (0.986 vs. 0.959–0.975), and
+constrained TWA (0.802 vs. 0.703–0.784 at bACC ≥0.95,
+FPR ≤0.10); large weights (we ≥2) saturate pfail near 1
+from the first frame and inflate false alarms. Earlier alarms
+are better obtained at the rule level (Table 12) than by loss
+shaping.
+Label refinement (latent onset).
+Outcome labels mark ev-
+ery frame of a failed rollout as positive, including frames
+before anything went wrong. A one-round EM refinement
+that estimates a latent failure onset (median estimated onset
+at 10% of the rollout, mean 24%) and re-trains on refined
+labels shifts alarms earlier at permissive thresholds but does
+not improve validation AUC (0.973 vs. the teacher’s 0.993).
+We therefore keep plain outcome supervision for the main
+detector and report this as a negative result on label semantics
+rather than architecture.
+B
+Appendix B: Attention Maps Across All
+Layers
+Figure 7 expands the layer-12 visualization of Figure 2 to
+every layer of the action expert. Two regularities stand out.
+First, the layers are not interchangeable: many early layers
+and the final layer attend almost exclusively along the diago-
+nal, i.e. each action token attends to its temporal neighbors,
+and this pattern is nearly identical at every environment step.
+Such maps carry little information about where the rollout
+stands within a manipulation phase. Second, the mid-depth
+layers exhibit the progress-tracking dynamic described in the
+method section: high-attention mass migrates across the map
+as a sub-goal nears completion and re-organizes when the
+next phase begins, so consecutive replanning steps produce
+visibly different maps. Layer 12 shows this structure most
+consistently across the rollout, which is why the detector
+reads its attention block; the layer-choice ablation (Table 8)
+quantifies this, showing that layers 6 and 17 are weaker de-
+tector inputs.
+C
+Appendix C: Selected-Layer Attention on
+a Failing Rollout
+Figure 8 is the failure counterpart of Figure 2. In this episode
+the policy stalls while transferring the moka pots and never
+completes the second placement; the rollout runs to the 520-
+step cap. The attention maps mirror this behavior. During the
+first half the maps retain some of the ordered band structure
+seen on successful rollouts, but the bands drift and re-form
+without the characteristic migration toward the earliest ac-
+tion tokens that marks sub-goal completion. From roughly
+step 320 onward the structure decays further: mass smears
+
+
+Figure 7: Head-averaged action-to-action attention maps for all 18 action-expert layers, sampled every 20 environment steps
+from the successful rollout in Figure 2. Layer 12, used by TRACE, is outlined in red.
+along broad diagonals, and discontinuous vertical seams ap-
+pear where consecutive action chunks disagree. The contrast
+between this disorder and the regular dynamic of Figure 2 is
+precisely the temporal signature that the causal detector of
+the method section learns to score.
+D
+Appendix D: Robustness Across
+Alternative Task Splits
+To verify that the comparison of the main table is not spe-
+cific to the canonical held-out triple {0, 3, 9}, we repeat it on
+five additional frozen seen/unseen task splits of LIBERO-10,
+registered before any detector was trained on them: new_a–
+new_e hold out tasks {0, 2, 6}, {4, 5, 9}, {3, 7, 8}, {1, 4, 8},
+and {2, 5, 7} respectively, so that every LIBERO-10 task ap-
+pears as an unseen task at least once. All conventions match
+the main table and Appendix A: identical training and cal-
+ibration protocol per method, operating thresholds selected
+on seen-task validation only and transferred frozen to unseen
+tasks, and means over three training seeds. As in the main
+table, the π0.5 detector is trained on its own attention collec-
+tion. Tables 14 and 15 report the full-sequence protocol of
+the main table. The TDQC rows use the corrected baseline
+implementation with the original data splits and calibration
+protocol. SAFE-MLP is listed for completeness but excluded
+from the best/second-best marking: on our frozen rollouts its
+full-sequence score degenerates to an episode-length cue (its
+median alarm occurs at ≈96% of the episode, i.e., at time-
+out, and its TWA stays near the 0.52 floor), which inflates
+AUC/bACC without detecting failures early. Table 16 there-
+fore compares Ours and SAFE-MLP under the leak-resistant
+truncated protocol (Appendix A), which removes the length
+cue by truncating every episode to the shortest rollout of its
+task.
+
+
+Figure 8: Selected-layer action-to-action attention throughout a failing LIBERO-10 rollout, sampled every 20 environment steps
+from step 60 to 520. Each column pairs a simulator frame with its head-averaged map; all maps share a color scale.
+
+
+Seen
+Unseen
+Method
+AUC↑bACC↑TWA↑AUC↑bACC↑TWA↑
+Split new_a (unseen tasks {0, 2, 6}, 28 unseen failures)
+Ours
+.992
+.972
+.754
+.909
+.847
+.613
+SAFE-MLP
+.995
+.986
+.562
+.967
+.927
+.536
+SAFE-LSTM
+.988
+.956
+.843
+.839
+.719
+.555
+TDQC LSTM-TD0
+.999
+.991
+.772
+.931
+.843
+.659
+TDQC MLP-TD0
+.965
+.911
+.787
+.736
+.631
+.503
+Mahalanobis
+.952
+.909
+.810
+.708
+.541
+.467
+Cosine k-NN
+.990
+.959
+.779
+.787
+.661
+.540
+FIPER
+.866
+.815
+.589
+.856
+.703
+.521
+Split new_b (unseen tasks {4, 5, 9}, 31 unseen failures)
+Ours
+.948
+.916
+.745
+.933
+.870
+.615
+SAFE-MLP
+1.000
+1.000
+.519 1.000
+1.000
+.519
+SAFE-LSTM
+.973
+.958
+.776
+.820
+.729
+.524
+TDQC LSTM-TD0
+.986
+.956
+.732
+.960
+.809
+.600
+TDQC MLP-TD0
+.950
+.918
+.795
+.803
+.610
+.460
+Mahalanobis
+.955
+.904
+.808
+.945
+.704
+.580
+Cosine k-NN
+.979
+.933
+.802
+.824
+.722
+.555
+FIPER
+.976
+.936
+.647
+.780
+.648
+.457
+Split new_c (unseen tasks {3, 7, 8}, 38 unseen failures)
+Ours
+.976
+.950
+.661
+.993
+.956
+.722
+SAFE-MLP
+1.000
+1.000
+.519 1.000
+1.000
+.519
+SAFE-LSTM
+.976
+.933
+.712
+.939
+.807
+.630
+TDQC LSTM-TD0
+.962
+.918
+.682
+.980
+.810
+.652
+TDQC MLP-TD0
+.865
+.879
+.671
+.946
+.852
+.700
+Mahalanobis
+.895
+.850
+.623
+.921
+.725
+.605
+Cosine k-NN
+.964
+.896
+.716
+.949
+.705
+.626
+FIPER
+.730
+.739
+.597
+.566
+.509
+.316
+Split new_d (unseen tasks {1, 4, 8}, 45 unseen failures)
+Ours
+.992
+.978
+.678
+.993
+.950
+.717
+SAFE-MLP
+1.000
+1.000
+.519 1.000
+1.000
+.519
+SAFE-LSTM
+.902
+.892
+.693
+.947
+.893
+.700
+TDQC LSTM-TD0
+.956
+.959
+.730
+.982
+.929
+.699
+TDQC MLP-TD0
+.916
+.899
+.681
+.949
+.756
+.636
+Mahalanobis
+.933
+.913
+.718
+.962
+.702
+.597
+Cosine k-NN
+.973
+.943
+.707
+.918
+.817
+.728
+FIPER
+.941
+.892
+.684
+.679
+.692
+.520
+Split new_e (unseen tasks {2, 5, 7}, 21 unseen failures)
+Ours
+.993
+.972
+.742
+.991
+.931
+.701
+SAFE-MLP
+1.000
+1.000
+.519 1.000
+1.000
+.519
+SAFE-LSTM
+.986
+.949
+.762
+.906
+.753
+.568
+TDQC LSTM-TD0
+.979
+.934
+.727
+.989
+.854
+.681
+TDQC MLP-TD0
+.921
+.876
+.715
+.940
+.691
+.521
+Mahalanobis
+.959
+.891
+.718
+.931
+.777
+.633
+Cosine k-NN
+.956
+.917
+.716
+.937
+.832
+.660
+FIPER
+.832
+.787
+.575
+.987
+.788
+.590
+Table 14: Failure detection with π0 across five alternative
+LIBERO-10 task splits (mean over three seeds; seen/unseen).
+Seen
+Unseen
+Method
+AUC↑bACC↑TWA↑AUC↑bACC↑TWA↑
+Split new_a (unseen tasks {0, 2, 6}, 60 unseen failures)
+Ours
+.982
+.959
+.628
+.998
+.985
+.682
+SAFE-MLP
+.965
+.896
+.703
+.940
+.840
+.578
+SAFE-LSTM
+.723
+.761
+.647
+.565
+.506
+.468
+TDQC LSTM-TD0
+.959
+.913
+.735
+.917
+.861
+.638
+TDQC MLP-TD0
+.964
+.916
+.779
+.820
+.769
+.619
+Mahalanobis
+.905
+.821
+.757
+.875
+.625
+.536
+Cosine k-NN
+.838
+.805
+.738
+.640
+.585
+.528
+FIPER
+.772
+.739
+.567
+.957
+.704
+.520
+Split new_b (unseen tasks {4, 5, 9}, 88 unseen failures)
+Ours
+.982
+.948
+.621
+.970
+.867
+.580
+SAFE-MLP
+.936
+.906
+.624
+.971
+.917
+.636
+SAFE-LSTM
+.829
+.780
+.674
+.643
+.641
+.583
+TDQC LSTM-TD0
+.954
+.944
+.658
+.916
+.829
+.672
+TDQC MLP-TD0
+.929
+.896
+.680
+.884
+.813
+.629
+Mahalanobis
+.923
+.873
+.772
+.781
+.554
+.530
+Cosine k-NN
+.842
+.790
+.694
+.569
+.523
+.478
+FIPER
+.870
+.860
+.585
+.775
+.681
+.495
+Split new_c (unseen tasks {3, 7, 8}, 156 unseen failures)
+Ours
+.991
+.982
+.677
+.986
+.930
+.619
+SAFE-MLP
+.897
+.894
+.622
+.989
+.907
+.555
+SAFE-LSTM
+.758
+.745
+.598
+.757
+.616
+.523
+TDQC LSTM-TD0
+.896
+.922
+.686
+.964
+.881
+.616
+TDQC MLP-TD0
+.869
+.857
+.701
+.964
+.880
+.628
+Mahalanobis
+.859
+.834
+.694
+.931
+.500
+.500
+Cosine k-NN
+.854
+.797
+.658
+.840
+.675
+.528
+FIPER
+.862
+.838
+.627
+.550
+.509
+.300
+Split new_d (unseen tasks {1, 4, 8}, 153 unseen failures)
+Ours
+.992
+.981
+.682
+.968
+.849
+.570
+SAFE-MLP
+.957
+.933
+.615
+.951
+.856
+.533
+SAFE-LSTM
+.755
+.728
+.624
+.611
+.574
+.527
+TDQC LSTM-TD0
+.947
+.932
+.721
+.962
+.897
+.624
+TDQC MLP-TD0
+.914
+.886
+.718
+.964
+.901
+.650
+Mahalanobis
+.870
+.823
+.697
+.952
+.535
+.512
+Cosine k-NN
+.886
+.831
+.640
+.818
+.681
+.531
+FIPER
+.908
+.865
+.683
+.750
+.612
+.363
+Split new_e (unseen tasks {2, 5, 7}, 106 unseen failures)
+Ours
+.979
+.953
+.637
+.976
+.939
+.665
+SAFE-MLP
+.922
+.894
+.669 1.000
+.983
+.697
+SAFE-LSTM
+.828
+.810
+.714
+.670
+.593
+.532
+TDQC LSTM-TD0
+.891
+.888
+.704
+.949
+.851
+.669
+TDQC MLP-TD0
+.886
+.856
+.716
+.955
+.824
+.657
+Mahalanobis
+.851
+.848
+.757
+.716
+.634
+.529
+Cosine k-NN
+.843
+.812
+.721
+.716
+.656
+.622
+FIPER
+.810
+.772
+.576
+.782
+.661
+.467
+Table 15: Failure detection with π0.5 across five alternative
+LIBERO-10 task splits (mean over three seeds; seen/unseen).
+
+
+Seen
+Unseen
+Split / Method
+AUC↑bACC↑TWA↑AUC↑bACC↑TWA↑
+π0 policy
+new_a – Ours
+.870
+.826
+.758
+.618
+.520
+.461
+– SAFE-MLP
+.803
+.781
+.556
+.591
+.559
+.486
+new_b – Ours
+.845
+.804
+.674
+.615
+.571
+.515
+– SAFE-MLP
+.720
+.777
+.537
+.601
+.500
+.500
+new_c – Ours
+.684
+.705
+.545
+.960
+.831
+.647
+– SAFE-MLP
+.569
+.586
+.278
+.915
+.629
+.372
+new_d – Ours
+.720
+.717
+.564
+.892
+.829
+.663
+– SAFE-MLP
+.526
+.602
+.426
+.795
+.813
+.580
+new_e – Ours
+.862
+.822
+.716
+.816
+.647
+.544
+– SAFE-MLP
+.753
+.765
+.552
+.450
+.500
+.500
+π0.5 policy
+new_a – Ours
+.824
+.749
+.651
+.768
+.633
+.453
+– SAFE-MLP
+.869
+.821
+.653
+.649
+.558
+.286
+new_b – Ours
+.858
+.831
+.597
+.472
+.489
+.480
+– SAFE-MLP
+.820
+.768
+.569
+.615
+.521
+.247
+new_c – Ours
+.797
+.768
+.699
+.926
+.805
+.508
+– SAFE-MLP
+.643
+.687
+.413
+.928
+.778
+.559
+new_d – Ours
+.755
+.716
+.619
+.887
+.783
+.468
+– SAFE-MLP
+.722
+.736
+.409
+.885
+.850
+.661
+new_e – Ours
+.899
+.859
+.636
+.723
+.544
+.500
+– SAFE-MLP
+.830
+.793
+.653
+.737
+.703
+.413
+Table 16: TRACE and SAFE-MLP under the leak-resistant
+task-minimum truncated protocol across five alternative
+LIBERO-10 task splits.
+
+
+Figure 9: Complete version of Figure 5 with successful (top) and failing (bottom) rollouts and eight evenly sampled frames per
+rollout. Curves show predicted progress, failure score, and its EWMA; the red vertical line marks the alarm.

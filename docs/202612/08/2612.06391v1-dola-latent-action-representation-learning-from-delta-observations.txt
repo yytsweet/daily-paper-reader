@@ -1,0 +1,1890 @@
+Preprint.
+LATENT ACTION REPRESENTATION LEARNING
+FROM DELTA OBSERVATIONS
+Zichen Jeff Cui1∗
+Gaoyue Zhou1,2∗
+Pierrick Rugery1
+Hengkai Pan3
+Bowen Tan1
+Yann LeCun1,2
+Lerrel Pinto1
+1New York University
+2AMI Labs
+3Princeton University
+jeff.cui@nyu.edu
+ABSTRACT
+Latent action models aim to learn action representations from video, enabling
+visuomotor learning beyond action-labeled demonstrations. Since actions cause
+state changes, their representations should reflect the visual changes they pro-
+duce. We present DOLA (Delta-Observation Latent Actions), which builds this
+prior into a jointly learned visual encoder and inverse dynamics model: latent
+actions are constructed from differences between consecutive observation embed-
+dings, with autoregressive forward prediction and action grounding shaping the
+representation. We then evaluate latent action models as action representation
+learners using two standard measures: linear probing of frozen representations,
+and downstream task performance of policies trained in latent action space. On
+simulated benchmarks, DOLA achieves the lowest linear probe error on three
+manipulation benchmarks, and strong downstream policy performance across all
+four environments, using less than 7% of the parameters of the strongest baseline.
+Trained on unpaired demonstrations from two robot embodiments, DOLA learns
+shared action structure that supports cross-embodiment transfer. On a real Franka
+arm, a single model trained on random task-agnostic calibration data enables
+zero-shot execution of generated video plans across diverse manipulation tasks,
+including language-conditioned object pickup in clutter. Videos are available at
+https://dola-ssl.github.io.
+1
+INTRODUCTION
+A scale explosion is underway in robotics. In the last two years, the amount of collected robot data
+grew by five orders of magnitude, from several hours to hundreds of thousands of hours (O’Neill
+et al., 2024; Bjorck et al., 2025; Black et al., 2024; Team, 2026; Team et al., 2025), and remains
+five orders of magnitude smaller than Internet-scale videos available in the petabytes. These videos
+contain only visual observations and no action labels telling robots exactly how to move. Latent
+action models (LAMs) (Bruce et al., 2024; Ye et al., 2024; Gao et al., 2025; 2026; Zhang et al., 2025;
+Routray et al., 2025; Chen et al., 2025; Schmidt & Jiang, 2023; Klepach et al., 2026) aim to solve
+this problem by extracting an action representation from actionless videos.
+What should a latent action represent? What exactly is an action? One view, rooted in neuroscience,
+is that an action is whatever causes the next observation given the current one. In other words, actions
+can be inferred from the sensory change they produce (Held & Hein, 1963; Prinz, 1997; O’regan &
+Noë, 2001). This view directly motivates the prevalent recipe for latent action models. Concretely,
+latent action models (LAMs) train an inverse dynamics model (IDM) that maps a pair of observations
+(ot, ot+1) to a bottlenecked latent zt, jointly with a forward dynamics model (FDM) that predicts the
+next observation ot+1 given (ot, zt), reconstructing in raw pixel space (Schmidt & Jiang, 2023; Ye
+et al., 2024; Gao et al., 2026) or JEPA-style (Assran et al., 2023; Cui et al., 2024; Assran et al., 2025)
+in the observation embedding space.
+The premise of representation learning for visuomotor control is that good visual embeddings reflect
+environment states (Majumdar et al., 2023; Xiao et al., 2022; Grill et al., 2020; He et al., 2020;
+∗Equal contribution.
+1
+arXiv:2612.06391v1  [cs.RO]  3 Dec 2026
+
+
+Preprint.
+(a) Learn actions from visual change
+(b) Latent policy
+(d) Applications
+(c) Policy performance
+Encoder
+Feature 
+diffs
+IDM
+Bidirectional
+z
+FDM
+causal
+Linear 
+head
+ŝ
+â
+Obs
+z
+Linear 
+head
+â
+Plan
+Robot
+Cup stacking
+Ball kicking
+Whiteboard wiping
+Mean score across four environments ↑
+Linear LAM
+LAPA
+AdaWorld
+DreamDojo
+DOLA
+DOLA
+DOLA
+DOLA
+0.39
+0.27
+0.31
+0.77
+0.82
+Video plan execution
+Cross-embodiment transfer
+Panda 
+video
+UR5e 
+replay
+DOLA
+Encoder
+Feature 
+diffs
+IDM
+π
+Encoder
+❄
+❄
+❄
+s
+s
+s
+Δs
+Δs
+Obs
+Obs
+Figure 1: (a) DOLA learns a latent action model from actionless video by encoding consecutive
+observations, forming delta observation embeddings, and mapping them to latent actions with
+an inverse dynamics model. (b) The visual encoder and inverse dynamics model are frozen for
+downstream latent policy learning. (c) DOLA achieves strong downstream latent policy performance
+across environments. (d) DOLA enables zero-shot execution of generated video plans and cross-
+embodiment transfer by decoding shared latent actions across different robot embodiments.
+Cui et al., 2024; Sermanet et al., 2018; Karamcheti et al., 2023; Shang et al., 2024; Wang et al.,
+2025). By the same logic, good latent action embeddings should reflect agent actions. Since actions
+cause state changes, ground-truth actions should be correlated with state deltas. Therefore, latent
+action embeddings should correlate with visual embedding deltas. Existing methods hope this
+correspondence emerges from bottlenecked reconstruction.
+In this work, we present DOLA (Delta-Observation Latent Actions), a JEPA-style (LeCun et al., 2022)
+method that builds the delta-embedding prior directly into the model (Figure 1). The IDM constructs
+latent actions from observation feature differences, jointly learning the visual encoder, while a causal
+FDM predicts future embeddings autoregressively. Since visual changes also reflect other agents,
+object dynamics, and camera motion, observation-only training does not guarantee alignment with
+the agent’s actions (Nikulin et al., 2025; Liang et al., 2025; Zhang et al., 2025). Following this
+established practice, DOLA jointly grounds its latents with limited ground-truth action supervision.
+To demonstrate the effectiveness of DOLA, we evaluate our action representation on four simulated
+environments, and a real Franka arm. Our main findings are summarized below:
+1. We introduce DOLA, a JEPA-style LAM that explicitly encodes visual change into the
+inverse dynamics model, and a unified protocol that evaluates latent actions by linear
+probing and downstream policy learning with a fixed ground-truth action budget.
+2. DOLA achieves the lowest linear probe error on three of the four sim benchmarks (Table 2)
+and the strongest latent policy performance (Table 3), at a fraction of the size of prior LAMs.
+3. DOLA enables the transfer of cross-embodiment actions through a shared latent action space
+learned from unpaired data across two different robots (Section 3.4).
+4. DOLA enables executing zero-shot video plans from an off-the-shelf video generator on a
+real Franka robot, using task-agnostic random calibration data (Section 3.5).
+5. We ablate each component of DOLA and report its performance impact.
+All of our datasets and training and evaluation code will be made publicly available. Videos are
+available at https://dola-ssl.github.io.
+2
+
+
+Preprint.
+Figure 2: DOLA jointly learns a visual encoder, a delta-conditioned inverse dynamics model, an action
+head, and a forward dynamics model. The latent action is constructed from observation embedding
+differences and trained with forward prediction, action grounding, and covariance regularization.
+2
+METHOD
+Building on the principle that an action is characterized by its effect on the environment, DOLA
+constrains the latent action to be a function of the visual change by construction. Given a se-
+quence of raw visual observations (o1, . . . , oT ), we jointly train a visual encoder f : ot 7→st,
+a latent inverse dynamics model q : ∆st:t+h−1 7→zt:t+h−1, and a forward dynamics model
+p : (st:t+h−1, zt:t+h−1) 7→st+1:t+h on the visual observations. An action head g : zt 7→at
+learns to map from latent actions to ground-truth actions when such labels are available. The
+architecture is illustrated in Figure 2.
+2.1
+LATENT ACTION FROM DELTA OBSERVATION EMBEDDINGS
+DOLA is agnostic to encoder architecture. For simplicity, we use a randomly initialized ResNet-34.
+Given an observation window ot:t+h, the encoder produces per-frame embeddings si = f(oi). The
+IDM consumes the temporal difference of consecutive embeddings and projects it to a latent action:
+∆st = st+1 −st;
+zt:t+h−1 = q(∆st:t+h−1)
+(1)
+Operating on embedding differences biases zi towards visual change and reduces linearly decodable
+information about absolute state (Section H). We instantiate q as a bidirectional transformer as we
+find that allowing q to attend to the whole context improves performance. At test time, we infer
+overlapping windows and take a mean over all predictions for each t for temporal aggregation.
+2.2
+FORWARD DYNAMICS IN EMBEDDING SPACE
+The FDM is a causal transformer predicting future embeddings from past embeddings and latents:
+ˆst+1:t+h = p(st:t+h−1, zt:t+h−1)
+(2)
+During training, the FDM is given st and zt:t+h−1 and reconstructs st+1:t+h autoregressively. To
+prevent representation collapse to a trivial constant, we follow a SimSiam-style construction (Chen
+& He, 2021) and have the dynamics loss
+Ldyn = MSE(ˆs, sg[s]).
+(3)
+where the prediction target is sg[st+1:t+h]; sg[·] is the stop-gradient operator.
+3
+
+
+Preprint.
+Figure 3: We evaluate DOLA on four simulated benchmarks.
+We find that the full h-step autoregressive rollout improves the action representation performance
+over one-step teacher forcing (see Table 6). We apply covariance regularization on the minibatch
+of encoder features following (Bardes et al., 2021; Cui et al., 2024). When ground-truth actions at
+are available, an action head g maps latents to ground-truth actions with an MSE loss Lact; when no
+action labels are available, Lact = 0.
+All four components are trained jointly end-to-end with a single objective:
+L = Ldyn + Lact + λcovLcov
+(4)
+with λcov = 0.01 across all settings. We set h = 8 for all runs by default. Optimizer, learning rate
+schedule, and per-environment dimensions are reported in Appendix J.
+3
+EXPERIMENTS
+A latent action model is, in its essence, an action representation learner. The IDM is a represen-
+tation function, and zt is the representation. We therefore evaluate it with the standard toolkit of
+representation learning, and report two numbers:
+Linear probe MSE. We probe inferred zt against ground-truth at on held-out validation trajectories.
+A high-quality latent action representation must preserve sufficient information to accurately
+recover the underlying ground-truth actions.
+Downstream task performance. We train a downstream latent policy on latent actions inferred
+from video observations, and compare with an oracle policy trained on ground-truth actions.
+Environments
+We evaluate LAMs across four simulated environments (Figure 3) spanning ma-
+nipulation and navigation: Push-T, LIBERO, MimicGen, and VizDoom. See Appendix A for full
+details.
+Push-T (Chi et al., 2023): Pushing a T-block into a fixed goal area (206 expert demonstrations).
+LIBERO 90/10 (Liu et al., 2023): We evaluate held-out task transfer on the LIBERO 100
+benchmark, training on 90 tasks and evaluating on 10 unseen tasks (50 demonstrations per task).
+MimicGen Stack (Mandlekar et al., 2023): We use the Stack task in MimicGen with the UR5e
+embodiment, in which the robot stacks two blocks (1 000 demonstrations).
+VizDoom (Wydmuch et al., 2018): We use the “My Way Home” task, in which an agent navigates
+to a fixed goal from random starts (1 000 demonstrations).
+For LIBERO 90/10, all LAMs are trained on the full LIBERO 90 dataset observations and ground-
+truth actions, and evaluated on the full LIBERO 10 dataset as the held-out validation split. For Push-T,
+MimicGen Stack, and VizDoom, 5% of all episodes are held out as the validation split; the rest are
+for training: 90% are observations only, and 5% have ground-truth actions.
+Baselines
+We compare DOLA with eight representative LAM baselines. We fix the latent action
+dimension to 128 across all methods to avoid confounding evaluation results with representation
+capacity. For action grounding, we attach a linear action head to each LAM to predict ground-truth
+actions. Additional architecture and implementation details are provided in Sections I and J.
+LAPA: VQVAE on pairs of consecutive video frames from (Ye et al., 2024). We use the post-
+quantization codebook entry as the latent action representation. We attach a linear action head to
+the concatenated pre-quantization latent tokens for grounding.
+4
+
+
+Preprint.
+AdaWorld: spatiotemporal VAE reconstructing future frame from (Gao et al., 2025). We use its
+continuous bottleneck as the latent action representation. We attach a linear action head to the
+posterior mean of this bottleneck for grounding.
+DreamDojo (Gao et al., 2026): we evaluate its LAM and use its continuous bottleneck as the latent
+action representation. We attach a linear action head to the posterior mean for grounding.
+Linear LAM (Zhang et al., 2025): a minimal LAM baseline with linear model components. We
+attach a linear action head to the latent following the paper.
+Moto (Chen et al., 2025): VQ latent motion tokenizer on frame pairs with frozen ViT encoder. We
+use the quantized tokens as the latent action and attach a linear action head for grounding.
+villa-X (Chen et al., 2026): VQ-based LAM with spatiotemporal IDM over frames. We use its
+latent action output and attach a linear action head for grounding.
+CoMo (Yang et al., 2026): continuous LAM with frozen MAE encoder features and feature
+differences as input. We use its latent action and attach a linear action head for grounding.
+DiLA (Zhang et al., 2026): continuous LAM on frozen DINOv2 features that disentangles structure
+from content. We use its latent action and attach a linear action head for grounding.
+Mean baseline: MSE of predicting the mean of all validation actions (or effectively, validation set
+variance). On our normalized datasets, this metric will be close to 1.0.
+Our experiments are designed to answer the following key questions:
+• Do latent action models learn decodable actions without grounding?
+• How well does DOLA learn an action representation?
+• Do DOLA latents enable downstream latent policy learning?
+• What information is captured in DOLA’s latent space, and do latent actions learned across
+different embodiments map to a shared representation?
+• Do DOLA latents generalize to novel tasks in both simulated and real-world environments?
+• How does each component of DOLA affect the quality of the learned representations?
+3.1
+DO LAMS LEARN DECODABLE ACTIONS WITHOUT GROUNDING?
+We first ask whether LAMs learn latent actions that are decodable without action grounding during
+training. We train all methods on Push-T with no ground-truth action supervision and evaluate the
+resulting latent representations using linear probing. As shown in Table 1, every method has linear
+probe error close to the mean-action baseline: a linear probe on the learned latents does little better
+than always predicting the average action. This is expected: the observation-only objectives constrain
+the latent actions only up to reparameterization. Any invertible transformation of z explains the
+observed transitions as well as the true actions do, so the objective contains nothing that favors a
+representation aligned with the environment’s action space. A small amount of action supervision is
+therefore needed to ground the learned latent actions. For all remaining experiments, we follow prior
+work (Nikulin et al., 2025; Zhang et al., 2025) and train with a limited amount of action grounding.
+Method
+0% labels
+5% labels
+Mean baseline
+1.10
+1.10
+Linear LAM
+0.86 ± 0.01
+0.70 ± 0.10
+LAPA
+1.03 ± 0.01
+1.11 ± 0.01
+AdaWorld
+0.74 ± 0.02
+0.35 ± 0.17
+DreamDojo
+0.86 ± 0.01
+0.05 ± 0.01
+CoMo
+0.73
+0.50
+DiLA
+0.80
+0.04
+Moto
+1.11
+0.65
+villa-X
+0.93
+0.09
+DOLA (Ours)
+0.84 ± 0.05
+0.01 ± 0.01
+Table 1: Linear probe MSE (↓) on Push-T with 0% and 5% ground-truth action supervision.
+5
+
+
+Preprint.
+Method
+Push-T
+LIBERO 90/10
+MimicGen Stack
+VizDoom
+Mean baseline
+1.10
+0.91
+1.21
+0.99
+Linear LAM
+0.70 ± 0.10
+0.56 ± 0.04
+0.53 ± 0.01
+0.57 ± 0.01
+LAPA
+1.11 ± 0.01
+0.74 ± 0.12
+0.74 ± 0.05
+0.63 ± 0.03
+AdaWorld
+0.35 ± 0.17
+0.14 ± 0.01
+0.67 ± 0.04
+0.62 ± 0.03
+DreamDojo
+0.05 ± 0.01
+0.13 ± 0.01
+0.24 ± 0.01
+0.42 ± 0.01
+CoMo
+0.50
+0.49
+0.28
+0.38
+DiLA
+0.04
+0.19
+0.22
+0.31
+Moto
+0.65
+0.59
+0.60
+0.47
+villa-X
+0.09
+0.18
+0.35
+0.44
+DOLA (Ours)
+0.01 ± 0.01
+0.10 ± 0.01
+0.17 ± 0.01
+0.39 ± 0.01
+Table 2: Linear probe MSE (↓) on held-out trajectories.
+3.2
+HOW WELL DOES DOLA LEARN AN ACTION REPRESENTATION?
+As shown in Table 2, DOLA achieves the lowest linear probe error on three of the four simulated
+environments. On Push-T, LIBERO 90/10, and MimicGen Stack, DOLA outperforms DreamDojo
+with 7% of the parameter count (47M vs 710M), demonstrating the effectiveness of the delta-
+observation inductive bias.
+3.3
+LATENT POLICY EVALUATIONS
+We evaluate whether the learned latent actions support downstream behavioral cloning. For each
+method, we freeze the trained LAM, infer latent actions from demonstration videos, and train a policy
+to predict them. On Push-T, MimicGen Stack, and VizDoom, policy training uses the corresponding
+training demonstrations. On LIBERO 90/10, the LAM is trained on LIBERO 90, while the policy
+is trained on latent actions inferred from LIBERO 10 videos. For all methods, we freeze the LAM
+after pretraining and refit the linear action head by ordinary least squares using the same ground-truth
+action labels available during LAM training, then use it to decode latent action predictions.
+We follow the VQ-BeT (Lee et al., 2024) training setup of Zhou et al. (2026), using identical policy
+hyperparameters across all methods within each environment. All policies use global features from
+the same frozen DynaMo-pretrained (Cui et al., 2024) ResNet-34 encoder. We also evaluate with
+WebSSL (Fan et al., 2025) CLS features, a strong representation identified in the same study, and
+observe broadly consistent trends (Section B). The oracle uses the same setup and demonstrations
+but predicts ground-truth actions directly. We report mean final target coverage for Push-T and
+success rate for the other environments, selecting the best checkpoint in each run and reporting the
+performance and standard deviation across three seeds. Table 3 shows that DOLA recovers much of
+the oracle policy’s performance and is competitive with DreamDojo at less than 10% of its model size.
+DOLA also outperforms DreamDojo when a single LAM is trained on four tasks per environment
+(Section C).
+Method
+Push-T
+LIBERO 90/10
+MimicGen Stack
+VizDoom
+Oracle
+0.64 ± 0.01
+0.90 ± 0.01
+0.92 ± 0.02
+1.00 ± 0.01
+Linear LAM
+0.09 ± 0.01
+0.26 ± 0.06
+0.22 ± 0.02
+0.99 ± 0.01
+LAPA
+0.07 ± 0.01
+0.04 ± 0.04
+0.09 ± 0.01
+0.88 ± 0.09
+AdaWorld
+0.17 ± 0.06
+0.62 ± 0.05
+0.02 ± 0.01
+0.41 ± 0.10
+DreamDojo
+0.57 ± 0.02
+0.71 ± 0.01
+0.82 ± 0.04
+0.96 ± 0.01
+CoMo
+0.17
+0.23
+0.74
+1.00
+DiLA
+0.45
+0.61
+0.75
+0.96
+Moto
+0.11
+0.22
+0.07
+0.99
+villa-X
+0.51
+0.70
+0.55
+0.98
+DOLA (Ours)
+0.56 ± 0.02
+0.84 ± 0.01
+0.90 ± 0.01
+0.98 ± 0.02
+Table 3: Latent policy performance (↑) across environments with DynaMo features.
+6
+
+
+Preprint.
+3.4
+CROSS-EMBODIMENT LATENT ACTION LEARNING
+A useful latent action representation should capture transition structure that is shared across robot
+embodiments. We evaluate whether DOLA learns a latent action space jointly across embodiments
+while using only lightweight embodiment-specific action decoders.
+We use the MimicGen Stack task with two embodiments: a 7-DoF Franka Panda arm, and a 6-DoF
+UR5e arm. Demonstrations are collected separately for each embodiment (no paired data). Actions
+are embodiment-normalized joint velocity commands. We train a shared DOLA model on both
+demonstration sets, grounded by separate action heads for each robot embodiment, gur5 and gpanda.
+Cross-embodiment open-loop transfer. We infer latent actions from a Panda video, and replay on
+UR5e with its action head (Figure 4). DOLA produces UR5e joint trajectories that track the original
+Panda demonstration, indicating that DOLA captures action content decodable across embodiments.
+See Section D.1 for quantitative results and Section D.2 for additional episodes, including failure
+cases.
+Figure 4: Cross-embodiment open-loop transfer on MimicGen Stack. Despite swapping a 7-DoF
+Panda for a 6-DoF UR5e, the UR5e tracks the source trajectory.
+Cross-embodiment co-training.
+Beyond open-loop transfer, we test whether demonstrations from
+another robot help the target robot learn a closed-loop policy on a new task from unlabeled videos.
+We use two MimicGen tasks, Square and Stack, and two robots, UR5e and Franka Panda. The target
+robot, UR5e, has action-labeled Square demonstrations and unlabeled Stack videos, while the source
+robot, Panda, has action labels for both tasks. We compare a LAM trained on UR5e data alone (UR5e
+only) with one co-trained on both robots (UR5e + Panda). For each LAM, we follow Section 3.3 to
+train a latent policy on the UR5e Stack videos and decode its predictions using a linear head fit on
+UR5e Square demonstrations, evaluating on Stack over 100 closed-loop rollouts without any UR5e
+Stack action labels. As shown in Table 4, Panda demonstrations improve transfer from Square to
+Stack on the UR5e, raising success from 50% to 72%, while DreamDojo achieves 64% under the
+same co-training setup.
+Single-embodiment
+Co-training
+Method
+UR5e only
+UR5e + Panda
+DOLA
+0.50
+0.72
+DreamDojo
+0.31
+0.64
+Table 4: Closed-loop success rates on UR5e Stack over 100 rollouts under single-embodiment training
+and cross-embodiment co-training. All setups use a linear decoder fit on UR5e Square demonstrations,
+without UR5e Stack action labels.
+Latent semantic analysis. To understand what enables this cross-embodiment transfer, we analyze
+whether physically interpretable end-effector directions emerge despite supervising auxiliary action
+heads only on per-robot delta joint commands ∆q and a binary gripper command. From held-out
+demonstrations of both embodiments, we extract ∆x, ∆y, ∆z, ∆rz, and the gripper command. We
+omit ∆rx and ∆ry because they remain near zero in the essentially planar demonstrations. Pooling
+latents across embodiments, we fit one-dimensional canonical correlation with each target, recovering
+a shared latent direction w per target.
+7
+
+
+Preprint.
+Figure 5: Latent semantic analysis on stack. Top: pooled Panda and UR5e latents projected onto
+the CCA direction w recovered for each end-effector target; color and inset bar indicate the target
+value, and r denotes the canonical correlation. The blue/red ⋆mark the low/high target latents used
+as zneg and zpos. Bottom: Panda and UR5e rollouts after decoding the same zneg/zpos through their
+respective action heads from a fixed initial pose.
+Latent
+projections
+along
+these
+directions
+correlate
+with
+their
+targets
+at
+r
+=
+0.94, 0.93, 0.95, 0.97, 0.87, suggesting that each aligns with a single linear direction.
+De-
+coding latents from the bottom/top 5% of each target value through the action heads produces Panda
+and UR5e rollouts along the expected axes, suggesting embodiment-agnostic action structure (Fig. 5).
+3.5
+EXECUTING ZERO-SHOT VIDEO PLANS
+Zero-shot execution. We test whether DOLA can convert generated video plans into robot actions
+for tasks unseen during training. DOLA is trained only on task-agnostic calibration data of random
+Franka arm motion, without target objects or task instructions (Section E.1).
+Object
+Successes
+Success rate
+Green Bowl
+4/5
+80%
+White Box
+5/5
+100%
+Teddy bear
+5/5
+100%
+Glass-jar candle
+4/5
+80%
+Black Cap
+3/5
+60%
+Total
+21/25
+84%
+Table 5: Real-robot video-plan execution
+on the Franka Panda. Five plans are ac-
+cepted and executed open loop per object,
+each at a different initial position.
+We first evaluate on a real-world push task across five
+objects (bowl, box, teddy bear, glass-jar candle, and cap)
+at five random initial positions each (25 episodes total),
+using side and top-down cameras. Given the initial scene
+images and a task instruction, an off-the-shelf video gen-
+erator (Seedance 2.5) produces a video plan. Claude
+Opus 5.5 automates this step, iteratively prompting the
+generator and checking the generated side-by-side videos
+for plausible motion, cross-view consistency, and finger-
+tip contact until it accepts a plan. DOLA then extracts
+latent actions from the accepted plan, and its action head
+maps them to end-effector commands for open-loop exe-
+cution, without task-specific fine-tuning. DOLA achieves
+an 84% (21/25) overall success rate (Table 5; examples
+in Figure 6(d)). Full experimental details are provided in Section E.3.
+Diverse tasks. We next apply the same pipeline to a more diverse set of tasks, using a single-camera
+model and manually screening the generated plans. We test four tasks unseen during calibration:
+cup stacking, button pressing, ball kicking, and whiteboard wiping. For each task, we generate a
+video plan from the initial real image and execute it with DOLA, without task-specific robot data
+or additional fine-tuning (Figure 6a). We also evaluate language-conditioned pickup in a cluttered
+scene containing five objects. Given an instruction specifying the target object, the video generator
+produces a pickup plan that DOLA converts into robot actions. Figure 6c shows the robot executions
+for all five targets. Finally, we test stage-wise replanning, executing each stage open-loop and using
+the resulting real image to generate the next plan. The robot successfully opens the oven and places
+the bread inside, but fails to close it (Figure 6b). Additional episodes are shown in Section E.2.
+8
+
+
+Preprint.
+(a) Unseen tasks
+Plan: generated video
+Robot: real execution of the decoded actions
+Cup stacking
+Button pressing
+Ball kicking
+Whiteboard wiping
+Plan
+Robot
+(b) Stage-wise replanning
+1 Open oven
+✓
+2 Place bread
+✓
+3 Close oven
+✗
+Plan
+Robot
+(c) Language-conditioned pickup in clutter
+Initial scene
+One scene,
+five targets
+Robot
+Bread
+Cup
+Cap
+Box
+Bear
+(d) Push across objects
+n/5: successful executions out of five plans per object
+Bear
+5/5 Bowl
+4/5 Box
+5/5 Candle
+4/5 Cap
+3/5
+Robot
+Figure 6: Zero-shot video plan execution. Plan (blue) shows the generated video and Robot (orange)
+shows the real Franka executing actions decoded from its latents. (a) Four unseen manipulation
+tasks. (b) Stage-wise oven task. (c) Language-conditioned pickup in clutter. (d) Push task across five
+objects, with successful executions out of five plans per object.
+Overall, given a good video plan, DOLA executes it with a high success rate, using a model trained
+only on task-agnostic calibration data and without task-specific robot data or fine-tuning. This suggests
+that pairing video generation with a latent action model is a promising approach to generalizing to
+new objects and tasks. We observe that current frontier video generation models can depict visually
+plausible motion that is physically unrealistic or inconsistent with the scene geometry, so generated
+plans still need to be screened before execution (Table 10), and the IDM can also predict inaccurate
+end-effector motion from generated frames during open-loop execution (Figure 10). We expect
+continued progress in video generation to alleviate these limitations.
+3.6
+ABLATIONS
+We ablate the components of DOLA and measure their impact following the same protocol as
+Section 3.2, reporting the linear probe MSE across three random seeds.
+Method
+Push-T
+LIBERO 90/10
+MimicGen Stack
+VizDoom
+Avg. ∆
+DOLA full model
+0.01 ± 0.01
+0.10 ± 0.01
+0.17 ± 0.01
+0.39 ± 0.01
+–
+No delta-obs
+0.62 ± 0.02
+0.15 ± 0.01
+0.34 ± 0.01
+0.57 ± 0.05
++0.25
+No covariance regularization
+0.02 ± 0.01
+0.10 ± 0.01
+0.14 ± 0.01
+0.40 ± 0.01
+0.00
+Causal IDM
+0.01 ± 0.01
+0.20 ± 0.01
+0.16 ± 0.01
+0.41 ± 0.01
++0.03
+No temporal aggregation
+0.02 ± 0.01
+0.27 ± 0.01
+0.20 ± 0.01
+0.46 ± 0.01
++0.07
+Short context (h = 2)
+0.02 ± 0.01
+0.24 ± 0.01
+0.23 ± 0.01
+0.50 ± 0.03
++0.08
+No autoregressive rollout
+0.01 ± 0.01
+0.10 ± 0.01
+0.16 ± 0.01
+0.56 ± 0.04
++0.04
+Action supervision only
+0.03 ± 0.01
+0.10 ± 0.01
+0.31 ± 0.02
+0.56 ± 0.02
++0.08
+Frozen ImageNet ResNet-34 encoder
+0.42
+0.42
+0.48
+0.58
++0.31
+Table 6: Ablations across our four simulated environments, linear probe MSE. Avg. ∆is the change
+in MSE relative to the full model, averaged over the four environments.
+Delta-observation input. Replacing feature differences with raw features significantly degrades
+performance, confirming that this inductive prior into model training is key to DOLA’s action
+representation learning performance. Section G repeats this comparison with a single frame pair.
+Covariance regularization. Covariance regularization can help prevent collapse and stabilize
+training; we observe that DOLA can nevertheless train stably without it.
+Bidirectional IDM. Using a causally masked IDM instead of a bidirectional one degrades perfor-
+mance on LIBERO and VizDoom, suggesting that access to the full context helps integrate transitions.
+9
+
+
+Preprint.
+Temporal aggregation. Removing temporal aggregation during inference degrades performance.
+Observation context. Reducing the observation context window from the default 8 frames to 2
+frames degrades performance across all environments.
+Autoregressive rollout. Teacher forcing significantly degrades performance on VizDoom.
+Action supervision only. Training with only action supervision on the labeled trajectories degrades
+performance on Push-T, MimicGen, and VizDoom, showing that learning from unlabeled video
+contributes beyond the action labels. On LIBERO 90, all training trajectories are labeled and we see
+no significant difference.
+Learned encoder. Replacing DOLA’s learned encoder with a frozen ImageNet-pretrained ResNet-
+34 of the same architecture degrades performance on every benchmark, supporting the benefit of
+learning the features used to construct latent actions. Frozen DINOv2 features show the same trend
+(Section F).
+4
+RELATED WORKS
+4.1
+LATENT ACTIONS
+Latent actions enable scalable robot learning from action-free video, supporting generalist foundation
+models (Bruce et al., 2024; Bjorck et al., 2025), world models (Gao et al., 2026; 2025; Garrido
+et al., 2026; Xie et al., 2025), and large-scale Vision-Language-Action (VLA) pipelines (Ye et al.,
+2024). To separate action from visual nuisance, prior work uses information bottlenecks ranging from
+discrete vector quantization (Schmidt & Jiang, 2023; Chen et al., 2025; Ye et al., 2024; Routray et al.,
+2025) to continuous regularization via sparsity or noise (Garrido et al., 2026) and transformer-based
+continuous bridges (Tian et al., 2024). Auxiliary objectives such as optical flow consistency (Routray
+et al., 2025) and video reconstruction (Chen et al., 2025) further ground the latents in physical
+dynamics and discourage shortcut learning.
+Despite this progress, evaluating the quality of latent actions in isolation remains an open question.
+Most prior work evaluates representations through end-to-end fine-tuning (Chen et al., 2025; Ye
+et al., 2024; Routray et al., 2025; Tian et al., 2024) or indirect visual generative metrics (Gao
+et al., 2026; 2025; Garrido et al., 2026). While isolated metrics like classification (Nie et al.,
+2026) or linear probing (Nikulin et al., 2025) exist, their correlation to physical execution remains
+ambiguous. DOLA treats latent action learning as a standard representation learning problem. Using
+a unified semi-supervised framework with limited action grounding, DOLA evaluates its frozen
+representations through both linear probing and downstream policy success, allowing us to directly
+quantify standalone representation quality independently of the downstream architecture.
+4.2
+LEARNING BEHAVIORS FROM VIDEOS
+To reduce reliance on action-labeled data, recent work learns behaviors from diverse video sources,
+including internet-scale human videos (Mendonca et al., 2023; Majumdar et al., 2023; Hoque et al.,
+2025; Singh et al., 2025; Goswami et al., 2025), demonstrations (Bahl et al., 2022; Guzey et al.,
+2025), and robot videos (Wen et al., 2023; Tian et al., 2024; O’Neill et al., 2024; Khazatsky et al.,
+2024). Early approaches bridge the embodiment gap through reinforcement learning, keypoint-based
+behavior cloning, or dataset alignment (Bahl et al., 2022; Guzey et al., 2025; Haldar & Pinto, 2025;
+Xie et al., 2026; Cui et al., 2026). In parallel, World Action Models use video prediction to ground
+policy learning in physical dynamics (Li et al., 2025; Ye et al., 2026). More recently, video diffusion
+models have enabled generative imitation (Du et al., 2023; Ko et al., 2023; Patel et al., 2025), where
+executable actions are inferred from generated visual plans by inverse dynamics or correspondence
+tracking (Tian et al., 2024; Du et al., 2023; Ye et al., 2026; Ko et al., 2023; Bharadhwaj et al.,
+2024). Building on this direction, our method learns executable latent actions from action-free video,
+enabling latent policy learning in simulation and zero-shot execution of generated video plans on real
+robots.
+10
+
+
+Preprint.
+4.3
+SELF-SUPERVISED LEARNING FROM PIXELS
+Self-Supervised Learning (SSL) has evolved from representation learning of images (Grill et al., 2020;
+Oquab et al., 2023; He et al., 2022) to videos (Tong et al., 2022; Bardes et al., 2024; Assran et al.,
+2025). Because annotations are expensive at scale, SSL techniques demonstrate superior scalability
+(Fan et al., 2025). Methods broadly split by how they avoid representation collapse. Contrastive
+approaches repel negative pairs (Oord et al., 2018; Chen et al., 2020; He et al., 2020; Sermanet et al.,
+2018), while non-contrastive approaches rely on architectural asymmetry or explicit regularizers on
+the embedding statistics (Chen & He, 2021; Oquab et al., 2023; Zbontar et al., 2021; Bardes et al.,
+2021; Balestriero & LeCun, 2025). DOLA adapts this toolkit to latent action learning.
+5
+CONCLUSION AND LIMITATIONS
+We presented DOLA, a latent action model that builds a delta-observation prior into jointly learned
+visual and action representations. By constructing latent actions from observation embedding
+differences and training with autoregressive forward prediction and action grounding, DOLA achieves
+the lowest linear probe error across three of the four sim benchmarks and supports strong downstream
+policy learning in latent action space. Our unified evaluation assesses frozen action representations
+through both linear decodability and downstream control. Beyond that, DOLA supports cross-
+embodiment transfer and zero-shot execution of generated video plans on a real Franka arm.
+Consistent with prior work, our experiments show that delta-observation conditioning alone does
+not ensure alignment with the environment’s action space. Real-robot execution remains sensitive to
+errors, particularly around depth and contact. Generating physically consistent videos remains an
+open challenge, and advances in this area could improve downstream execution. Future work should
+investigate scaling to more diverse videos and embodiments, incorporating pretrained representations,
+and closed-loop control to correct execution errors.
+ACKNOWLEDGMENTS
+We would like to thank Alex Jiang, Hanjung Kim, Irmak Güzey, Kevin Wu, and Nikhil Bhattasali
+for their valuable discussion and feedback. This work was supported by AFOSR under grant
+FA95502310139, the Institute of Information & Communications Technology Planning & Evaluation
+(IITP) with a grant funded by the Ministry of Science and ICT (MSIT) of the Republic of Korea in
+connection with the Global AI Frontier Lab International Collaborative Research Agreement (No.
+RS-2024-00469482 & RS-2024-00509279), Honda, Hyundai, NSF award 2339096 and ONR awards
+N00014-21-1-2758 and N00014-22-1-2773. LP is supported by the Packard Fellowship and Sloan
+Fellowship.
+AI USE STATEMENT
+We used large language models to help refine wording and improve grammar. All technical claims,
+experimental results, and conclusions were written, checked, and approved by the authors.
+ETHICS STATEMENT
+Our work studies latent action learning for robot control. While it may improve data efficiency,
+deploying learned action representations on physical robots can introduce safety risks due to prediction
+or execution errors. Our real-robot experiments are conducted in controlled settings, and broader
+deployment would require appropriate safety safeguards.
+REFERENCES
+Mahmoud Assran, Quentin Duval, Ishan Misra, Piotr Bojanowski, Pascal Vincent, Michael Rabbat,
+Yann LeCun, and Nicolas Ballas. Self-supervised learning from images with a joint-embedding
+predictive architecture. In Proceedings of the IEEE/CVF conference on computer vision and
+pattern recognition, pp. 15619–15629, 2023. 1
+11
+
+
+Preprint.
+Mido Assran, Adrien Bardes, David Fan, Quentin Garrido, Russell Howes, Matthew Muckley, Ammar
+Rizvi, Claire Roberts, Koustuv Sinha, Artem Zholus, et al. V-jepa 2: Self-supervised video models
+enable understanding, prediction and planning. arXiv preprint arXiv:2506.09985, 2025. 1, 11
+Shikhar Bahl, Abhinav Gupta, and Deepak Pathak. Human-to-robot imitation in the wild. arXiv
+preprint arXiv:2207.09450, 2022. 10
+Randall Balestriero and Yann LeCun. Lejepa: Provable and scalable self-supervised learning without
+the heuristics. arXiv preprint arXiv:2511.08544, 2025. 11
+Adrien Bardes, Jean Ponce, and Yann LeCun. Vicreg: Variance-invariance-covariance regularization
+for self-supervised learning. arXiv preprint arXiv:2105.04906, 2021. 4, 11, 25
+Adrien Bardes, Quentin Garrido, Jean Ponce, Xinlei Chen, Michael Rabbat, Yann LeCun, Mahmoud
+Assran, and Nicolas Ballas. Revisiting feature prediction for learning visual representations from
+video. arXiv preprint arXiv:2404.08471, 2024. 11
+Homanga Bharadhwaj, Roozbeh Mottaghi, Abhinav Gupta, and Shubham Tulsiani. Track2act:
+Predicting point tracks from internet videos enables generalizable robot manipulation. In European
+Conference on Computer Vision, pp. 306–324. Springer, 2024. 10
+Johan Bjorck, Fernando Castañeda, Nikita Cherniadev, Xingye Da, Runyu Ding, Linxi Fan, Yu Fang,
+Dieter Fox, Fengyuan Hu, Spencer Huang, et al. Gr00t n1: An open foundation model for generalist
+humanoid robots. arXiv preprint arXiv:2503.14734, 2025. 1, 10
+Kevin Black, Noah Brown, Danny Driess, Adnan Esmail, Michael Equi, Chelsea Finn, Niccolo Fusai,
+Lachy Groom, Karol Hausman, Brian Ichter, et al. π0: A vision-language-action flow model for
+general robot control. arXiv preprint arXiv:2410.24164, 2024. 1
+Jake Bruce, Michael D Dennis, Ashley Edwards, Jack Parker-Holder, Yuge Shi, Edward Hughes,
+Matthew Lai, Aditi Mavalankar, Richie Steigerwald, Chris Apps, et al.
+Genie: Generative
+interactive environments. In Forty-first International Conference on Machine Learning, 2024. 1,
+10
+Ting Chen, Simon Kornblith, Mohammad Norouzi, and Geoffrey Hinton. A simple framework for
+contrastive learning of visual representations. In International conference on machine learning, pp.
+1597–1607. PmLR, 2020. 11
+Xiaoyu Chen, Hangxing Wei, Pushi Zhang, Chuheng Zhang, Kaixin Wang, Yanjiang Guo, Rushuai
+Yang, Yucen Wang, Xinquan Xiao, Li Zhao, et al. Villa-x: enhancing latent action modeling in
+vision-language-action models. In International Conference on Learning Representations, volume
+2026, pp. 70673–70703, 2026. 5, 25
+Xinlei Chen and Kaiming He. Exploring simple siamese representation learning. In Proceedings of
+the IEEE/CVF conference on computer vision and pattern recognition, pp. 15750–15758, 2021. 3,
+11
+Yi Chen, Yuying Ge, Weiliang Tang, Yizhuo Li, Yixiao Ge, Mingyu Ding, Ying Shan, and Xihui Liu.
+Moto: Latent motion token as the bridging language for learning robot manipulation from videos.
+In Proceedings of the IEEE/CVF International Conference on Computer Vision, pp. 19752–19763,
+2025. 1, 5, 10, 25
+Cheng Chi, Siyuan Feng, Yilun Du, Zhenjia Xu, Eric Cousineau, Benjamin Burchfiel, and Shuran
+Song. Diffusion policy: Visuomotor policy learning via action diffusion. The International Journal
+of Robotics Research, 44:1684 – 1704, 2023. URL https://api.semanticscholar.
+org/CorpusID:257378658. 4, 17
+Zichen J Cui, Hengkai Pan, Aadhithya Iyer, Siddhant Haldar, and Lerrel Pinto. Dynamo: In-domain
+dynamics pretraining for visuo-motor control. Advances in Neural Information Processing Systems,
+37:33933–33961, 2024. 1, 2, 4, 6, 25
+12
+
+
+Preprint.
+Zichen Jeff Cui, Omar Rayyan, Haritheja Etukuru, Bowen Tan, Zavier Andrianarivo, Zicheng Teng,
+Yihang Zhou, Krish Mehta, Nicholas Wojno, Kevin Yuanbo Wu, Manan H Anjaria, Ziyuan Wu,
+Manrong Mao, Guangxun Zhang, Binit Shah, Yejin Kim, Soumith Chintala, Lerrel Pinto, and
+Nur Muhammad Mahi Shafiullah. Contact-anchored policies: Contact conditioning creates strong
+robot utility models. arXiv preprint arXiv:2602.09017, 2026. 10
+Yilun Du, Sherry Yang, Bo Dai, Hanjun Dai, Ofir Nachum, Josh Tenenbaum, Dale Schuurmans, and
+Pieter Abbeel. Learning universal policies via text-guided video generation. Advances in neural
+information processing systems, 36:9156–9172, 2023. 10
+David Fan, Shengbang Tong, Jiachen Zhu, Koustuv Sinha, Zhuang Liu, Xinlei Chen, Michael Rabbat,
+Nicolas Ballas, Yann LeCun, Amir Bar, et al. Scaling language-free visual representation learning.
+In Proceedings of the IEEE/CVF International Conference on Computer Vision, pp. 370–382, 2025.
+6, 11
+Shenyuan Gao, Siyuan Zhou, Yilun Du, Jun Zhang, and Chuang Gan. Adaworld: Learning adaptable
+world models with latent actions. arXiv preprint arXiv:2503.18938, 2025. 1, 5, 10, 25, 26
+Shenyuan Gao, William Liang, Kaiyuan Zheng, Ayaan Malik, Seonghyeon Ye, Sihyun Yu, Wei-Cheng
+Tseng, Yuzhu Dong, Kaichun Mo, Chen-Hsuan Lin, et al. Dreamdojo: A generalist robot world
+model from large-scale human videos. arXiv preprint arXiv:2602.06949, 2026. 1, 5, 10, 25, 27
+Quentin Garrido, Tushar Nagarajan, Basile Terver, Nicolas Ballas, Yann LeCun, and Michael Rabbat.
+Learning latent action world models in the wild. arXiv preprint arXiv:2601.05230, 2026. 10
+Raktim Gautam Goswami, Amir Bar, David Fan, Tsung-Yen Yang, Gaoyue Zhou, Prashanth Krishna-
+murthy, Michael Rabbat, Farshad Khorrami, and Yann LeCun. World models can leverage human
+videos for dexterous manipulation. arXiv preprint arXiv:2512.13644, 2025. 10
+Jean-Bastien Grill, Florian Strub, Florent Altché, Corentin Tallec, Pierre Richemond, Elena
+Buchatskaya, Carl Doersch, Bernardo Avila Pires, Zhaohan Guo, Mohammad Gheshlaghi Azar,
+et al. Bootstrap your own latent-a new approach to self-supervised learning. Advances in neural
+information processing systems, 33:21271–21284, 2020. 1, 11
+Irmak Guzey, Yinlong Dai, Georgy Savva, Raunaq Bhirangi, and Lerrel Pinto. Bridging the human
+to robot dexterity gap through object-oriented rewards. In 2025 IEEE International Conference on
+Robotics and Automation (ICRA), pp. 3344–3351. IEEE, 2025. 10
+Siddhant Haldar and Lerrel Pinto. Point policy: Unifying observations and actions with key points
+for robot manipulation. arXiv preprint arXiv:2502.20391, 2025. 10
+Kaiming He, Xiangyu Zhang, Shaoqing Ren, and Jian Sun. Deep residual learning for image
+recognition. In Proceedings of the IEEE conference on computer vision and pattern recognition,
+pp. 770–778, 2016. 25
+Kaiming He, Haoqi Fan, Yuxin Wu, Saining Xie, and Ross Girshick. Momentum contrast for
+unsupervised visual representation learning. In Proceedings of the IEEE/CVF conference on
+computer vision and pattern recognition, pp. 9729–9738, 2020. 1, 11
+Kaiming He, Xinlei Chen, Saining Xie, Yanghao Li, Piotr Dollár, and Ross Girshick. Masked
+autoencoders are scalable vision learners. In 2022 IEEE/CVF conference on computer vision and
+pattern recognition (CVPR), pp. 15979–15988. IEEE, 2022. 11
+Richard Held and Alan Hein. Movement-produced stimulation in the development of visually guided
+behavior. Journal of comparative and physiological psychology, 56(5):872, 1963. 1
+Ryan Hoque, Peide Huang, David J Yoon, Mouli Sivapurapu, and Jian Zhang. Egodex: Learning
+dexterous manipulation from large-scale egocentric video. arXiv preprint arXiv:2505.11709, 2025.
+10
+Siddharth Karamcheti, Suraj Nair, Annie S Chen, Thomas Kollar, Chelsea Finn, Dorsa Sadigh,
+and Percy Liang.
+Language-driven representation learning for robotics.
+arXiv preprint
+arXiv:2302.12766, 2023. 2
+13
+
+
+Preprint.
+Alexander Khazatsky, Karl Pertsch, Suraj Nair, Ashwin Balakrishna, Sudeep Dasari, Siddharth
+Karamcheti, Soroush Nasiriany, Mohan Kumar Srirama, Lawrence Yunliang Chen, Kirsty Ellis,
+et al. Droid: A large-scale in-the-wild robot manipulation dataset. arXiv preprint arXiv:2403.12945,
+2024. 10
+Albina Klepach, Alexander Nikulin, Ilya Zisman, Denis Tarasov, Alexander Derevyagin, Andrei
+Polubarov, Nikita Lyubaykin, Igor Kiselev, and Vladislav Kurenkov. Object-centric latent action
+learning. In Proceedings of the AAAI Conference on Artificial Intelligence, volume 40, pp. 22626–
+22634, 2026. 1
+Po-Chen Ko, Jiayuan Mao, Yilun Du, Shao-Hua Sun, and Joshua B Tenenbaum. Learning to act from
+actionless videos through dense correspondences. arXiv preprint arXiv:2310.08576, 2023. 10
+Yann LeCun et al. A path towards autonomous machine intelligence version 0.9. 2, 2022-06-27.
+Open Review, 62(1):1–62, 2022. 2
+Seungjae Lee, Yibin Wang, Haritheja Etukuru, H Jin Kim, Nur Muhammad Mahi Shafiullah, and
+Lerrel Pinto. Behavior generation with latent actions. arXiv preprint arXiv:2403.03181, 2024. 6,
+28
+Shuang Li, Yihuai Gao, Dorsa Sadigh, and Shuran Song. Unified video action model. arXiv preprint
+arXiv:2503.00200, 2025. 10
+Anthony Liang, Pavel Czempin, Matthew M Hong, Yutai Zhou, Jingzhen Wang, Erdem Biyik,
+and Stephen Tu. Clam: Continuous latent action models for robot learning from unlabeled
+demonstrations. arXiv preprint arXiv:2505.04999, 2025. 2
+Bo Liu, Yifeng Zhu, Chongkai Gao, Yihao Feng, Qiang Liu, Yuke Zhu, and Peter Stone. Libero:
+Benchmarking knowledge transfer for lifelong robot learning. Advances in Neural Information
+Processing Systems, 36:44776–44791, 2023. 4, 17
+Arjun Majumdar, Karmesh Yadav, Sergio Arnaud, Jason Ma, Claire Chen, Sneha Silwal, Aryan Jain,
+Vincent-Pierre Berges, Tingfan Wu, Jay Vakil, et al. Where are we in the search for an artificial
+visual cortex for embodied intelligence? Advances in Neural Information Processing Systems, 36:
+655–677, 2023. 1, 10
+Ajay Mandlekar, Soroush Nasiriany, Bowen Wen, Iretiayo Akinola, Yashraj Narang, Linxi Fan, Yuke
+Zhu, and Dieter Fox. Mimicgen: A data generation system for scalable robot learning using human
+demonstrations. arXiv preprint arXiv:2310.17596, 2023. 4, 17
+Russell Mendonca, Shikhar Bahl, and Deepak Pathak. Structured world models from human videos.
+arXiv preprint arXiv:2308.10901, 2023. 10
+Dujun Nie, Fengjiao Chen, Qi Lv, Jun Kuang, Xiaoyu Li, Xuezhi Cao, and Xunliang Cai. Lary:
+A latent action representation yielding benchmark for generalizable vision-to-action alignment.
+arXiv preprint arXiv:2604.11689, 2026. 10
+Alexander Nikulin, Ilya Zisman, Denis Tarasov, Nikita Lyubaykin, Andrei Polubarov, Igor Kiselev,
+and Vladislav Kurenkov. Latent action learning requires supervision in the presence of distractors.
+arXiv preprint arXiv:2502.00379, 2025. 2, 5, 10
+Aaron van den Oord, Yazhe Li, and Oriol Vinyals. Representation learning with contrastive predictive
+coding. arXiv preprint arXiv:1807.03748, 2018. 11
+Maxime Oquab, Timothée Darcet, Théo Moutakanni, Huy Vo, Marc Szafraniec, Vasil Khalidov,
+Pierre Fernandez, Daniel Haziza, Francisco Massa, Alaaeldin El-Nouby, et al. Dinov2: Learning
+robust visual features without supervision. arXiv preprint arXiv:2304.07193, 2023. 11
+J Kevin O’regan and Alva Noë. A sensorimotor account of vision and visual consciousness. Behav-
+ioral and brain sciences, 24(5):939–973, 2001. 1
+Abby O’Neill, Abdul Rehman, Abhiram Maddukuri, Abhishek Gupta, Abhishek Padalkar, Abraham
+Lee, Acorn Pooley, Agrim Gupta, Ajay Mandlekar, Ajinkya Jain, et al. Open x-embodiment:
+Robotic learning datasets and rt-x models. In 2024 IEEE International Conference on Robotics
+and Automation (ICRA), pp. 6892–6903. IEEE, 2024. 1, 10
+14
+
+
+Preprint.
+Shivansh Patel, Shraddhaa Mohan, Hanlin Mai, Unnat Jain, Svetlana Lazebnik, and Yunzhu Li.
+Robotic manipulation by imitating generated videos without physical demonstrations. arXiv
+preprint arXiv:2507.00990, 2025. 10
+Dustin Podell, Zion English, Kyle Lacey, Andreas Blattmann, Tim Dockhorn, Jonas Müller, Joe
+Penna, and Robin Rombach. Sdxl: Improving latent diffusion models for high-resolution image
+synthesis. In International Conference on Learning Representations, volume 2024, pp. 1862–1874,
+2024. 19
+Wolfgang Prinz. Perception and action planning. European journal of cognitive psychology, 9(2):
+129–154, 1997. 1
+Sandeep Routray, Hengkai Pan, Unnat Jain, Shikhar Bahl, and Deepak Pathak. Vipra: Video
+prediction for robot actions. arXiv preprint arXiv:2511.07732, 2025. 1, 10
+Dominik Schmidt and Minqi Jiang. Learning to act without actions. arXiv preprint arXiv:2312.10812,
+2023. 1, 10
+Pierre Sermanet, Corey Lynch, Yevgen Chebotar, Jasmine Hsu, Eric Jang, Stefan Schaal, Sergey
+Levine, and Google Brain. Time-contrastive networks: Self-supervised learning from video. In
+2018 IEEE international conference on robotics and automation (ICRA), pp. 1134–1141. IEEE,
+2018. 2, 11
+Jinghuan Shang, Karl Schmeckpeper, Brandon B May, Maria Vittoria Minniti, Tarik Kelestemur,
+David Watkins, and Laura Herlant. Theia: Distilling diverse vision foundation models for robot
+learning. arXiv preprint arXiv:2407.20179, 2024. 2
+Himanshu Gaurav Singh, Antonio Loquercio, Carmelo Sferrazza, Jane Wu, Haozhi Qi, Pieter Abbeel,
+and Jitendra Malik. Hand-object interaction pretraining from videos. In 2025 IEEE International
+Conference on Robotics and Automation (ICRA), pp. 3352–3360. IEEE, 2025. 10
+Gemini Robotics Team, Abbas Abdolmaleki, Saminda Abeyruwan, Joshua Ainslie, Jean-Baptiste
+Alayrac, Montserrat Gonzalez Arenas, Ashwin Balakrishna, Nathan Batchelor, Alex Bewley, Jeff
+Bingham, et al. Gemini robotics 1.5: Pushing the frontier of generalist robots with advanced
+embodied reasoning, thinking, and motion transfer. arXiv preprint arXiv:2510.03342, 2025. 1
+Generalist AI Team. Gen-1: Scaling embodied foundation models to mastery. Generalist AI Blog,
+2026. https://generalistai.com/blog/apr-02-2026-GEN-1. 1
+Yang Tian, Sizhe Yang, Jia Zeng, Ping Wang, Dahua Lin, Hao Dong, and Jiangmiao Pang. Pre-
+dictive inverse dynamics models are scalable learners for robotic manipulation. arXiv preprint
+arXiv:2412.15109, 2024. 10
+Zhan Tong, Yibing Song, Jue Wang, and Limin Wang. Videomae: Masked autoencoders are data-
+efficient learners for self-supervised video pre-training. Advances in neural information processing
+systems, 35:10078–10093, 2022. 11
+Mohammad Hassan Vali and Tom Bäckström. Nsvq: Noise substitution in vector quantization for
+machine learning. IEEE Access, 10:13598–13610, 2022. 26
+Yixiao Wang, Mingxiao Huo, Zhixuan Liang, Yushi Du, Lingfeng Sun, Haotian Lin, Jinghuan Shang,
+Chensheng Peng, Mohit Bansal, Mingyu Ding, et al. Ver: Vision expert transformer for robot
+learning via foundation distillation and dynamic routing. arXiv preprint arXiv:2510.05213, 2025.
+2
+Chuan Wen, Xingyu Lin, John So, Kai Chen, Qi Dou, Yang Gao, and Pieter Abbeel. Any-point
+trajectory modeling for policy learning. arXiv preprint arXiv:2401.00025, 2023. 10
+Marek Wydmuch, Michał Kempka, and Wojciech Ja´skowski. Vizdoom competitions: Playing doom
+from pixels. IEEE Transactions on Games, 11(3):248–259, 2018. 4, 17
+Tete Xiao, Ilija Radosavovic, Trevor Darrell, and Jitendra Malik. Masked visual pre-training for
+motor control. arXiv preprint arXiv:2203.06173, 2022. 1
+15
+
+
+Preprint.
+Amber Xie, Oleh Rybkin, Dorsa Sadigh, and Chelsea Finn. Latent diffusion planning for imitation
+learning. arXiv preprint arXiv:2504.16925, 2025. 10
+Sicheng Xie, Haidong Cao, Zejia Weng, Zhen Xing, Haoran Chen, Shiwei Shen, Jiaqi Leng, Zuxuan
+Wu, and Yu-Gang Jiang. Human2robot: Learning robot actions from paired human-robot videos.
+In Proceedings of the AAAI Conference on Artificial Intelligence, volume 40, pp. 11078–11086,
+2026. 10
+Jiange Yang, Yansong Shi, Haoyi Zhu, Mingyu Liu, Kaijing Ma, Yating Wang, Gangshan Wu, Tong
+He, and Limin Wang. Como: Learning continuous latent motion from internet videos for scalable
+robot learning. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pp. 42352–42363, 2026. 5, 25
+Seonghyeon Ye, Joel Jang, Byeongguk Jeon, Sejune Joo, Jianwei Yang, Baolin Peng, Ajay Mandlekar,
+Reuben Tan, Yu-Wei Chao, Bill Yuchen Lin, et al. Latent action pretraining from videos. arXiv
+preprint arXiv:2410.11758, 2024. 1, 4, 10, 25, 26
+Seonghyeon Ye, Yunhao Ge, Kaiyuan Zheng, Shenyuan Gao, Sihyun Yu, George Kurian, Suneel
+Indupuru, You Liang Tan, Chuning Zhu, Jiannan Xiang, et al. World action models are zero-shot
+policies. arXiv preprint arXiv:2602.15922, 2026. 10
+Jure Zbontar, Li Jing, Ishan Misra, Yann LeCun, and Stéphane Deny. Barlow twins: Self-supervised
+learning via redundancy reduction. In International conference on machine learning, pp. 12310–
+12320. PMLR, 2021. 11
+Chuheng Zhang, Tim Pearce, Pushi Zhang, Kaixin Wang, Xiaoyu Chen, Wei Shen, Li Zhao, and
+Jiang Bian. What do latent action models actually learn? arXiv preprint arXiv:2506.15691, 2025.
+1, 2, 5, 25
+Tianqiu Zhang, Muyang Lyu, Yufan Zhang, Fang Fang, and Si Wu. Dila: Disentangled latent action
+world models. arXiv preprint arXiv:2605.15725, 2026. 5, 25
+Gaoyue Zhou, Zichen Jeff Cui, Ada Langford, Bowen Tan, Yann LeCun, and Lerrel Pinto. Patch
+policy: Efficient embodied control via dense visual representations, 2026. URL https://
+arxiv.org/abs/2607.18236. 6, 18
+16
+
+
+Preprint.
+A
+ENVIRONMENT AND DATASET DETAILS
+We evaluate latent action representations on four benchmarks: PushT, LIBERO 90/10, MimicGen,
+and VizDoom. These environments cover planar manipulation, multi-task robot manipulation, cross-
+embodiment robot manipulation, and egocentric navigation. For PushT, MimicGen, and VizDoom,
+each latent action model is trained primarily from observation sequences, with 5% of all trajectories
+paired with ground-truth actions to jointly supervise the latent action model and linear action head.
+LIBERO follows a separate task-transfer protocol, where we train on LIBERO 90 and evaluate
+transfer to LIBERO 10.
+PushT.
+PushT is a planar contact-rich manipulation task in which a circular pusher moves a T-
+shaped rigid body into a fixed target region. We use the standard PushT dataset from Diffusion
+Policy (Chi et al., 2023), which contains 206 expert demonstrations. Observations are top-down
+RGB renderings of the workspace. Actions are two-dimensional relative pusher commands. During
+evaluation, we execute the learned policy in the environment and report final target coverage, where a
+score of 1.0 corresponds to perfect coverage of the target region. We use 100 evaluation rollouts.
+LIBERO 90/10.
+LIBERO 90/10 is a suite of goal-conditioned simulated robot manipulation tasks
+from LIBERO (Liu et al., 2023). We use the full LIBERO 90 dataset for training and the LIBERO
+10 tasks for evaluating task transfer. Each task is performed by a simulated Franka Panda robot.
+Observations contain two RGB camera views: a fixed third-person view and a wrist-mounted view.
+Actions are robot control commands normalized to [−1, 1] following the dataset convention. We
+jointly train the latent action model and linear action head across all LIBERO 90 tasks using ground-
+truth actions, and evaluate whether the learned representation transfers to the LIBERO 10 tasks. At
+evaluation time, we run 100 rollouts in total and report the average task success rate.
+MimicGen.
+MimicGen is a robot manipulation benchmark generated from a small number of
+human demonstrations (Mandlekar et al., 2023). We use MimicGen to evaluate both downstream
+latent-policy performance and the cross-embodiment transfer properties of the learned latent action
+space. Observations contain two RGB camera views: an external agent-view camera and a wrist-
+mounted camera. Actions are represented in the robot joint velocity space and normalized, with a
+binary gripper command.
+For the cross-embodiment experiments, we use the MimicGen Stack task with two robot embodiments:
+a Franka Panda arm and a UR5e arm. The two embodiments differ in kinematics, joint dimensionality,
+and gripper hardware. We therefore share the observation encoder and latent action projector across
+both embodiments, but use separate lightweight action heads for each robot. This setup tests whether
+the latent representation captures transition structure that is shared across embodiments, while
+allowing the final decoder to map the shared latent into embodiment-specific controls. For open-loop
+transfer, we infer a latent action sequence from a source demonstration in one embodiment, decode
+the same latents through the other embodiment’s action head, and replay the resulting commands in
+the target robot environment.
+VizDoom.
+VizDoom is an egocentric benchmark based on the Doom game engine (Wydmuch et al.,
+2018). We use a single continuous-control navigation task "My Way Home" with randomized agent
+initial states. The dataset contains 1000 trajectories. Observations are first-person RGB images at
+native resolution 160 × 120. The action space is three-dimensional and controls the agent camera
+yaw velocity, forward/backward velocity, and left/right velocity. We evaluate the learned latent policy
+over 100 rollouts and report average success rate.
+Real-world Franka calibration data.
+The Franka calibration dataset contains task-agnostic data
+collected on a real Franka Panda arm. Each trajectory begins at a fixed front-facing home pose and
+randomly covers the workspace visible to the camera, with random rotations and gripper toggles.
+Observations are camera images at 30 Hz, paired with 60 Hz absolute end-effector states; 7-dim
+delta actions are computed offline from consecutive states. The position and rotation channels are
+normalized to zero mean and unit variance, and the gripper channel is encoded as a binary value (−1
+open, +1 closed) carrying the absolute next-frame gripper state. The dataset contains no task-specific
+behavior and is used to train the inverse-dynamics models for downstream video planning. We
+evaluate on manipulation tasks that are unseen during calibration. See Section E.1 for details.
+17
+
+
+Preprint.
+B
+WEBSSL LATENT POLICY RESULTS
+To assess sensitivity to the visual representation, we repeat the latent-policy evaluation from Table 3
+using WebSSL CLS features, following Patch Policy (Zhou et al., 2026), in place of the DynaMo
+features for all methods and environments. We observe similar rankings between baselines across
+encoder choices (Table 7).
+Table 7: Latent policy performance (↑) across environments with WebSSL CLS features.
+Method
+Push-T
+LIBERO 90/10
+MimicGen Stack
+VizDoom
+Oracle
+0.47 ± 0.01
+0.97 ± 0.01
+0.25 ± 0.03
+1.00 ± 0.01
+Linear LAM
+0.09 ± 0.01
+0.32 ± 0.03
+0.09 ± 0.01
+0.96 ± 0.02
+LAPA
+0.07 ± 0.01
+0.04 ± 0.05
+0.04 ± 0.02
+0.85 ± 0.13
+AdaWorld
+0.12 ± 0.04
+0.72 ± 0.02
+0.01 ± 0.01
+0.24 ± 0.05
+DreamDojo
+0.40 ± 0.01
+0.82 ± 0.03
+0.11 ± 0.02
+0.95 ± 0.03
+DOLA (Ours)
+0.42 ± 0.02
+0.90 ± 0.01
+0.27 ± 0.02
+0.96 ± 0.02
+C
+MULTI-TASK LATENT ACTIONS AND POLICIES
+We evaluate whether DOLA’s performance extends to learning a shared latent action model across
+multiple tasks. We train DOLA and DreamDojo on four tasks each in MimicGen and VizDoom, using
+1,000 demonstrations per task with action labels for 5% of demonstrations. Following Sections 3.2
+and 3.3, we evaluate linear probe MSE and downstream latent policy success.
+Multi-task MimicGen. We extend the single-task MimicGen Stack setting to four tasks: Stack,
+Square, Stack Three, and Threading, with 1,000 demonstrations each. 5% of each task has ground-
+truth action labels.
+Multi-task VizDoom. We extend the single-task VizDoom My Way Home setting to four scenarios
+that share the same agent and action space: My Way Home, Health Gathering, Deadly Corridor, and
+Arena, with 1,000 demonstrations each. They add a survival task (Health Gathering: collect medkits
+to stay alive) and two goal-reaching tasks on new maps (Deadly Corridor and Arena). 5% of each
+task has ground-truth action labels.
+MimicGen, 4 tasks
+VizDoom, 4 tasks
+Method
+Policy (↑)
+Probe (↓)
+Policy (↑)
+Probe (↓)
+Ground-truth action
+0.57
+–
+1.00
+–
+DreamDojo
+0.35
+0.14
+0.95
+0.23
+DOLA (Ours)
+0.50
+0.08
+0.99
+0.17
+Table 8: Multi-task latent policy success rate and linear probe MSE on MimicGen and VizDoom,
+with one LAM trained on four tasks per environment. The first row is a policy trained on ground-truth
+actions.
+Results. DOLA achieves lower probe error and higher policy success than DreamDojo in both
+environments (Table 8). Its policies achieve 50% success on MimicGen and 99% on VizDoom,
+compared with 57% and 100% for policies trained on ground-truth actions.
+D
+CROSS-EMBODIMENT EVALUATION DETAILS
+We quantify the cross-embodiment results of Section 3.4 on MimicGen with a 7-DoF Franka Panda
+and a 6-DoF UR5e, and compare with DreamDojo.
+18
+
+
+Preprint.
+D.1
+OPEN-LOOP TRANSFER
+Per-step decoding. We train DOLA and DreamDojo LAM on the same unpaired demonstrations of
+both robots, each with one linear delta-joint head per robot, and evaluate on 50 held-out demonstra-
+tions per direction. At each step, we encode the source robot video, and use the target robot action
+head to decode target joint actions. We report the end-effector position error per step against the
+source’s end-effector motion retargeted onto the target robot (mm per step, mean over all steps).
+Panda (7-DoF)
+↓
+UR5e (6-DoF)
+UR5e (6-DoF)
+↓
+Panda (7-DoF)
+Mean end-effector motion (mm)
+6.56
+7.19
+DreamDojo (mm)
+1.35
+1.77
+DOLA (Ours) (mm)
+1.29
+1.56
+Table 9: Per-step cross-embodiment decoding error (↓) on 50 held-out demonstrations per direction.
+The first row is the mean end-effector motion per step, for scale.
+DOLA has lower per-step error than DreamDojo in both directions, including from the 6-DoF UR5e
+to the 7-DoF Panda (Table 9).
+Open-loop execution. In the open-loop setup of Section 3.4, the UR5e’s delta-joint head executes
+the Panda’s held-out trajectories without feedback control. As the failure cases in Section D.2 show,
+while each step is decoded accurately (Table 9), open-loop rollout gradually accumulates error over
+time. Fully open-loop transfer succeeds in 4/50 trajectories for both DOLA and DreamDojo, with a
+mean end-effector tracking error over all timesteps and trajectories of 4.4 cm for DOLA and 4.7 cm
+for DreamDojo.
+D.2
+ADDITIONAL OPEN-LOOP EPISODES
+As a supplement to the main-text result (Fig. 4), Fig. 7 shows four additional Panda→UR5e open-
+loop transfer episodes: two successes (from different source demos) and two failures covering the
+qualitatively distinct failure modes we observe. No Grasp: the UR5e tracks the reach but closes its
+gripper too early or misaligned and never lifts cube A. No Stack: cube A is lifted but accumulated
+open-loop drift causes the place to miss cube B. We observe that while per-frame tracking is preserved
+across embodiments, fully open-loop rollout drifts over time.
+E
+REAL-ROBOT CALIBRATION AND ADDITIONAL VIDEO-PLANNING RESULTS
+E.1
+CALIBRATION DATASET AND BACKGROUND AUGMENTATION
+Calibration dataset.
+We train two models for the real-robot experiments in Section 3.5. The single-
+camera model used for the diverse-task experiments is trained on 285 blue-screen demonstrations and
+222 real-scene demonstrations. The two-camera model used for the quantitative push task is trained
+on 699 two-camera random-motion calibration episodes with the same background augmentation
+described below. All clips are task-agnostic: they are collected without target objects or task
+instructions. Fig. 8(a) shows examples of the real-scene and blue-screen clips used for the single-
+camera model, and Fig. 8(b) shows the side and top-down blue-screen clips used for the two-camera
+model.
+Background augmentation.
+We use background augmentation to account for appearance differ-
+ences between calibration and deployment (Fig. 8). For the 285 blue-screen demonstrations, we
+replace the background using precomputed robot masks for each frame. We construct a bank of
+196 backgrounds from seven arm-free images recovered from the 222 real-scene demonstrations.
+To recover these images, we take the mode of each pixel’s color histogram over time, then fill the
+remaining static arm region with the nearest clean pixels. Using SDXL (Podell et al., 2024) inpainting,
+we create 112 variations of the backdrop and tabletop and another 84 images containing one to three
+19
+
+
+Preprint.
+Figure 7: Additional Panda→UR5e open-loop transfer episodes. Each block: top row is the source
+Panda video, bottom row is the UR5e env executing actions decoded from the Panda latents through
+the UR5e head; columns are time-aligned. Top two: successes. Bottom two: No Grasp and No Stack
+failure modes.
+distractor objects at random table locations. Pixels outside the inpainting masks remain unchanged.
+The third row of Fig. 8(a) shows examples from the bank.
+For each training window, we uniformly sample a background b from the training portion of the bank
+and composite each frame as
+˜xt = mt ⊙xt + (1 −mt) ⊙b,
+where xt is the original frame and mt is its robot mask. The bottom row of Fig. 8(a) shows the
+resulting composites. We keep the background fixed within each window and sample a new one each
+time the window is used during training. We train on both the augmented blue-screen demonstrations
+and the original real-scene demonstrations, using the same action-normalization statistics. We
+hold out 15% of the background images for validation and assign each validation window a fixed
+background from this set, allowing evaluation on backgrounds not seen during training.
+20
+
+
+Preprint.
+For the two-camera model, we apply the same mask-based compositing to each camera view sepa-
+rately, using a background bank built for that view (Fig. 8(b)).
+Figure 8: Calibration data and background augmentation on the real Franka. (a) Single-camera
+model. Top row: task-agnostic real-scene demonstrations, used unmodified. Second row: blue-screen
+demonstrations with per-frame robot masks. Third row: backgrounds generated by applying SDXL
+inpainting to arm-free images of the real scene, with backdrop and tabletop variations or added
+distractor objects. Bottom row: blue-screen frames composited over backgrounds from the bank. (b)
+Two-camera model, with time-matched side and top-down views. Top row: blue-screen calibration
+demonstrations. Middle row: view-specific backgrounds from the bank. Bottom row: both views
+composited over their backgrounds.
+E.2
+ADDITIONAL VIDEO-PLANNING EPISODES
+Figure 9 supplements the main-text results in Fig. 6 with an additional successful execution, an
+inverse dynamics error, and two examples of unrealistic generated motion. Figure 10 shows the two
+main failure modes on the main-text tasks.
+Successful execution.
+In Fig. 9(a), the real Franka successfully picks up the bread and places it on
+the plate in open loop, using actions decoded from the generated video’s latent actions.
+Inverse dynamics error.
+In Fig. 9(b), the generated video depicts a successful bear pickup, but the
+real robot misses the grasp and retracts without lifting the bear. This example illustrates a discrepancy
+between the generated plan and the motion produced by the decoded actions.
+Unrealistic generated motion.
+Figure 9(c) shows physically implausible generated motion for cup
+stacking and oven closing. Because these plans were visibly implausible, we did not execute them on
+the real robot and show only the generated videos.
+Main failure modes.
+We observe failures in both video generation and inverse dynamics (Figure 10).
+In the ball-kicking example (a), the generated video shows the ball rolling after the gripper touches
+it and stops, despite no kicking motion; the robot reproduces the planned motion and the ball stays
+in place. With a single camera, the monocular view also makes object depth ambiguous, which can
+lead to generated motion at the wrong depth relative to the target object. The IDM can also predict
+inaccurate end-effector motion from the generated frames, leading to missed contacts or failed grasps.
+In the second example (b), the gripper closes about 1 cm above the bread and fails to grasp it.
+21
+
+
+Preprint.
+Figure 9: Additional real-Franka video-planning examples, with six frames per row. (a) Successful
+bread placement. (b) Inverse dynamics error during bear picking. In (a) and (b), Plan shows the
+generated source video and Robot shows the real Franka executing actions decoded from its latents.
+Paired rows are sampled at corresponding relative times within each clip. (c) Unrealistic generated
+motion for cup stacking (top) and oven closing (bottom); neither plan was executed on the real robot.
+E.3
+QUANTITATIVE PUSH-TASK DETAILS
+Automated planning and success criterion.
+For each episode in Table 5, we concatenate the
+side and top-down initial camera images side by side into a single frame. Claude Opus 5.5 calls the
+Seedance 2.5 API with this frame and a prompt describing the scene and desired push, revising the
+prompt and retrying until it judges the generated plan visually acceptable. In total, Claude makes 327
+video generation calls and accepts 25 final plans (Table 10). An open-loop execution is counted as a
+success if the robot makes contact with the object and pushes it toward the side-view camera.
+Failure modes.
+Per-step IDM errors can accumulate during open-loop execution, particularly when
+the camera views provide ambiguous motion cues; errors along the push direction or in height cause
+the fingers to stop short, overshoot, or slide over the object. Generating physically accurate plans also
+remains a bottleneck. For example, Seedance 2.5 struggles to depict a clean sideways push of the
+glass-jar candle, requiring 132 generation calls to obtain five accepted plans.
+22
+
+
+Preprint.
+(a) Unrealistic generated motion
+video model
+Plan
+Robot
+zoom
+Plan: the ball rolls away although the gripper never kicks it.
+Robot: reproduces the planned motion; the ball stays in place.
+(b) Inverse dynamics error
+inverse dynamics model
+Plan
+Robot
+zoom
+Plan: the gripper closes on the bread and lifts it.
+Robot: the gripper closes slightly above the bread and misses it.
+Figure 10: Two main failure modes of video-plan execution, with a zoom on the highlighted region
+of each row. (a) Unrealistic generated motion: the ball rolls away in the plan although the gripper
+never kicks it. (b) Inverse dynamics error: the gripper closes slightly above the bread and misses the
+grasp. Plan shows the generated video and Robot shows the real Franka executing actions decoded
+from its latents.
+Object
+Videos generated
+Plans accepted
+Successes
+Success rate
+Green Bowl
+39
+5
+4/5
+80%
+White Box
+67
+5
+5/5
+100%
+Teddy bear
+56
+5
+5/5
+100%
+Glass-jar candle
+132
+5
+4/5
+80%
+Black Cap
+33
+5
+3/5
+60%
+Total
+327
+25
+21/25
+84%
+Table 10: Plan acceptance statistics and execution results for the push task of Table 5. Videos
+generated counts all generation calls made to obtain the five accepted plans per object.
+Overall, given a good video plan, DOLA executes it with a high success rate, using a model trained
+only on task-agnostic calibration data and without task-specific robot data or fine-tuning. Current
+frontier video generation models can depict visually plausible motion that is physically unrealistic or
+inconsistent with the scene geometry, so generated plans still need to be screened before execution.
+We expect continued progress in video generation to alleviate this limitation.
+F
+LEARNED VERSUS FROZEN PRETRAINED EMBEDDINGS
+We test whether jointly learning the visual encoder improves latent action learning compared with
+using frozen pretrained features. We replace DOLA’s learned encoder with three frozen alternatives:
+ImageNet-pretrained ResNet-34, DINOv2 ViT-S/14 patch tokens, and mean-pooled DINOv2 features.
+All variants use delta-observation inputs and the same training objectives. The ResNet-34 comparison
+also keeps the encoder architecture fixed. We report linear probe MSE and downstream latent policy
+performance following Sections 3.2 and 3.3.
+Encoder
+Push-T
+LIBERO 90/10
+MimicGen Stack
+VizDoom
+Learned ResNet-34 (DOLA)
+0.01 / 0.56
+0.10 / 0.84
+0.17 / 0.90
+0.39 / 0.98
+Frozen ImageNet ResNet-34
+0.42 / 0.11
+0.42 / 0.54
+0.48 / 0.26
+0.58 / 0.57
+Frozen DINOv2 ViT-S/14, patch tokens
+0.18 / 0.17
+0.21 / 0.77
+0.23 / 0.34
+0.43 / 0.91
+Frozen DINOv2 ViT-S/14, pooled
+0.33 / 0.12
+0.36 / 0.54
+0.38 / 0.25
+0.46 / 0.74
+Table 11: DOLA with its learned encoder versus the same model on frozen pretrained encoders. Each
+cell is linear probe MSE (↓) / latent policy performance (↑).
+Results. The learned encoder achieves lower action-probe error and higher policy performance than
+all three frozen alternatives on every benchmark (Table 11). This advantage also holds against the
+23
+
+
+Preprint.
+frozen ResNet-34 with the same architecture, supporting the benefit of learning the features used to
+construct latent actions.
+G
+SEPARATING DELTA OBSERVATIONS FROM TEMPORAL CONTEXT
+DOLA combines delta-observation inputs with a temporal context window. To isolate the effect of
+delta observations from that of temporal context, we vary the input (raw or delta) at the shortest
+window, h = 2, and keep everything else fixed. At h = 2, the IDM sees a single frame pair, with no
+temporal aggregation or autoregressive rollout. We report the downstream latent policy performance
+following Section 3.3, together with the baselines of Table 3.
+Method
+Push-T
+LIBERO 90/10
+MimicGen Stack
+VizDoom
+DOLA (delta, h = 8)
+0.56
+0.84
+0.90
+0.98
+DOLA, delta, h = 2
+0.59
+0.82
+0.85
+0.99
+DOLA, raw, h = 2
+0.09
+0.38
+0.20
+1.00
+DreamDojo
+0.57
+0.71
+0.82
+0.96
+villa-X
+0.51
+0.70
+0.55
+0.98
+DiLA
+0.45
+0.61
+0.75
+0.96
+CoMo
+0.17
+0.23
+0.74
+1.00
+Moto
+0.11
+0.22
+0.07
+0.99
+Table 12: Latent policy performance (↑) with raw or delta inputs at a single frame pair (h = 2),
+compared with the full model and the baselines of Table 3.
+Results. Delta observations provide the largest gains (Table 12). With the same single frame pair,
+overall delta inputs substantially outperform raw inputs and baselines. Longer context improves on
+MimicGen Stack, and is roughly comparable in policy performance on the other environments.
+H
+STATE INFORMATION IN THE LATENT ACTIONS
+We measure how much information about the ground-truth state the latent action z carries, with and
+without delta-observation inputs.
+Setup. We compare DOLA with the variant that feeds raw encoder features instead of their differences
+to the IDM (No delta-obs in Table 6), at the same context window and with the same training recipe.
+For each model, we fit linear probes from latent actions to ground-truth states and report held-out R².
+Lower R² indicates less linearly decodable state information. We report mean ± std over three seeds.
+Environment
+Raw inputs
+Delta inputs (DOLA)
+Push-T
+0.59 ± 0.01
+0.22 ± 0.01
+LIBERO
+0.39 ± 0.03
+0.21 ± 0.01
+MimicGen Stack
+0.40 ± 0.00
+0.20 ± 0.00
+VizDoom
+0.55 ± 0.02
+0.49 ± 0.05
+Table 13: State prediction R2 from linear probes on latent actions. Lower values indicate less linearly
+decodable state information.
+Results. Delta-observation inputs reduce linearly decodable state information in z (Table 13) on the
+three manipulation benchmarks. The reduction on VizDoom is smaller.
+Future information. The causal FDM does not by itself prevent shortcuts, because the bidirectional
+IDM can encode information about nearby future transitions in z. A causal IDM removes this path
+but degrades action representation performance (Table 6), so we keep the bidirectional IDM as an
+accuracy trade-off.
+24
+
+
+Preprint.
+I
+BASELINE DETAILS
+LAPA (Ye et al., 2024).
+LAPA learns discrete latent actions by training a VQ-VAE-style tokenizer
+on pairs of consecutive video frames. We use the post-quantization codebook entry, which is
+consumed by the downstream policy, as the latent action representation.
+AdaWorld (Gao et al., 2025).
+AdaWorld learns continuous latent actions with a VAE-style video
+autoencoder. A spatiotemporal encoder produces per-transition Gaussian latents that are used to
+reconstruct future frames. We use the encoder bottleneck as the latent action representation.
+DreamDojo LAM (Gao et al., 2026).
+DreamDojo learns latent actions as proxy actions for large-
+scale world-model pretraining from heterogeneous robot videos. We evaluate its LAM component,
+which follows a VAE-style spatiotemporal encoder-decoder design, and use its continuous bottleneck
+as the latent action representation.
+Linear LAM (Zhang et al., 2025).
+Linear LAM restricts the latent action to be a linear function
+of consecutive observation embeddings, z = Cϕ(ot) + Dϕ(ot+1), with a linear forward model
+predicting the next embedding. We use the resulting 128-dimensional transition representation as the
+latent action.
+CoMo (Yang et al., 2026).
+CoMo learns continuous latent actions through an inverse-forward
+dynamics architecture without vector quantization, regularized by temporal contrastive learning. We
+use the output of the inverse dynamics model as the latent action representation.
+DiLA (Zhang et al., 2026).
+DiLA learns continuous latent actions via a world model that disentan-
+gles dynamic structure from static visual content. We use the output of the inverse dynamics model
+as the latent action representation.
+Moto (Chen et al., 2025).
+Moto learns a discrete latent motion tokenizer on consecutive video
+frames. We use the concatenated codebook embeddings as the latent action representation.
+villa-X (Chen et al., 2026).
+villa-X learns quantized latent actions using a spatiotemporal inverse
+dynamics model. We evaluate its LAM component and use the pre-quantization latents as the latent
+action representation.
+J
+HYPERPARAMETERS AND IMPLEMENTATION DETAILS
+We provide implementation details for DOLA and every baseline used in our experiments. All
+methods follow the benchmark-specific training and evaluation protocols described in Section 3, and
+all methods produce a 128-dimensional latent action for the linear probe and downstream policy
+across all benchmarks. Method-specific quantities are reported per baseline below.
+J.1
+LATENT ACTION MODEL TRAINING
+J.1.1
+DOLA (OURS)
+DOLA consists of a ResNet-34 (He et al., 2016) visual encoder fθ, a bidirectional Transformer inverse-
+dynamics model that maps differences between visual embeddings to latent actions zt, and a causal
+forward-dynamics Transformer. We jointly train a linear action head using the available ground-truth
+action supervision to align the latent space with the environment action space. The total loss is
+the sum of the forward-dynamics prediction loss, an off-diagonal covariance regularizer (Bardes
+et al., 2021; Cui et al., 2024) on the encoder features, and the action-head loss on the labeled subset.
+Hyperparameters are listed in Tables 14 and 15.
+J.1.2
+LINEAR LAM
+Linear LAM (Zhang et al., 2025) does not have an official open-source implementation, so we
+re-implemented it directly from the paper. Following the paper’s formulation, we use a bias-free
+25
+
+
+Preprint.
+Table 14: Environment-dependent hyperparameters for DOLA pretraining.
+PUSH-T
+LIBERO 90/10
+MIMICGEN
+VIZDOOM
+Encoder init
+Random
+Random
+Random
+Random
+Latent action dim
+128
+128
+128
+128
+SSL target
+MSE
+MSE
+MSE
+MSE
+Batch size
+64
+64
+64
+64
+Learning rate
+1e−4
+1e−4
+1e−4
+2e−4
+FDM depth / heads / width
+8/8/512
+8/8/512
+8/8/512
+6/6/120
+FDM dropout
+0
+0
+0
+0.3
+Table 15: Shared hyperparameters for DOLA pretraining.
+Optimizer / betas / clip
+AdamW / (0.9, 0.999) / 0.5
+IDM depth / heads / width
+8 / 8 / 512
+Covariance regularization coef.
+0.01
+Observation window h
+8
+LR schedule
+cosine + warmup
+Number of epochs / warmup epochs
+40 / 5
+Weight decay
+0
+linear IDM (z = C ϕ(o) + D ϕ(o′)) and FDM (ˆϕ(o′) = A ϕ(o) + B z) over an ImageNet-initialized
+ResNet-34 feature ϕ(o) (with multi-view observations concatenated into a single feature vector),
+together with the linear auxiliary action head ˆa = Ez with split-aware loss weight λ = |Da|/|D|
+(Table 16).
+Table 16: Shared hyperparameters for Linear LAM.
+Encoder backbone
+ResNet-34
+Latent action dim dz
+128
+Optimizer / LR / weight decay / betas
+AdamW / 1e−3 / 0 / (0.9, 0.999)
+Gradient clip norm
+1.0
+Number of epochs
+40
+Frames per training sample / frame stride
+2 / 1
+J.1.3
+LAPA
+We
+use
+the
+official
+LAPA
+implementation
+(https://github.com/
+LatentActionPretraining/LAPA) from Ye et al. (2024) and adapt only the data
+loaders and probe head to match our protocol.
+The model is a ViViT-style spatiotemporal
+encoder–decoder with NSVQ (Vali & Bäckström, 2022) codebook quantization, producing a
+length-Lz sequence of discrete codes per transition; the latent action passed to the probe and
+downstream policy is the concatenated post-quantization codebook embedding, of dimension
+Lz · dq = 4 · 32 = 128 across all environments (Table 17).
+J.1.4
+ADAWORLD
+We use the official AdaWorld implementation (https://github.com/Little-Podi/
+AdaWorld) from Gao et al. (2025), keeping the spatiotemporal transformer encoder–decoder and
+the KL-regularized continuous latent unchanged. The encoder produces one continuous latent per
+transition that is consumed directly as the 128-dim latent action by the probe and the downstream
+policy (Table 18).
+26
+
+
+Preprint.
+Table 17: Hyperparameters for LAPA across all four benchmarks.
+Token dim d / quant dim dq
+1024 / 32
+Codebook size
+8
+Code sequence length Lz
+4
+Patch size / image size
+32 / 224
+Spatial / temporal transformer depth
+8 / 8
+Heads / per-head dim
+16 / 64
+Latent action dim (Lz · dq)
+128
+Optimizer / LR / weight decay / betas (LAM)
+Adam / 1e−4 / 0 / (0.9, 0.99)
+Pretraining-time action head optim / LR / wd / betas
+AdamW / 1e−4 / 1e−6 / (0.9, 0.999)
+Gradient clip norm
+0.5
+Batch size / frame offset
+64 / 1
+Number of epochs
+40
+Table 18: Hyperparameters for AdaWorld across all four benchmarks.
+Model dim
+1024
+Latent action dim
+128
+Patch size
+16
+Encoder / decoder blocks
+16 / 16
+Number of heads
+16
+KL coefficient β
+2e−4
+Optimizer / LR / weight decay / betas (LAM)
+AdamW / 2.5e−5 / 1e−2 / (0.9, 0.999)
+Action head: hidden width / depth
+64 / 0
+Action head optimizer / LR / weight decay
+AdamW / 1e−4 / 1e−6
+Gradient clip norm
+0.3
+Number of epochs
+40
+J.1.5
+DREAMDOJO LAM
+We use the LAM component from the official DreamDojo release (https://github.com/
+NVIDIA/DreamDojo, Gao et al., 2026), retaining the deeper (24-block) encoder–decoder trans-
+former; the surrounding world-model is not used in our experiments. The continuous latent action is
+consumed directly as the 128-dim interface to the probe and downstream policy (Table 19).
+Table 19: Hyperparameters for DreamDojo LAM across all four benchmarks.
+Model dim
+1024
+Latent action dim
+128
+Patch size
+16
+Encoder / decoder blocks
+24 / 24
+Number of heads
+16
+KL coefficient β
+1e−6
+LAM dropout
+0.0
+Optimizer / LR / weight decay / betas (LAM)
+AdamW / 2.5e−5 / 1e−2 / (0.9, 0.999)
+Action head: hidden width / depth
+64 / 0
+Action head optimizer / LR / weight decay
+AdamW / 1e−4 / 1e−6
+Action loss weight
+1.0
+frame stride
+1
+Gradient clip norm
+0.3
+Number of epochs
+40
+J.2
+DOWNSTREAM LATENT POLICY
+For all methods, we train the same downstream behavior cloning policy directly in the learned latent
+action space. We infer latent actions zt using the frozen encoder and latent IDM, and refit the linear
+action head on the same ground-truth actions with ordinary least squares for downstream evaluation.
+27
+
+
+Preprint.
+We train a VQ-BeT policy (Lee et al., 2024) to predict the inferred latent actions for all baselines and
+DOLA, using identical hyperparameters across methods for each environment (Tables 20 and 21).
+Table 20: Environment-dependent hyperparameters for the downstream VQ-BeT latent policy.
+Environment
+Obs win.
+Act. chunk
+Batch
+Epochs
+VQ batch
+Trans. (L/H/D)
+PUSHT
+5
+5
+512
+5000
+1024
+8/8/512
+LIBERO 90/10
+10
+1
+64
+5000
+2048
+6/6/120
+MIMICGEN
+5
+1
+256
+200
+1024
+8/8/512
+VIZDOOM
+5
+5
+512
+5000
+1024
+8/8/512
+Table 21: Shared hyperparameters for the downstream VQ-BeT latent policy.
+Optimizer
+AdamW
+Learning rate
+5.5e−5
+Weight decay
+2e−4
+Betas
+(0.9, 0.999)
+VQ-VAE latent dim
+512
+VQ-VAE codebook size nembed
+16
+VQ-VAE residual groups
+2
+VQ iterations
+1000 (PUSHT, MIMICGEN, VIZDOOM) / 300 (LIBERO 90/10)
+Offset loss multiplier
+100 (LIBERO 90/10) / 10 (PUSHT, MIMICGEN, VIZDOOM)
+Latent action input dim to BeT
+128 for all baselines and DOLA
+J.3
+COMPUTE RESOURCES
+All LAM pretraining and runs were conducted on NVIDIA H200 GPUs.
+K
+BROADER IMPACT STATEMENT
+This work studies how to learn latent action representations from video and limited action supervision.
+Such methods may help robots make better use of large video datasets while reducing the amount of
+action-labeled data needed for training. In the long term, better latent action representations could
+make robot learning more data-efficient, but deployment on physical systems should still involve
+careful testing, safety validation, and human oversight.
+L
+REPRODUCIBILITY STATEMENT
+To support reproducibility, we will release datasets and codebase for DOLA. We provide evaluation
+details and model hyperparameters in the appendix. All methods are compared with the same
+labeled-action budget and downstream evaluation pipeline.
+28
