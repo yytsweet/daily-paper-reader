@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-08</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-09</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 19 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-08 19:47:14 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-09 19:35:09 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>2026-12-08 日报精选 19 篇机器人学习论文，精读 7 篇、速读 12 篇，重点聚焦 VLA 与分层控制。最值得看的是两篇 9.0 分工作：带程序记忆的混合主动分层机器人控制，以及面向配电作业的进度引导、执行感知 VLA 框架 PowerVLA。普通读者可先读这两篇精读文章，再沿速读中的视频预训练与执行经验检索方向延伸。</p>
+<p>今日精选 19 篇论文（精读 7 篇），聚焦 VLA 与机器人策略学习前沿。最值得看 SuperDynamics 将策略学成连续时间动作函数（9.0/10），以及 VLA 的测试时强化学习（9.0/10）；普通读者可先读这两篇精读，再按兴趣浏览 SmolVLA 与 Diffusion Policy 对比等速读论文。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -81,9 +81,9 @@
     <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Mixed-Initiative Hierarchical Robot Control with Procedural Memory">Mixed-Initiative Hierarchical Robot Control with Procedural Memory</span></li><li><span class="dpr-home-dashboard-paper-title" title="PowerVLA: A Progress-Guided and Execution-Aware Vision-Language-Action Framework for Power Distribution Operations">PowerVLA: A Progress-Guided and Execution-Aware Vision-Language-Action Framework for Power Distribution Operations</span></li><li><span class="dpr-home-dashboard-paper-title" title="Compositional Scene-Task Transfer for Multi-Task Multi-Scene Robot Learning">Compositional Scene-Task Transfer for Multi-Task Multi-Scene Robot Learning</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="SuperDynamics: Learning Implicit Policies as Continuous-Time Action Functions">SuperDynamics: Learning Implicit Policies as Continuous-Time Action Functions</span></li><li><span class="dpr-home-dashboard-paper-title" title="Never Stop Learning: Test-Time Reinforcement Learning for Vision-Language-Action Models">Never Stop Learning: Test-Time Reinforcement Learning for Vision-Language-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="Bridging the Near-Field Blind Spot: Phase-Selective Geometric Guidance for Dexterous VLAs">Bridging the Near-Field Blind Spot: Phase-Selective Geometric Guidance for Dexterous VLAs</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>7</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>6</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>1</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,7 +94,7 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Praxis-1: From Video Pretraining to Robot Control">Praxis-1: From Video Pretraining to Robot Control</span></li><li><span class="dpr-home-dashboard-paper-title" title="CARE-VLA: Context-Aware Retrieval of Execution Experience for Agentic VLA Planning">CARE-VLA: Context-Aware Retrieval of Execution Experience for Agentic VLA Planning</span></li><li><span class="dpr-home-dashboard-paper-title" title="StriPE: A Phase-Aware Two-Stage Training Framework for Effective and Efficient Robotic Manipulation">StriPE: A Phase-Aware Two-Stage Training Framework for Effective and Efficient Robotic Manipulation</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="When Does a Small VLA Pay Off? A Controlled Study of SmolVLA and Diffusion Policy on PushT">When Does a Small VLA Pay Off? A Controlled Study of SmolVLA and Diffusion Policy on PushT</span></li><li><span class="dpr-home-dashboard-paper-title" title="What Transfers to Action: Linking VLM Capabilities to VLA Performance">What Transfers to Action: Linking VLM Capabilities to VLA Performance</span></li><li><span class="dpr-home-dashboard-paper-title" title="Think Less, Act Better: Adaptive Reasoning for Vision-Language-Action Models">Think Less, Act Better: Adaptive Reasoning for Vision-Language-Action Models</span></li></ul>
   </div>
   <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>10</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>2</strong></span></div>
 </section>
