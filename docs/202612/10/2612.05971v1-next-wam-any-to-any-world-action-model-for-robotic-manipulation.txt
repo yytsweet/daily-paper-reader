@@ -1,0 +1,1701 @@
+Next-WAM: Any-to-any World Action Model for Robotic Manipulation
+Dongming Wu1,2, Xilin He1, Yijia Fan1, Hangjian Ye3, Jiaxu Wang1, Ryan Ji4,
+Shuo Jiang4, Runwei Guan5, Peiwen Sun1, Fei Zhou1, Chuang Yu1, Mingxing Wen6, Xiangyu Yue1†
+1 MMLab, The Chinese University of Hong Kong, 2 CPII under InnoHK, 3 Fudan University, 4 NovaXBot,
+5 The Hong Kong University of Science and Technology (Guangzhou), 6 China-Singapore International Joint Research Institute
+wudongming97@gmail.com, xyyue@ie.cuhk.edu.hk
+Abstract
+Vision-Language-Action (VLA) models and World-Action
+Models (WAMs) have advanced robot manipulation by lever-
+aging multimodal understanding and predictive modeling, re-
+spectively. Nevertheless, both paradigms struggle to jointly
+reason over task intent, forecast visual outcomes, and output
+precise actions. In this work, we introduce Next-WAM, an
+any-to-any World-Action Model that unifies these capabil-
+ities within a single multimodal framework. Built upon a
+Mixture-of-Transformers (MoT) architecture, our model con-
+sists of understanding, generation, and action experts with
+disjoint parameters and structured joint attention. It fuses
+modality-specific encodings while enabling cross-modal in-
+formation exchange. Powered by this design, Next-WAM
+consumes visual history, produces subtask text as control
+guidance, predicts future observations, and outputs continu-
+ous action chunks. Notably, by masking future-image latents
+from the action attention stream, Next-WAM leverages vi-
+sual prediction to supervise control representations, without
+needing to generate future images at action inference time.
+Trained without extra embodied pretraining, Next-WAM at-
+tains 98.4% success on LIBERO and 72.5% on LIBERO-Plus,
+outperforming Fast-WAM by 0.8% and 21.0%, respectively.
+Real-robot experiments further validate Next-WAM’s capac-
+ity to reason from task instructions for manipulation. Source
+code and checkpoints will be made public.
+1. Introduction
+The ambition behind general-purpose agents is to enable
+machines to exhibit human-level perception, reasoning, and
+operation within real-world physical environments. Recent
+progress in embodied models has largely been driven by
+Vision-Language-Action (VLA) policies [4–8, 24, 47]. These
+methods extend pretrained Vision-Language Models (VLMs)
+to map visual observations and language command directly
+†Corresponding author.
+to robot actions. Subsequent approaches, such as ECoT [53],
+OneTwoVLA [32], and CoT-VLA [56], incorporate explicit
+language reasoning into VLA models to guide action predic-
+tion, as shown in Fig. 1 (a). However, direct action prediction
+provides limited supervision about how actions change the
+environment. It may therefore struggle to capture physical
+dynamics and long-horizon task structure [17, 18].
+World-Action Models (WAMs) [3, 21, 26, 37, 49, 52] ex-
+tend action learning to include the prediction of future visual
+observations, as shown in Fig. 1 (b). These methods usu-
+ally build on video generation models and can be broadly
+grouped into two categories. Early works follow an imagine-
+then-execute paradigm, explicitly generating future visual
+trajectories and using an inverse dynamics model to infer ac-
+tions from the imagined transitions [17, 58]. Recent WAMs
+use future visual prediction as a training objective to learn
+physical priors and representations of interaction dynamics
+for action generation without requiring future generation
+at inference time [37, 49]. Fast-WAM [52] further demon-
+strates efficient action generation through video co-training
+without requiring future imagination at inference time.
+Despite substantial progress in WAMs, two challenges re-
+main. First, language often serves as a task condition rather
+than an explicit reasoning process in WAMs. While future
+visual prediction helps capture environmental dynamics, it
+does not directly express instruction constraints, subtask de-
+cisions, or the semantic rationale behind an action. Recent
+methods, including WoG [39] and BagelVLA [22], incorpo-
+rate world modeling into VLAs, bringing text understanding
+and future visual prediction into a shared framework. These
+advances motivate a more explicit role for language reason-
+ing in WAMs: connecting anticipated visual outcomes with
+task-level decisions that guide action generation. Second,
+language reasoning, visual prediction, and action genera-
+tion have different representational requirements. Language
+reasoning relies on semantic abstraction, whereas visual
+prediction requires detailed spatial and temporal informa-
+tion, and action generation requires precise continuous con-
+trol [16, 45]. Optimizing these tasks with fully shared pa-
+1
+arXiv:2612.05971v1  [cs.RO]  3 Dec 2026
+
+
+Language
+Action
+Action
+Language
+Action
+Image/Video
+Image/Video
+“Move the
+“Move the
+cube into
+cube into
+the tray.”
+the tray.”
+(a) VLA
+(b) WAM
+(c) Next-WAM
+Language
+State
+Language
+State
+Language
+State
+Image/Video
+Image/Video
+Image/Video
+“Place the
+“Place the
+“Place the
+Joint positions
+Joint positions
+Joint positions
+cube in
+cube in
+cube in
+Gripper state
+Gripper state
+Gripper state
+the tray.”
+the tray.”
+the tray.”
+Figure 1. Comparison of VLA, WAM, and Next-WAM. (a) VLAs map visual observations, language instructions, and robot states to
+actions, with some also generating language [23, 32, 56]. (b) WAMs jointly model actions and future images or videos, typically without
+explicit language generation [52, 55]. (c) Next-WAM unifies visual, language, and action generation with flexible multimodal conditioning.
+rameters can introduce interference, making it difficult to
+improve one capability without compromising another.
+To address these limitations, we introduce Next-WAM,
+an any-to-any World-Action Model supporting text, images,
+videos, and actions as inputs and outputs (Fig. 1(c)). Next-
+WAM integrates language reasoning with visual prediction
+and continuous control through three specialized experts.
+Separate experts reduce interference between language rea-
+soning, visual prediction, and action learning, while joint
+attention allows the action expert to draw on both seman-
+tic and visual context. Motivated by Fast-WAM [52], our
+model learns from future-image supervision without requir-
+ing future-image generation during action inference. Table 1
+compares the input and output modalities of Next-WAM and
+existing methods. This framework enables Next-WAM to
+support four key features:
+(1) Visual History. Next-WAM combines past observations
+with the current image to provide temporal context for con-
+trol. This captures motion cues and previously observed
+information that a single image may not reveal.
+(2) Text Reasoning. Next-WAM uses language as an explicit
+intermediate output for control. Given instructions and visual
+observations, the understanding expert generates subtask text
+to guide subsequent action prediction.
+(3) Future Imagination. Next-WAM learns environmental
+dynamics through future-image prediction during training.
+This objective shapes visual representations without requir-
+ing future-image generation during action inference.
+(4) Action Prediction. Next-WAM combines semantic and
+visual context with proprioceptive information to predict
+action chunks. It executes a prefix of each chunk and replans
+from updated observations for closed-loop control.
+We extensively evaluate Next-WAM in both simulation
+and real-world environments. On LIBERO, Next-WAM out-
+performs or matches baseline models, while transferring
+the LIBERO-trained policy to LIBERO-Plus further demon-
+strates its robustness. In real-world experiments, Next-WAM
+achieves superior performance on tasks requiring text-based
+reasoning, where baseline methods often struggle. In sum-
+mary, our contributions are threefold:
+• We introduce Next-WAM, an any-to-any World-Action
+Model that supports flexible combinations of text, images,
+videos, and robot state/actions as inputs and outputs. It uni-
+fies visual history, language reasoning, future imagination,
+and continuous control.
+• We develop a three-expert architecture with joint at-
+tention to reduce cross-task interference, enabling action
+generation guided by predictive visual supervision without
+requiring future-image generation at inference time.
+• Experiments on LIBERO, LIBERO-Plus, and real-world
+tasks demonstrate Next-WAM’s strong performance,
+transfer robustness, and ability to handle complicated
+tasks requiring text-based reasoning.
+2. Related Works
+Vision-Language-Action models (VLA). Vision-Language-
+Action (VLA) models learn to map visual observations and
+language instructions directly to executable robot actions. Pi-
+oneering works of this paradigm, including RT-1, RT-2 and
+OpenVLA, adopt Transformer architectures [43] and tok-
+enize continuous actions into discrete tokens [7, 8, 24]. Sub-
+sequent models, including Diffusion Policy, π series, GR00T,
+and LingBot-VLA, adopt diffusion or flow-matching de-
+coders as their action heads, yielding continuous con-
+trol trajectories via an iterative denoising process
+[4–
+6, 15, 47]. Some follow-up studies further explore lan-
+guage reasoning by harnessing the reasoning capabilities
+of large language models, enabling robots to decompose
+long-horizon instructions, resolve ambiguous commands,
+and perform step-by-step planning before executing low-
+level actions [23, 32, 34, 35, 48, 56].
+More recently, several works have explored integrating
+VLA models with world modeling to improve action gen-
+eration through future prediction. These approaches can be
+broadly categorized into two types: those predicting explicit
+2
+
+
+Table 1. Comparison of different models on inputs and outputs.
+T: Text; I: Image; V: Video. ✓and ✗indicate supported and
+unsupported modalities, respectively.
+Input
+Output
+Method
+T
+I
+V
+T
+I
+V
+OpenVLA [24]
+✓
+✓
+✗
+✗
+✗
+✗
+π0.5 [6]
+✓
+✓
+✗
+✗
+✗
+✗
+OneTwoVLA [32]
+✓
+✓
+✗
+✓
+✗
+✗
+MEM [42]
+✓
+✓
+✓
+✗
+✗
+✗
+BagelVLA [22]
+✓
+✓
+✗
+✓
+✓
+✗
+Fast-WAM [52]
+✓
+✓
+✗
+✗
+✗
+✓
+Image-WAM [55]
+✓
+✓
+✗
+✗
+✓
+✗
+Next-WAM (Ours)
+✓
+✓
+✓
+✓
+✓
+✓
+future visual observations, and those predicting latent rep-
+resentations of future observations. The former includes
+GR-1 [46], GR-2 [14], UP-VLA [54], WorldVLA [13],
+BagelVLA [22], and RynnVLA-002 [12], which incorpo-
+rate future image generation into VLA learning to capture
+environmental dynamics. The latter includes FLARE [57],
+VLA-JEPA [40], and WoG [39], which predict future latent
+representations to guide action generation. Overall, VLA
+models primarily focus on action generation, with world
+modeling serving an auxiliary role, motivating more inte-
+grated World-Action Models (WAMs).
+World-Action Models (WAM). World-Action Models
+(WAMs) integrate world prediction and action generation,
+leveraging learned environmental dynamics for robot con-
+trol. Early works focus on video-based planning: UniPi [17]
+and RoboDreamer [58] generate language-conditioned vi-
+sual plans and recover executable actions through inverse
+dynamics. Methods such as VidMan [44], VPP [21], mimic-
+video [37], and GE-Act [31] leverage dynamics information
+encoded within video models to generate actions without
+explicitly decoding future video frames. Related approaches,
+including UVA [28], UWM [59], and Motus [3], emphasize
+joint generative modeling of video and actions, support-
+ing multiple prediction tasks within a unified framework.
+Building on large pretrained video models, DreamZero [49],
+Cosmos Policy [26], and LingBot-VA [27] leverage learned
+spatiotemporal priors to improve generalization in robot con-
+trol. Notably, Fast-WAM [52] retains video supervision dur-
+ing training while bypassing future video generation during
+action inference. Follow-up methods [10, 29, 36, 50, 51] fur-
+ther improve the robustness and efficiency of WAMs. Com-
+plementary approaches, such as π0.7 [1] and τ0-VLA [11],
+augment VLA policies with separate generative world mod-
+els to provide visual subgoals. Despite their strong perfor-
+mance, many of these approaches focus on visual dynamics
+and action generation, leaving the language reasoning ca-
+pabilities of LLMs underexplored.
+3. Method
+Next-WAM unifies language-visual understanding, future
+visual prediction, and continuous robot control via three
+interoperable experts, as visualized in Fig. 2. We describe
+the three experts, token routing, and structured attention,
+followed by joint training and action generation.
+3.1. Problem Formulation
+At decision step t, the robot observes a natural language in-
+struction L, a sequence of K images Ot = (It−K+1, . . . , It)
+sampled at fixed intervals, and a proprioceptive state St.
+The robot policy requires predicting an action chunk At =
+(at, . . . , at+H−1):
+At ∼πθ(· | L, Ot, St).
+(1)
+Beyond action prediction, our model supports future-
+image prediction and optional text reasoning. Let Yt =
+(It+1, . . . , It+M) denote the future image sequence and Rt
+the textual reasoning sequence. In the language-supervised
+setting, the joint prediction is formulated as:
+(Rt, Yt, At) ∼πθ(· | L, Ot, St).
+(2)
+In the following, we describe the architecture of the any-to-
+any policy πθ through three interacting experts for under-
+standing, visual generation, and action prediction.
+3.2. Model Architecture
+To support language reasoning, image generation, and action
+prediction within a unified framework, Next-WAM adopts
+a Mixture-of-Transformers (MoT) architecture [30]. Each
+expert processes a dedicated token group with its own pa-
+rameters, while masked joint attention enables information
+exchange across groups.
+Understanding expert. The understanding expert extracts
+semantic context from language and visual observations. It
+processes the instruction and observed image history as a
+sequence of tokens:
+Xu
+t = [Etext(L); Evis(It−K+1); . . . ; Evis(It)],
+(3)
+where [·; ·] denotes token concatenation. Etext is the lan-
+guage model’s token embedding layer, and Evis consists of
+the Qwen2.5-VL ViT [2] and an MLP projector that trans-
+forms visual features. These semantic visual tokens connect
+scene content with the task instruction, while the observa-
+tion history provides temporal context for interpreting scene
+changes. The resulting representations serve as semantic
+conditioning for image and action generation through joint
+attention. When subtask annotations are available, the ex-
+pert predicts Rt autoregressively through a language head,
+allowing intermediate task decisions to be expressed as text.
+Generation expert. The generation expert models future vi-
+sual observations using continuous latent representations that
+3
+
+
+Understanding expert
+Generation expert
+Action expert
+FFN
+Output projection
+QKV projections
+FFN
+Output projection
+QKV projections
+FFN
+Output projection
+QKV projections
+Cross-attention
+Masked joint attention
+×L
+Language head
+Image head + VAE decoder
+Action head
+Text reasoning Rt
+Future imagination 𝒴t
+Action chunk At
+“Pick the 3rd can of Coke.”
+Xu
+Xg
+Xa
+Text embed.
+ViT + projector
+VAE encoder
+Action proj.
+State proj.
+clean
+ε, τ
+“Restock the tray
+to 5 cans of Coke.”
+It−2
+It−1
+It
+It+1
+It+2
+It+M
+Instruction L
+Visual history 𝒪t
+Future frames 𝒴t
+Noised actions At,τ
+Robot state St
+Figure 2. Overview of Next-WAM. It supports flexible combinations of text, images, videos, and robot states/actions as inputs and outputs.
+Three experts, i.e., understanding expert, generation expert, and action expert, unify language and visual understanding, future-image
+prediction, and continuous action generation within a Mixture-of-Transformers (MoT) architecture. Each expert uses separate query, key,
+and value projections and FFN, while exchanging information via structured joint attention. The attention mask is shown in Fig. 3.
+preserve appearance and spatial structure complementary
+to the understanding expert’s semantic features. A frozen
+Wan2.2 VAE [41] encodes the current and future images:
+Xg
+t = [Evae(It); Evae(Yt)].
+(4)
+The current-image latents remain clean and provide a visual
+reference for future prediction, while future-image latents are
+corrupted at flow-matching time τ. The latent features are lin-
+early projected into the expert’s hidden space and augmented
+with position and noise-level embeddings. For notational
+simplicity, Eq. 4 omits noise corruption and the latent-to-
+token projection. Conditioned on the semantic context and
+current-image latents, the expert predicts future-image latent
+velocities through a linear output head. This prediction ob-
+jective trains the model to capture visual changes associated
+with robot interactions.
+Action expert. The action expert predicts continuous ac-
+tions, using a linear projection to encode the noised action
+chunk into tokens:
+Xa
+t = Ea(At,τ),
+(5)
+where At,τ denotes the action chunk corrupted at flow-
+matching time τ. The proprioceptive state St is linearly
+projected and supplied through cross-attention. With noise-
+conditioned Transformer blocks, this expert predicts action
+velocities through an action output head.
+Mixture-of-Transformers. The three experts maintain sep-
+arate Transformer parameters and exchange information
+through joint attention. At each layer, let Xe denote the
+token representations of expert e ∈{u, g, a}. Each expert
+computes its own queries, keys, and values:
+Qe = XeW e
+Q, Ke = XeW e
+K, V e = XeW e
+V .
+(6)
+These representations are concatenated across experts:
+Q = [Qu; Qg; Qa],
+K = [Ku; Kg; Ka],
+V = [V u; V g; V a].
+(7)
+Joint attention is then computed as:
+[U u; U g; U a] = softmax
+QK⊤
+√dk
++ M
+
+V,
+(8)
+where dk is the attention head dimension and M controls
+token visibility. Each expert processes its attention outputs
+with a separate output projection and feed-forward network,
+using residual connections. This preserves expert-specific
+parameters while enabling masked information exchange.
+Token visibility. Motivated by Fast-WAM [52], we retain
+future-image supervision while masking future-image latents
+from action attention. As shown in Fig. 3, action tokens Xa
+attend to the understanding tokens Xu, the current-image la-
+tents in Xg, and all action tokens, but not to future-image la-
+4
+
+
+Und.
+Gen.
+Act.
+L
+V
+R
+Z
+F₁
+F₂
+A
+L
+L Language instruction
+V
+V Visual features
+R
+R Output text
+Z
+Z Current image latents
+F₁
+F₁ Future image latents
+F₂
+F₂ Future image latents
+A
+A Action tokens
+Figure 3. Token visibility in joint attention. Each row shows
+which token groups a query can attend to. Action tokens (A) attend
+to language and visual features (L, V, R), current-image latents (Z),
+and other tokens in the action chunk, but not to future-image latents
+(F1, F2). This mask allows future-image prediction to supervise
+training without requiring future images during action inference.
+tents. Each future-image segment attends to Xu, the current-
+image latents, and itself. Within the observed context, seg-
+ments attend to preceding segments, with causal attention
+within text segments and bidirectional attention within vi-
+sual segments. Neither Xu nor Xg attends to Xa. This
+token visibility design allows future-image supervision to
+improve visual representations while avoiding future-image
+generation during action inference.
+3.3. Training Objective and Action Generation
+The three experts are trained jointly. The generation and
+action experts use conditional flow matching. For a clean
+target x and noise ϵ ∼N(0, I),
+xτ = (1 −τ)x + τϵ, u = ϵ −x, τ ∈[0, 1],
+(9)
+with image and action times sampled independently. Each
+expert regresses its own velocity: the generation expert on
+future-image latents, and the action expert on the action
+chunk. Observed-image latents stay clean and receive no
+loss. When an output text Rt = (r1, . . . , rJ) is available,
+the understanding expert predicts it autoregressively from
+the instruction and the segment-start image,
+Ltext = 1
+J
+J
+X
+j=1
+log pθ(rj | L, Is, r<j).
+(10)
+Samples without output text omit this term. The joint objec-
+tive is:
+L = λimgLimg + λactLact + λtextLtext,
+(11)
+where Limg and Lact are the mean squared velocity errors
+of the two flow-matching experts.
+Reason & Act. To switch between subtask reasoning and
+action generation, we designate two special control tokens,
+⟨Reason⟩and ⟨Act⟩. During training, the understanding ex-
+pert learns to predict the control token from the instruction,
+current observation, proprioceptive state, and previous sub-
+task. At inference, the model first selects a control token (see
+supplementary for more details). Predicting ⟨Reason⟩gen-
+erates a new subtask until the end-of-sequence token, while
+predicting ⟨Act⟩generates an action chunk conditioned on
+the retained subtask. The subtask persists across policy calls
+until the model chooses to update it, enabling adaptive rea-
+soning as execution progresses.
+Action generation. During inference, action chunks are
+sampled by integrating the action expert’s predicted velocity
+from τ = 1 to τ = 0, starting from Gaussian noise. The
+robot executes a prefix of the sampled action chunk and
+replans upon receiving new sensory observations. Crucially,
+action inference requires no future-image generation.
+4. Experiments
+4.1. Implementation Details
+Simulation benchmarks. We assess language-conditioned
+manipulation on LIBERO [33] using Spatial, Object, Goal,
+and Long, with 10 tasks in each suite. Next-WAM is trained
+on the original LIBERO demonstrations, without additional
+embodied pretraining. Evaluation uses 50 rollouts per task.
+To test whether performance carries over to changed condi-
+tions, we evaluate the LIBERO-trained checkpoint directly
+on LIBERO-Plus [19].
+Real-robot tasks. We also evaluate two task families on
+a dual-arm mobile robot equipped with one egocentric and
+two wrist-mounted cameras: Conditional Object Grasping,
+and Coke Restocking. Conditional Object Grasping requires
+picking up the eggplant if an orange or a pear is present on
+the table, and picking up the mushroom if neither is present.
+The orange and pear serve as decision cues rather than grasp
+targets. Coke Restocking specifies a target inventory, like
+“Please restock 4 cokes”. The robot must add missing cans
+and stop replenishing once the target is reached. Unlike an
+isolated pick-and-place task, this setting tests the interpre-
+tation of a numerical goal and the tracking of completed
+transfers across successive action cycles. Our preliminary
+evaluation considers 0→1, 1→3, and 3→5. Each setting
+is evaluated over 10 trials. In summary, beyond low-level
+manipulation, these tasks probe text reasoning, like language-
+conditioned logical selection, and numerical goal tracking.
+Training. We initialize Next-WAM from the pretrained
+Lance-3B [20] and attach an action expert with about 382M
+parameters.
+The action expert contains 36 Transformer
+blocks with hidden and feed-forward dimensions of 512
+and 2048, respectively. We train with AdamW for 10 epochs
+on LIBERO and 50k steps on real-robot tasks. We use an
+effective batch size of 128 across eight GPUs. The VAE is
+5
+
+
+Table 2. Robustness comparison on LIBERO-Plus. We report success rates (%) for each of the seven perturbation categories and overall.
+Our Next-WAM is evaluated directly using the LIBERO-trained checkpoint, without further adaptation. P.T. denotes embodied pretraining.
+Method
+P.T.
+Camera
+Robot
+Language
+Light
+Background
+Noise
+Layout
+Overall
+UniVLA [9]
+✓
+1.8
+46.2
+69.6
+69.0
+81.0
+21.2
+31.9
+42.9
+OpenVLA-OFT [25]
+✓
+56.4
+31.9
+79.5
+88.7
+93.3
+75.8
+74.2
+69.6
+π0 [5]
+✓
+13.8
+6.0
+58.8
+85.0
+81.4
+79.0
+68.9
+53.6
+π0-Fast [38]
+✓
+65.1
+21.6
+61.0
+73.2
+73.2
+74.4
+68.8
+61.6
+WorldVLA [13]
+✓
+0.1
+27.9
+41.6
+43.7
+17.1
+10.9
+38.0
+25.0
+FastWAM [52]
+✗
+16.4
+44.5
+68.9
+78.2
+53.7
+37.7
+60.7
+51.5
+Next-WAM (Ours)
+✗
+63.6
+63.4
+80.0
+87.8
+65.3
+73.3
+76.1
+72.5
+Table 3. Performance comparison on LIBERO. We report suc-
+cess rates (%) on the four suites and their average. Embodied P.T.
+indicates whether a method uses additional embodied pretraining.
+Method
+P.T. Spatial Object Goal Long Avg.
+OpenVLA [24]
+✓
+84.7
+88.4
+79.2
+53.7
+76.5
+π0 [5]
+✓
+96.8
+98.8
+95.8
+85.2
+94.1
+π0.5 [6]
+✓
+98.8
+98.2
+98.0
+92.4
+96.9
+LingBot-VA [27]
+✓
+98.5
+99.6
+97.2
+98.5
+98.5
+Motus [3]
+✓
+96.8
+99.8
+96.6
+97.6
+97.7
+Fast-WAM [52]
+✗
+98.2
+100.0
+97.0
+95.2
+97.6
+Next-WAM (Ours)
+✗
+98.6
+99.8
+98.2
+97.0
+98.4
+frozen, and all remaining model parameters are optimized.
+More training details can be found in Appendix C.
+Inference. The default policy generates action chunks with
+10 flow-matching integration steps. To accelerate inference,
+we cache the layer-wise keys and values of the visual and lan-
+guage context during the first step and update only the action
+tokens in subsequent steps. We further use CUDA Graphs
+for the initial joint forward pass and the remaining action
+integration loop to reduce kernel launch overhead. The con-
+text cache is refreshed at each replanning cycle, and action
+prediction does not require future-image generation. More
+details about inference acceleration are in Supplementary.
+4.2. Main Results on Simulation
+LIBERO. Table 3 compares Next-WAM with representative
+VLAs, such as OpenVLA [24], π0 [5], π0.5 [6], LingBot-
+VA [27], and WAMs, such as Motus [3] and Fast-WAM [52].
+Next-WAM achieves an average success rate of 98.4%, with
+98.6%, 99.8%, 98.2%, and 97.0% on Spatial, Object, Goal,
+and Long, respectively. It obtains the highest average among
+the compared methods without embodied pretraining. Its
+average success rate is only 0.1% below that of LingBot-
+VA. Compared with Fast-WAM [52], Next-WAM improves
+average success by 0.8%, demonstrating competitive manip-
+ulation performance.
+LIBERO-Plus. Table 2 evaluates robustness across seven
+perturbation categories on LIBERO-Plus benchmark. Next-
+WAM achieves 72.5% aggregate success, the highest re-
+ported overall score among the compared methods. It out-
+performs Fast-WAM [52] by 21.0%. Next-WAM improves
+over Fast-WAM in every perturbation category. The largest
+gains occur under camera viewpoint changes and sensor
+noise, where success increases from 16.4% to 63.6% and
+from 37.7% to 73.3%, respectively. These results show that
+the gains observed on standard LIBERO are accompanied
+by broader robustness improvements.
+Visual history. We vary the input image history while keep-
+ing the predicted image at offset 32, as shown in Table 4.
+Using only the current image at offset 0 achieves an aver-
+age success rate of 98.4%, whereas adding images at offsets
+[−8, −4] or [−16, −8] yields 97.4% in both cases. Addi-
+tional input history therefore has only a modest effect on
+performance under the evaluated configurations.
+Future imagination. To assess the contribution of future-
+image supervision, we set the image-generation loss weight
+to zero (first row of Table 4). Average success on LIBERO
+drops from 98.4% to 96.4%, suggesting that future-image
+supervision improves policy performance. This is consis-
+tent with the findings of Fast-WAM [52], which also re-
+ports lower success rates when future-video supervision is
+removed. Moreover, we visualize the future imagination
+when validating on LIBERO. As seen in the supplementary
+material, the model forecasts plausible scene evolution and
+viewpoint changes induced by robot movement.
+Further, we examine whether denser future supervision
+affects performance (last row of Table 4). Given the cur-
+rent frame at offset 0, we predict future frames at offsets
+4, 8, . . . , 32. This variant achieves an average success rate of
+97.2% on LIBERO, compared with 98.4% when predicting
+only the frame at offset 32.
+4.3. Main Results on Real Robot
+Real-robot evaluation. We test π0.5 [6], Fast-WAM [52],
+and Next-WAM on two real-robot tasks: Coke Restocking
+and Conditional Object Grasping. For π0.5, we evaluate
+two settings: one that outputs only actions and one that
+also generates subtask text during execution (π0.5 with text
+output). Fast-WAM accepts language instructions as input
+but does not generate text, so we evaluate it only in the
+6
+
+
+0
+25
+50
+75
+100
+Success rate (%)
+Eggplant
+80
+80
+60
+80
+Mushroom
+10
+50
+0
+60
+Average
+45
+65
+30
+70
+0 →1
+10
+60
+10
+80
+1 →3
+0
+60
+0
+60
+3 →5
+10
+40
+0
+50
+Average
+7
+53
+3
+63
+Conditional Object Grasping
+Coke Restocking
+π0.5
+π0.5 (text output)
+Fast-WAM
+Next-WAM
+Figure 4. Real-robot success rates. Each setting is evaluated over 10 trials. Conditional Object Grasping covers the eggplant and mushroom
+branches of the same instruction, and Coke Restocking covers three count settings. Each Average column pools all trials of its task family.
+Table 5. Ablation studies on LIBERO. Success rates (%) are reported for each suite and their average.
+(a) Action expert parameter count.
+AE
+Spatial Object Goal Long
+Avg.
+0.2B
+96.6
+98.8
+91.0
+82.2
+92.1
+0.4B
+98.6
+99.8
+98.2
+97.0
+98.4
+1.0B
+98.0
+99.6
+97.8
+93.2
+97.2
+(b) Future-image loss weight.
+λimg Spatial Object Goal Long
+Avg.
+1.0
+98.6
+99.8
+98.2
+97.0
+98.4
+0.5
+97.4
+98.6
+97.2
+92.4
+96.4
+0.0
+97.4
+99.4
+95.6
+93.2
+96.4
+(c) IDM variant.
+Policy
+Spatial Object Goal Long Avg.
+Next-WAM
+98.6
+99.8
+98.2 97.0 98.4
+Next-WAM-IDM
+97.4
+99.6
+97.2 95.0 97.3
+Table 4. Visual history and future imagination on LIBERO.
+Offsets are relative to the current frame (0): nonpositive offsets
+denote input frames and positive offsets denote prediction targets.
+Input/Predictions
+Spatial
+Object
+Goal
+Long
+Avg.
+[0]
+97.4
+99.4
+95.6
+93.2
+96.4
+[0, 32]
+98.6
+99.8
+98.2
+97.0
+98.4
+[−8, −4,0, 32]
+96.2
+99.8
+97.2
+96.6
+97.4
+[−16, −8,0, 32]
+98.0
+99.8
+95.6
+96.2
+97.4
+[0, 4, . . . , 32]
+98.4
+99.4
+97.8
+93.4
+97.2
+action-only setting.
+As shown in Fig. 4, Next-WAM outperforms both π0.5
+and Fast-WAM on Conditional Object Grasping and Coke
+Restocking. Subtask prediction improves π0.5 on both tasks,
+but it still trails Next-WAM by 5 and 10 percentage points,
+respectively. These results suggest that text reasoning is
+important for WAMs on tasks requiring conditional decision-
+making or task-progress tracking.
+Text reasoning. Fig. 5 shows the subtasks Next-WAM gen-
+erates during real-robot rollouts. Triggered by the ⟨Reason⟩
+and ⟨Act⟩control tokens introduced in §3.3, the model pro-
+duces natural-language subtasks to support logical object
+selection and numerical inventory counting. For conditional
+object grasping, the model reasons over the presence or ab-
+sence of visual cue objects to select the correct target. For
+coke restocking, it keeps track of the current can inventory
+and stops replenishment once the target count is satisfied.
+Next-WAM uses the current subtask to guide action genera-
+tion until it predicts a new one.
+Future imagination. Fig. 6 shows three examples from Coke
+Restocking. Given the current observation and the subtask
+it generates, Next-WAM predicts the scene two seconds
+ahead. The predicted views show the right gripper accurately
+approaching the target can. Here, the subtask generated by
+our model reflects the current scene: it calls for picking the
+fourth can in the first two examples and the fifth can in the
+third. During standard inference, the policy generates actions
+without predicting future images. Additional examples are
+provided in the supplementary material.
+4.4. Ablation Study
+In this section, we perform a set of ablation experiments
+on the LIBERO benchmark. Unless noted otherwise, all
+experiments adopt our default configuration with the 0.4B
+action expert. More ablation results are in the supplementary.
+Action-expert capacity. We evaluate action experts with
+approximately 0.2B, 0.4B, and 1.0B parameters, as shown in
+Table 5a. These variants use hidden dimensions of 288, 512,
+and 1024, with corresponding feed-forward dimensions of
+1152, 2048, and 4096. Their average success rates are 92.1%,
+98.4%, and 97.2%, respectively. The 0.4B expert achieves
+the highest success rate with fewer parameters than the 1.0B
+variant, and we therefore adopt it for our main experiments.
+Future-image supervision. Table 5b compares three future-
+image loss weights. Reducing λimg from 1.0 to 0.5 lowers
+average success from 98.4% to 96.4%, with the largest drop
+on Long (97.0% to 92.4%). Removing future-image supervi-
+sion entirely (λimg = 0) also yields 96.4% average success.
+The default weight of 1.0 performs best among the settings.
+Conditioning on generated futures. We compare direct
+action prediction, i.e., our Next-WAM, with a variant that
+7
+
+
+Orange
+present
+No orange
+or pear
+3 →5
+cans
+Conditional Object Grasping “If there is an orange or a pear on the table, pick up the eggplant. If neither an orange nor a pear is present, pick up the mushroom.”
+0 s
+5 s
+7 s
+10 s
+13 s
+0 s
+7 s
+11 s
+19 s
+23 s
+Coke Restocking “Restock the tray to 5 cans of Coke.”
+0 s
+16 s
+28 s
+50 s
+64 s
+“An orange is present on the table, so pick up the eggplant.”
+“Neither an orange nor a pear is present on the table, so pick up the mushroom.”
+“Pick the 4th can of Coke.”
+“Pick the 5th can of Coke.”
+Figure 5. Real-robot rollouts of Next-WAM. Key frames from closed-loop policy executions. Timestamps are shown in the lower-left
+corner. The robot icon marks subtask text generated by Next-WAM during execution. The model dynamically adapts its reasoning to scene
+states. For Conditional Object Grasping, it selects eggplant when an orange is present, and mushroom otherwise for conditional grasping.
+For Coke Restocking, the generated subtask tracks the number of cans on the tray to enforce the target inventory.
+Current image
+Predicted image
+Current image
+Predicted image
+Current image
+Predicted image
+Figure 6. Future prediction on Coke Restocking. Each pair shows the current observation (left) and the predicted view two seconds later
+(right). From left to right, the subtasks are to pick the fourth, fourth, and fifth can, respectively.
+uses an inverse dynamics model (IDM), i.e., Next-WAM-
+IDM. Next-WAM-IDM first generates future-image latents,
+then uses them to predict actions. Next-WAM-IDM achieves
+97.3% average success, compared with 98.4% for Next-
+WAM (Table 5c). It performs slightly worse across all four
+LIBERO suites. Thus, conditioning on generated futures
+provides no benefit in this setting, and we use direct action
+prediction in our main experiments.
+5. Conclusion and Discussion
+We introduced Next-WAM, an any-to-any World-Action
+Model that brings visual history, text reasoning, future imagi-
+nation, and action prediction into a unified framework. Three
+specialized experts exchange information through structured
+joint attention, accommodating the distinct requirements of
+multimodal understanding, visual prediction, and continu-
+ous control. Future-image supervision contributes to repre-
+sentation learning, while action inference proceeds without
+generating future images. Without additional embodied pre-
+training, Next-WAM achieves 98.4% success on LIBERO
+and 72.5% on LIBERO-Plus, demonstrating competitive
+manipulation performance and robustness to environmental
+perturbations. Real-robot evaluations further validate its on-
+line text reasoning capabilities for logical object selection
+and numerical inventory tracking.
+8
+
+
+Discussion. As World-action models (WAMs) extend vision-
+language-action (VLA) policies by focusing more on mod-
+eling physical dynamics, many of them do not generate
+explicit textual reasoning. Next-WAM addresses this gap
+within a unified, any-to-any world-action model that sup-
+ports flexible inputs and outputs of text, image, video, and
+robot state/action. It achieves strong manipulation perfor-
+mance without additional embodied pretraining, but how
+to balance language reasoning, visual prediction, and ac-
+tion generation remains an open and long-standing question.
+Moreover, the potential benefits of large-scale embodied
+pretraining for Next-WAM remain to be investigated. Fu-
+ture work will also explore more advanced compositional
+language reasoning, longer-horizon temporal contexts, and
+improved generalization across diverse manipulation tasks
+and robot embodiments.
+References
+[1] Bo Ai, Ali Amin, Raichelle Aniceto, Ashwin Balakrishna,
+Greg Balke, Kevin Black, George Bokinsky, Shihao Cao,
+Thomas Charbonnier, et al. π0.7: a steerable generalist robotic
+foundation model with emergent capabilities. arXiv preprint
+arXiv:2604.15483, 2026.
+[2] Shuai Bai, Keqin Chen, Xuejing Liu, Jialin Wang, Wenbin Ge,
+Sibo Song, Kai Dang, Peng Wang, Shijie Wang, Jun Tang,
+Humen Zhong, Yuanzhi Zhu, Mingkun Yang, Zhaohai Li,
+Jianqiang Wan, Pengfei Wang, Wei Ding, Zheren Fu, Yiheng
+Xu, Jiabo Ye, Xi Zhang, Tianbao Xie, Zesen Cheng, Hang
+Zhang, Zhibo Yang, Haiyang Xu, and Junyang Lin. Qwen2.5-
+VL technical report. arXiv preprint arXiv:2502.13923, 2025.
+[3] Hongzhe Bi, Hengkai Tan, Shenghao Xie, Zeyuan Wang,
+Shuhe Huang, Haitian Liu, Ruowen Zhao, Yao Feng, Chen-
+dong Xiang, Yinze Rong, et al. Motus: A unified latent
+action world model. In Proceedings of the IEEE/CVF Con-
+ference on Computer Vision and Pattern Recognition, pages
+35101–35113, 2026.
+[4] Johan Bjorck, Fernando Casta˜neda, Nikita Cherniadev,
+Xingye Da, Runyu Ding, Linxi Fan, Yu Fang, Dieter Fox,
+Fengyuan Hu, Spencer Huang, et al. Gr00t n1: An open foun-
+dation model for generalist humanoid robots. arXiv preprint
+arXiv:2503.14734, 2025.
+[5] Kevin Black, Noah Brown, Danny Driess, Adnan Esmail,
+Michael Equi, Chelsea Finn, Niccolo Fusai, Lachy Groom,
+Karol Hausman, Brian Ichter, et al. π0: A vision-language-
+action flow model for general robot control. arXiv preprint
+arXiv:2410.24164, 2024.
+[6] Kevin Black, Noah Brown, James Darpinian, Karan Dhabalia,
+Danny Driess, Adnan Esmail, Adnan Esmail, Michael Equi,
+Chelsea Finn, Niccolo Fusai, et al. π{0.5}: A vision-language-
+action model with open-world generalization. arXiv preprint
+arXiv:2504.16054, 2025.
+[7] Anthony Brohan, Noah Brown, Justice Carbajal, Yevgen
+Chebotar, Joseph Dabis, Chelsea Finn, Keerthana Gopalakr-
+ishnan, Karol Hausman, Alex Herzog, Jasmine Hsu, et al.
+Rt-1: Robotics transformer for real-world control at scale.
+arXiv preprint arXiv:2212.06817, 2022.
+[8] Anthony Brohan, Noah Brown, Justice Carbajal, Yevgen
+Chebotar, Xi Chen, Krzysztof Choromanski, Tianli Ding,
+Danny Driess, Avinava Dubey, Chelsea Finn, et al. Rt-2:
+Vision-language-action models transfer web knowledge to
+robotic control. arXiv preprint arXiv:2307.15818, 2023.
+[9] Qingwen Bu, Yanting Yang, Jisong Cai, Shenyuan Gao,
+Guanghui Ren, Maoqing Yao, Ping Luo, and Hongyang Li.
+UniVLA: Learning to act anywhere with task-centric latent
+actions. arXiv preprint arXiv:2505.06111, 2025.
+[10] Jisong Cai, Long Ling, Shiwei Chu, Zhongshan Liu, Jiayue
+Kang, Zhixuan Liang, Wenjie Xu, Yinan Mao, Weinan Zhang,
+Xiaokang Yang, Ru Ying, Ran Zheng, and Yao Mu. AHA-
+WAM: Asynchronous horizon-adaptive world-action model-
+ing with observation-guided context routing. arXiv preprint
+arXiv:2606.09811, 2026.
+[11] Xiaowei Cai, Yunuo Cai, Bingao Chen, Jingxiao Chen, Zhi
+Chen, Siyuan Feng, Tengyu Hou, Jingshun Huang, Han Jiang,
+Runkun Ju, et al. τ0-VLA: a hierarchical robot foundation
+model with world-model-guided test-time computation. arXiv
+preprint arXiv:2608.16885, 2026.
+[12] Jun Cen, Siteng Huang, Yuqian Yuan, Kehan Li, Hangjie
+Yuan, Chaohui Yu, Bohan Hou, Yuming Jiang, Jiayan Guo,
+Xin Li, et al. Rynnvla-002: A unified vision-language-action
+and world model. arXiv preprint arXiv:2511.17502, 2025.
+[13] Jun Cen, Chaohui Yu, Hangjie Yuan, Yuming Jiang, Siteng
+Huang, Jiayan Guo, Xin Li, Yibing Song, Hao Luo, Fan Wang,
+et al. Worldvla: Towards autoregressive action world model.
+arXiv preprint arXiv:2506.21539, 2025.
+[14] Chi-Lam Cheang, Guangzeng Chen, Ya Jing, Tao Kong, Hang
+Li, Yifeng Li, Yuxiao Liu, Hongtao Wu, Jiafeng Xu, Yichu
+Yang, et al. Gr-2: A generative video-language-action model
+with web-scale knowledge for robot manipulation. arXiv
+preprint arXiv:2410.06158, 2024.
+[15] Cheng Chi, Siyuan Feng, Yilun Du, Zhenjia Xu, Eric
+Cousineau, Benjamin Burchfiel, and Shuran Song. Diffu-
+sion policy: Visuomotor policy learning via action diffusion.
+In Proceedings of Robotics: Science and Systems (RSS), 2023.
+[16] Danny Driess, Jost Tobias Springenberg, Brian Ichter, Lili Yu,
+Adrian Li-Bell, Karl Pertsch, Allen Z. Ren, Homer Walke,
+Quan Vuong, Lucy Xiaoyang Shi, and Sergey Levine. Knowl-
+edge insulating vision-language-action models: Train fast,
+run fast, generalize better. arXiv preprint arXiv:2505.23705,
+2025.
+[17] Yilun Du, Sherry Yang, Bo Dai, Hanjun Dai, Ofir Nachum,
+Josh Tenenbaum, Dale Schuurmans, and Pieter Abbeel. Learn-
+ing universal policies via text-guided video generation. Ad-
+vances in neural information processing systems, 36:9156–
+9172, 2023.
+[18] Yilun Du, Sherry Yang, Pete Florence, Fei Xia, Ayzaan Wahid,
+Pierre Sermanet, Tianhe Yu, Pieter Abbeel, Joshua B Tenen-
+baum, Leslie Kaelbling, et al. Video language planning. In
+International Conference on Learning Representations, pages
+31138–31155, 2024.
+[19] Senyu Fei, Siyin Wang, Junhao Shi, Zihao Dai, Jikun Cai,
+Pengfang Qian, Li Ji, Xinzhe He, Shiduo Zhang, Zhaoye Fei,
+Jinlan Fu, Jingjing Gong, and Xipeng Qiu. LIBERO-Plus: In-
+depth robustness analysis of vision-language-action models.
+arXiv preprint arXiv:2510.13626, 2025.
+9
+
+
+[20] Fengyi Fu, Mengqi Huang, Shaojin Wu, Yunsheng Jiang,
+Yufei Huo, Hao Li, Yinghang Song, Fei Ding, Jianzhu Guo,
+Qian He, et al. Lance: Unified multimodal modeling by
+multi-task synergy. arXiv preprint arXiv:2605.18678, 2026.
+[21] Yucheng Hu, Yanjiang Guo, Pengchao Wang, Xiaoyu Chen,
+Yen-Jen Wang, Jianke Zhang, Koushil Sreenath, Chaochao
+Lu, and Jianyu Chen. Video prediction policy: A generalist
+robot policy with predictive visual representations. arXiv
+preprint arXiv:2412.14803, 2024.
+[22] Yucheng Hu, Jianke Zhang, Yuanfei Luo, Yanjiang Guo, Xi-
+aoyu Chen, Xinshu Sun, Kun Feng, Qingzhou Lu, Sheng
+Chen, Yangang Zhang, et al. Bagelvla: Enhancing long-
+horizon manipulation via interleaved vision-language-action
+generation. arXiv preprint arXiv:2602.09849, 2026.
+[23] Chi-Pin Huang, Yueh-Hua Wu, Min-Hung Chen, Frank Wang,
+and Fu-En Yang. Thinkact: Vision-language-action reasoning
+via reinforced visual latent planning. Advances in Neural
+Information Processing Systems, 38:82782–82802, 2026.
+[24] Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, Ted
+Xiao, Ashwin Balakrishna, Suraj Nair, Rafael Rafailov, Ethan
+Foster, Grace Lam, Pannag Sanketi, et al.
+Openvla: An
+open-source vision-language-action model. arXiv preprint
+arXiv:2406.09246, 2024.
+[25] Moo Jin Kim, Chelsea Finn, and Percy Liang. Fine-tuning
+vision-language-action models: Optimizing speed and suc-
+cess. arXiv preprint arXiv:2502.19645, 2025.
+[26] Moo Jin Kim, Yihuai Gao, Tsung-Yi Lin, Yen-Chen Lin,
+Yunhao Ge, Grace Lam, Percy Liang, Shuran Song, Ming-Yu
+Liu, Chelsea Finn, et al. Cosmos policy: Fine-tuning video
+models for visuomotor control and planning. arXiv preprint
+arXiv:2601.16163, 2026.
+[27] Lin Li, Qihang Zhang, Yiming Luo, Shuai Yang, Ruilin Wang,
+Fei Han, Mingrui Yu, Zelin Gao, Nan Xue, Xing Zhu, et al.
+Causal world modeling for robot control. arXiv preprint
+arXiv:2601.21998, 2026.
+[28] Shuang Li, Yihuai Gao, Dorsa Sadigh, and Shuran Song.
+Unified Video Action Model. In Proceedings of Robotics:
+Science and Systems, 2025.
+[29] Ying Li, Xiaobao Wei, Jiajun Cao, Hao Wang, Xiaowei Chi,
+Chengyu Bai, Qianpu Sun, Jiajun Li, Xiaojie Zhang, Peidong
+Jia, Jian Tang, Sirui Han, and Shanghang Zhang. WAM4D:
+Fast 4D world action model via spatial register tokens. arXiv
+preprint arXiv:2606.14048, 2026.
+[30] Weixin Liang, Lili Yu, Liang Luo, Srinivasan Iyer, Ning
+Dong, Chunting Zhou, Gargi Ghosh, Mike Lewis, Wen-tau
+Yih, Luke Zettlemoyer, et al. Mixture-of-transformers: A
+sparse and scalable architecture for multi-modal foundation
+models. arXiv preprint arXiv:2411.04996, 2024.
+[31] Yue Liao, Pengfei Zhou, Siyuan Huang, Donglin Yang, Sheng-
+cong Chen, Yuxin Jiang, Yue Hu, Si Liu, Jianlan Luo, Liliang
+Chen, et al. Genie envisioner: A unified world foundation plat-
+form for robotic manipulation. In International Conference
+on Learning Representations, pages 88446–88463, 2026.
+[32] Fanqi Lin, Ruiqian Nai, Yingdong Hu, Jiacheng You, Jun-
+ming Zhao, and Yang Gao. Onetwovla: A unified vision-
+language-action model with adaptive reasoning.
+arXiv
+preprint arXiv:2505.11917, 2025.
+[33] Bo Liu, Yifeng Zhu, Chongkai Gao, Yihao Feng, Qiang
+Liu, Yuke Zhu, and Peter Stone. LIBERO: Benchmarking
+knowledge transfer for lifelong robot learning. arXiv preprint
+arXiv:2306.03310, 2023.
+[34] Yicheng Liu, Zibin Dong, Baijun Ye, Tianyuan Yuan, Tao
+Jiang, Anqi Yang, Shicheng Cao, Haonan Liu, Yue Sun, Zi-
+han Guo, et al. G0. 5: One autoregressive stream for robot
+reasoning and action. arXiv preprint arXiv:2608.11739, 2026.
+[35] Zhuoyang Liu, Jiaming Liu, Hao Chen, Jiale Yu, Ziyu Guo,
+Chengkai Hou, Chenyang Gu, Xiangju Mi, Renrui Zhang,
+Kun Wu, et al. Last {0}: Latent spatio-temporal chain-
+of-thought for robotic vision-language-action model. arXiv
+preprint arXiv:2601.05248, 2026.
+[36] Liheng Ma, Rui Heng Yang, Zhanguang Zhang, Mateo
+Clemente, Ziwen Hu, Tongtong Cao, and Yingxue Zhang.
+Faster-WAM: Do world action models need deep action mod-
+ules? arXiv preprint arXiv:2608.02365, 2026.
+[37] Jonas Pai, Liam Achenbach, Victoriano Montesinos, Benedek
+Forrai, Oier Mees, and Elvis Nava. mimic-video: Video-
+action models for generalizable robot control beyond vlas.
+arXiv preprint arXiv:2512.15692, 2025.
+[38] Karl Pertsch, Kyle Stachowicz, Brian Ichter, Danny Driess,
+Suraj Nair, Quan Vuong, Oier Mees, Chelsea Finn, and
+Sergey Levine. Fast: Efficient action tokenization for vision-
+language-action models. arXiv preprint arXiv:2501.09747,
+2025.
+[39] Yue Su, Sijin Chen, Haixin Shi, Mingyu Liu, Zhengshen
+Zhang, Ningyuan Huang, Weiheng Zhong, Zhengbang Zhu,
+Yuxiao Liu, and Xihui Liu. World guidance: World model-
+ing in condition space for action generation. arXiv preprint
+arXiv:2602.22010, 2026.
+[40] Jingwen Sun, Wenyao Zhang, Zekun Qi, Shaojie Ren, Zezhi
+Liu, Hanxin Zhu, Guangzhong Sun, Xin Jin, and Zhibo Chen.
+Vla-jepa: Enhancing vision-language-action model with la-
+tent world model. In European Conference on Computer
+Vision, pages 478–497. Springer, 2026.
+[41] Team Wan, Ang Wang, Baole Ai, Bin Wen, Chaojie Mao,
+Chen-Wei Xie, Di Chen, Feiwu Yu, Haiming Zhao, Jianx-
+iao Yang, Jianyuan Zeng, Jiayu Wang, Jingfeng Zhang, Jin-
+gren Zhou, Jinkai Wang, Jixuan Chen, Kai Zhu, Kang Zhao,
+Keyu Yan, Lianghua Huang, Mengyang Feng, Ningyi Zhang,
+Pandeng Li, Pingyu Wu, Ruihang Chu, Ruili Feng, Shiwei
+Zhang, Siyang Sun, Tao Fang, Tianxing Wang, Tianyi Gui,
+Tingyu Weng, Tong Shen, Wei Lin, Wei Wang, Wei Wang,
+Wenmeng Zhou, Wente Wang, Wenting Shen, Wenyuan Yu,
+Xianzhong Shi, Xiaoming Huang, Xin Xu, Yan Kou, Yangyu
+Lv, Yifei Li, Yijing Liu, Yiming Wang, Yingya Zhang, Yi-
+tong Huang, Yong Li, You Wu, Yu Liu, Yulin Pan, Yun
+Zheng, Yuntao Hong, Yupeng Shi, Yutong Feng, Zeyinzi
+Jiang, Zhen Han, Zhi-Fan Wu, and Ziyu Liu. Wan: Open and
+advanced large-scale video generative models. arXiv preprint
+arXiv:2503.20314, 2025.
+[42] Marcel Torne, Karl Pertsch, Homer Walke, Kyle Vedder, Suraj
+Nair, Brian Ichter, Allen Z. Ren, Haohuan Wang, Jiaming
+Tang, Kyle Stachowicz, Karan Dhabalia, Michael Equi, Quan
+Vuong, Jost Tobias Springenberg, Sergey Levine, Chelsea
+Finn, and Danny Driess. MEM: Multi-scale embodied mem-
+ory for vision language action models, 2026.
+10
+
+
+[43] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszko-
+reit, Llion Jones, Aidan N Gomez, Łukasz Kaiser, and Illia
+Polosukhin. Attention is all you need. Advances in neural
+information processing systems, 30, 2017.
+[44] Youpeng Wen, Junfan Lin, Yi Zhu, Jianhua Han, Hang Xu,
+Shen Zhao, and Xiaodan Liang. Vidman: Exploiting im-
+plicit dynamics from video diffusion model for effective robot
+manipulation. Advances in Neural Information Processing
+Systems, 37:41051–41075, 2024.
+[45] Chengyue Wu, Xiaokang Chen, Zhiyu Wu, Yiyang Ma,
+Xingchao Liu, Zizheng Pan, Wen Liu, Zhenda Xie, Xingkai
+Yu, Chong Ruan, and Ping Luo. Janus: Decoupling visual en-
+coding for unified multimodal understanding and generation.
+In Proceedings of the IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR), pages 12966–12977,
+2025.
+[46] Hongtao Wu, Ya Jing, Chilam Cheang, Guangzeng Chen,
+Jiafeng Xu, Xinghang Li, Minghuan Liu, Hang Li, and Tao
+Kong. Unleashing large-scale video generative pre-training
+for visual robot manipulation. In International Conference
+on Learning Representations, pages 10641–10662, 2024.
+[47] Wei Wu, Fan Lu, Yunnan Wang, Shuai Yang, Shi Liu,
+Fangjing Wang, Qian Zhu, He Sun, Yong Wang, Shuailei
+Ma, et al. A pragmatic vla foundation model. arXiv preprint
+arXiv:2601.18692, 2026.
+[48] Angen Ye, Zeyu Zhang, Boyuan Wang, Xiaofeng Wang,
+Dapeng Zhang, and Zheng Zhu.
+Vla-r1: Enhancing rea-
+soning in vision-language-action models.
+arXiv preprint
+arXiv:2510.01623, 2025.
+[49] Seonghyeon Ye, Yunhao Ge, Kaiyuan Zheng, Shenyuan Gao,
+Sihyun Yu, George Kurian, Suneel Indupuru, You Liang Tan,
+Chuning Zhu, Jiannan Xiang, et al. World action models are
+zero-shot policies. arXiv preprint arXiv:2602.15922, 2026.
+[50] Hanyang Yu, Haitao Lin, Jingbo Zhang, Wenyao Zhang,
+Chenghao Gu, Heng Li, and Ping Tan. MaskWAM: Unify-
+ing mask prompting and prediction for world-action models.
+arXiv preprint arXiv:2606.13515, 2026.
+[51] Shanglin Yuan, Weiheng Zhao, Xin Shi, Haoyi Jiang, Xianda
+Guo, Liu Liu, Wenyu Liu, Wei Sui, and Xinggang Wang.
+DreamWAM: Beyond RGB future prediction for world action
+models. arXiv preprint arXiv:2608.04996, 2026.
+[52] Tianyuan Yuan, Zibin Dong, Yicheng Liu, and Hang Zhao.
+Fast-wam: Do world action models need test-time future
+imagination? arXiv preprint arXiv:2603.16666, 2026.
+[53] Michał Zawalski, William Chen, Karl Pertsch, Oier Mees,
+Chelsea Finn, and Sergey Levine. Robotic control via embod-
+ied chain-of-thought reasoning. In Proceedings of The 8th
+Conference on Robot Learning, pages 3157–3181. PMLR,
+2025.
+[54] Jianke Zhang, Yanjiang Guo, Yucheng Hu, Xiaoyu Chen,
+Xiang Zhu, and Jianyu Chen. Up-vla: A unified understanding
+and prediction model for embodied agent. arXiv preprint
+arXiv:2501.18867, 2025.
+[55] Yuyang Zhang, Wenyao Zhang, Zekun Qi, He Zhang, Haitao
+Lin, Jingbo Zhang, Yao Mu, Xiaokang Yang, Wenjun Zeng,
+and Xin Jin. ImageWAM: Do world action models really
+need video generation, or just image editing?, 2026.
+[56] Qingqing Zhao, Yao Lu, Moo Jin Kim, Zipeng Fu, Zhuoyang
+Zhang, Yecheng Wu, Zhaoshuo Li, Qianli Ma, Song Han,
+Chelsea Finn, et al. Cot-vla: Visual chain-of-thought reason-
+ing for vision-language-action models. In 2025 IEEE/CVF
+Conference on Computer Vision and Pattern Recognition
+(CVPR), pages 1702–1713. IEEE, 2025.
+[57] Ruijie Zheng, Jing Wang, Scott Reed, Johan Bjorck, Yu Fang,
+Fengyuan Hu, Joel Jang, Kaushil Kundalia, Zongyu Lin, Loic
+Magne, et al. Flare: Robot learning with implicit world
+modeling. arXiv preprint arXiv:2505.15659, 2025.
+[58] Siyuan Zhou, Yilun Du, Jiaben Chen, Yandong Li, Dit-Yan
+Yeung, and Chuang Gan. Robodreamer: Learning composi-
+tional world models for robot imagination. arXiv preprint
+arXiv:2404.12377, 2024.
+[59] Chuning Zhu, Raymond Yu, Siyuan Feng, Benjamin Burch-
+fiel, Paarth Shah, and Abhishek Gupta. Unified World Models:
+Coupling Video and Action Diffusion for Pretraining on Large
+Robotic Datasets. In Proceedings of Robotics: Science and
+Systems, 2025.
+11
+
+
+Supplementary Material
+A. LLM Usage Statement
+We used large language models to help write code, including
+plotting scripts, and to edit the manuscript for grammar and
+clarity. We developed the research ideas and methodology,
+interpreted the experimental results, and reviewed all model-
+assisted code and edits. We take responsibility for the final
+text, figures, code, and claims.
+B. Reason and Act Details
+Next-WAM tracks progress through a task by keeping a
+short description of the robot’s current subtask. Given the
+instruction and the latest observation, the policy decides
+whether to revise this description (Reason) or use it to guide
+the next actions (Act).
+Training. We train jointly on Reason and Act samples
+(Fig. S1a). On Reason samples, the understanding expert
+uses the previous subtask to predict ⟨Reason⟩followed by
+the updated subtask. On Act samples, the annotated cur-
+rent subtask is provided as input. The understanding expert
+predicts ⟨Act⟩, while the generation and action experts con-
+dition on the current subtask to predict the future image and
+action chunk, respectively.
+Inference. On each call, the policy uses the latest observa-
+tion and the stored subtask to select a control token. If it
+selects Reason, it generates a revised description and stores
+it for the next call. If it selects Act, it retains the description
+and predicts an action chunk conditioned on it. In Coke Re-
+stocking (Fig. S1b), the policy updates the subtask to “Pick
+the 4th can of Coke” after picking the third can, then uses
+that description on the next call to reach for the fourth.
+C. Training Details
+We initialize Next-WAM from Lance-3B [20] and add an
+action expert with approximately 382M parameters. The
+expert contains 36 Transformer blocks with hidden and feed-
+forward widths of 512 and 2048, respectively. The VAE
+remains frozen during training. We use eight GPUs with
+DeepSpeed ZeRO-1 and BF16 mixed precision. A per-GPU
+batch size of 8 and two gradient accumulation steps give
+an effective batch size of 128. We optimize with AdamW,
+linearly warm up the learning rate for 500 steps. Table S1
+summarizes the default training configuration.
+LIBERO data. We jointly train on demonstrations from
+the Spatial, Object, Goal, and Long suites for 10 epochs,
+without additional embodied pretraining. Each camera view
+is resized to 224 × 224, and the external and wrist views are
+concatenated horizontally. The default configuration uses the
+current observation to predict 32 seven-dimensional actions
+Table S1. Training hyperparameters.
+Parameter
+Value
+GPUs
+8 NVIDIA H100
+Distributed strategy
+DeepSpeed ZeRO-1
+Mixed precision
+BF16
+Optimizer
+AdamW
+Optimizer betas
+(0.9, 0.95)
+Learning rate
+10−4
+Minimum learning rate
+10−6
+Warmup steps
+500
+Batch size per GPU
+8
+Gradient accumulation steps
+2
+Image / action loss weights
+1.0 / 1.0
+Action flow shift (training / inference)
+5.0 / 5.0
+and the image at offset +32. An eight-dimensional pro-
+prioceptive state provides additional conditioning. Actions
+and states use min–max normalization. We retain training
+windows with padded trajectory endpoints. The image and
+action experts are trained with flow matching, with their loss
+weights both set to 1.0.
+Real-robot data. We combine an egocentric view with two
+wrist views. The egocentric image is resized to 256 × 320,
+while each wrist image is resized to 128 × 160. The wrist
+images are placed side by side below the egocentric image,
+producing a 384×320 input. We train for 50,000 steps using
+AdamW. Text prediction is supervised only for samples with
+output-text annotations. Table S2 summarizes the image
+inputs and training durations for the two settings.
+Table S2. Dataset-specific input processing and training duration.
+Parameter
+LIBERO
+Real-robot tasks
+Camera views
+External + wrist
+Egocentric + two wrists
+View layout
+Horizontal
+Egocentric above wrist pair
+Combined image
+resolution
+224 × 448
+384 × 320
+Training duration
+10 epochs
+50,000 steps
+D. Additional Ablation Studies
+Table S3 reports additional LIBERO ablations using the 0.4B
+action expert. The default policy predicts H = 32 actions
+and executes E = 10 actions before replanning.
+Action horizon and replanning. At H = 32, reducing the
+executed prefix from 10 to 8 or 5 actions lowers average suc-
+cess from 98.40% to 97.85% and 96.20%, respectively. The
+largest decline occurs on Long, from 97.00% to 92.00% with
+E = 5. At H = 16, executing 10 actions also outperforms
+executing 8 (98.20% versus 97.50%).
+12
+
+
+Previous subtask
+“Pick the 3rd can
+of Coke.”
+Understanding
+<REASON>
+“Pick the 4th can
+of Coke.” + EOS
+Annotated subtask
+“Pick the 4th can
+of Coke.”
+Understanding
+Action expert
+<ACT>
+Action chunk
+Generation expert
+Future image
+(a) Training
+Reason sample
+Act sample
+Cached subtask
+“Pick the 3rd can
+of Coke.”
+Understanding
+<REASON>
+“Pick the 4th can
+of Coke.” + EOS
+Updated subtask
+“Pick the 4th can
+of Coke.”
+Understanding
+Action expert
+<ACT>
+Action chunk
+Cache generated text
+(b) Inference
+1 Update subtask
+2 Execute subtask
+Figure S1. Reason and Act during training and inference. (a) On Reason samples, the policy predicts the updated subtask from the
+previous one. On Act samples, it predicts a future image and an action chunk given the annotated subtask. (b) At inference, Reason stores
+the updated subtask for the next Act call, which uses it to predict an action chunk. For clarity, the diagram shows only the subtask input.
+Flow shift. Setting the action flow shift to 1 during training
+and inference reduces average success to 96.95%, a decrease
+of 1.45%. The largest losses occur on Goal and Long, favor-
+ing the default shifted schedule in this comparison.
+Table S3. Additional ablations on LIBERO. H denotes the pre-
+dicted action horizon and E the number of executed actions before
+replanning. Unless specified, each row uses the default settings.
+Configuration
+Spat.
+Obj.
+Goal
+Long
+Avg.
+Default (H = 32, E = 10)
+98.60
+99.80
+98.20
+97.00
+98.40
+H = 32, E = 8
+98.80
+99.80
+98.00
+94.80
+97.85
+H = 32, E = 5
+98.40
+96.80
+97.60
+92.00
+96.20
+H = 16, E = 10
+98.60
+99.80
+98.00
+96.40
+98.20
+H = 16, E = 8
+98.40
+99.40
+98.20
+94.00
+97.50
+Flow shift 1
+98.20
+99.60
+96.40
+93.60
+96.95
+E. Qualitative Results of Future Imagination
+E.1. LIBERO and LIBERO-Plus
+Fig. S2 compares future predictions on LIBERO and
+LIBERO-Plus across the Spatial, Object, Goal, and Long
+suites.
+The LIBERO-Plus examples include changes in
+camera viewpoint, background texture, lighting, and object
+layout, respectively. The predictions illustrate anticipated
+changes in robot pose and wrist-camera viewpoint under
+both settings. The default policy generates actions without
+generating these future images.
+E.2. Real-Robot Tasks
+Fig. S3 shows three live observations from the three-can
+Coke Restocking task. Given each observation and its current
+Table S4. Cumulative inference acceleration on a single NVIDIA
+RTX 4090. Latency is the median over 30 measurements. Speedup
+is relative to the original 20-step baseline.
+Configuration
+Inference
+time (ms)
+Speedup
+Original inference
+1965.98
+1.00×
++ Condition KV caching
+512.28
+3.84×
++ Prefill and action-loop CUDA Graphs
+364.68
+5.39×
++ ViT FlashAttention 2
+296.20
+6.64×
++ Compact KV
+250.44
+7.85×
++ Cached action-layer compilation
+201.64
+9.75×
++ Reduce denoising steps from 20 to 10
+168.29
+11.68×
+picking subtask, Next-WAM accurately predicts the scene
+two seconds ahead.
+F. Inference Acceleration
+Experimental setup. All experiments use a single NVIDIA
+RTX 4090 with BF16 precision and batch size 1. The model
+receives two conditioning frames at 384 × 320 resolution
+and a 20-dimensional robot state, and predicts a 30 × 20
+action sequence.
+Condition caching and graph execution. The conditioning
+branch is independent of the evolving action tokens. We
+therefore cache its layer-wise keys and values during the first
+denoising step and reuse them throughout subsequent steps,
+avoiding repeated evaluation of the 36-layer Lance backbone.
+We separately capture the initial conditioning forward pass
+and the remaining action denoising loop with CUDA Graphs.
+The latter includes action encoding, Transformer computa-
+tion, output projection, and scheduler updates. Input and KV
+buffers are refreshed before graph replay.
+13
+
+
+LIBERO
+LIBERO-Plus
+Task
+Current image
+Predicted image
+Current image
+Predicted image
+Spatial
+Place the bowl
+from the stove onto
+the plate.
+Object
+Place the milk in
+the basket.
+Goal
+Open the middle
+drawer.
+Long
+Put the bowl in the
+bottom drawer and
+close it.
+Figure S2. Future imagination on LIBERO and LIBERO-Plus. Each row shows a task from one of the four suites, with current images
+and predicted images on LIBERO (left) and LIBERO-Plus (right).
+Current image
+Predicted image
+Current image
+Predicted image
+Current image
+Predicted image
+Figure S3. Future predictions for restocking the tray to three cans. Each pair shows the current observation (left) and the predicted view
+two seconds later (right). From left to right, the subtasks are to pick the third, second, and third can, respectively. Each image shows the
+egocentric view above the two wrist views.
+Attention optimization and compilation. We replace ViT
+attention with FlashAttention 2 while retaining SDPA for
+action attention. We further remove conditioning KV entries
+that are inaccessible to action queries. Since these queries
+share the same conditioning visibility and use full action
+self-attention, the compact representation eliminates the ex-
+plicit attention mask. Finally, we compile the cached action
+layers using torch.compile with mode="default",
+fullgraph=True, and dynamic=False, completing
+compilation warm-up before graph capture.
+Results. Table S4 summarizes successive experiments under
+the same hardware and input specifications. The combined
+execution optimizations reduce 20-step inference latency
+from 1965.98 ms to 201.64 ms. Reducing the denoising
+schedule to 10 steps further lowers latency to 168.29 ms,
+yielding an overall 11.68× speedup.
+14
