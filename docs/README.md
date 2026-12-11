@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-10</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-11</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 20 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 19 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>8</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-10 19:10:21 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-11 19:08:45 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日完成 20 篇论文筛选，其中精读 8 篇、速读 12 篇，重点聚焦视觉-语言-动作模型。最值得看的是《Gaia-VLA》提出的几何空间自适应 VLA 模型，以及《Price, Don&#x27;t Erase》提出的逐 token 归一化振幅预算方案，两篇均为 9.0 分。普通读者可优先从精读这两篇入手，再结合《Learning Task Completion》等 8 分速读论文，了解 VLA 统一训练和视角无关策略。</p>
+<p>今日精选19篇论文，其中7篇精读、12篇速读，重点聚焦LLM循环精炼与机器人多模态智能体。最值得看的是LoopBit的低比特循环LLM（9.0分）与Unified-RUA将多模态推理和连续轨迹生成统一到机器人智能体（9.0分）；速读里SpecMotion、SHARP、Sight-RLT三篇8.0分论文则围绕机器人运动控制与视觉-语言-动作模型展开。普通读者可先读两篇精读文章了解核心思路，再按兴趣跟进机器人控制方向的速读文章。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -78,12 +78,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">8 篇</strong>
+    <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Gaia-VLA: A Geometric Spatial-Adaptive Vision-Language-Action Model">Gaia-VLA: A Geometric Spatial-Adaptive Vision-Language-Action Model</span></li><li><span class="dpr-home-dashboard-paper-title" title="Price, Don&#x27;t Erase: An Amplitude Budget That Generalizes Per-Token Normalization">Price, Don&#x27;t Erase: An Amplitude Budget That Generalizes Per-Token Normalization</span></li><li><span class="dpr-home-dashboard-paper-title" title="ViewLA: Recovering Frozen VLA Performance through Active Camera Control">ViewLA: Recovering Frozen VLA Performance through Active Camera Control</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="LoopBit: Low-Bit Looped LLMs Whose Loops Learn to Refine">LoopBit: Low-Bit Looped LLMs Whose Loops Learn to Refine</span></li><li><span class="dpr-home-dashboard-paper-title" title="Unified-RUA: Unifying Multimodal Reasoning and Continuous Trajectory Generation in a Robot-Use Agent">Unified-RUA: Unifying Multimodal Reasoning and Continuous Trajectory Generation in a Robot-Use Agent</span></li><li><span class="dpr-home-dashboard-paper-title" title="GeoRefiner: Geometry-Conditioned Plug-and-Play Action Refinement for Vision-Language-Action Models">GeoRefiner: Geometry-Conditioned Plug-and-Play Action Refinement for Vision-Language-Action Models</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>7</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>4</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>3</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,9 +94,9 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Learning Task Completion: Unified Training for VLA and Egocentric Video">Learning Task Completion: Unified Training for VLA and Egocentric Video</span></li><li><span class="dpr-home-dashboard-paper-title" title="The Camera Changes the Image, Not the Physics: Learning Robot Policies from View-Independent Consequences">The Camera Changes the Image, Not the Physics: Learning Robot Policies from View-Independent Consequences</span></li><li><span class="dpr-home-dashboard-paper-title" title="Next-WAM: Any-to-any World Action Model for Robotic Manipulation">Next-WAM: Any-to-any World Action Model for Robotic Manipulation</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="SpecMotion: Toward Open-Ended Robot Motion Control">SpecMotion: Toward Open-Ended Robot Motion Control</span></li><li><span class="dpr-home-dashboard-paper-title" title="SHARP: Surgical Hybrid Asymmetric Residual Policy with Visuomotor Reinforcement Learning">SHARP: Surgical Hybrid Asymmetric Residual Policy with Visuomotor Reinforcement Learning</span></li><li><span class="dpr-home-dashboard-paper-title" title="Sight-RLT: Control-Oriented RL Tokens from Vision-Language-Action Models">Sight-RLT: Control-Oriented RL Tokens from Vision-Language-Action Models</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>12</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>11</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>1</strong></span></div>
 </section>
 </div>
 

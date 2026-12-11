@@ -1,0 +1,2158 @@
+Preprint
+SUBITKV: SUB-BIT KV CACHE COMPRESSION FOR
+AUTOREGRESSIVE VIDEO GENERATION
+Bowen Lin1, Zhenghui Guo1, Fanjiang Ye2,
+Boyuan Zhang3, Sheng Di4, Chengming Zhang1
+1University of Houston
+2Rice University
+3University of Kentucky
+4Argonne National Laboratory
+ABSTRACT
+Autoregressive video generation relies on a growing key–value (KV) cache to
+retain information from previous frames, which raises a memory challenge as video
+length increases. However, retaining the full KV cache at high precision becomes
+impractical under limited GPU memory. Discarding past states or reducing their
+precision saves memory but can compromise consistency in appearance, structure,
+and motion over time. To address this challenge, we introduce SuBitKV, a training-
+free KV cache compression framework that supports storage below one bit per
+original KV element. Its key idea is to preserve a low-memory approximation of the
+retained KV cache as a persistent base, then allocate additional bits across the KV
+cache within the memory budget to improve reconstruction fidelity. We construct
+this persistent base using residual vector quantization, which jointly represents the
+elements of each key or value vector with a small set of compact indices rather
+than storing each element separately. As the cache grows, SuBitKV reduces these
+extra bits to stay within budget while retaining the persistent base. Experiments on
+three video-generation and world-model backbones show a strong memory–quality
+trade-off. On WorldPlay AR-distilled Wan2.2-5B, SuBitKV achieves 21.42×
+compression with near-BF16 VBench scores and reaches 30.09× under tighter
+memory budgets.
+Code: https://github.com/linbowen0719-beep/SuBitKV.
+1
+INTRODUCTION
+3
+5
+10
+20
+30
+KV compression (×) ↑
+0.2
+0.3
+0.4
+0.5
+0.6
+LPIPS ↓
+4
+2
+1
+0.5
+0.2
+0
+SuBitKV
+QuantVideo
+KIVI
+TurboQuant
+<1 bit /
+element
+Figure 1: Wan2.2 quality–compression
+trade-off. LPIPS is measured against BF16;
+labels give SuBitKV’s refinement budget Q.
+Shading indicates sub-bit storage.
+Recent autoregressive video generators and interac-
+tive world models increasingly target long, continuous
+visual sequences (Team Wan et al., 2025; Sun et al.,
+2025; Huang et al., 2025). Maintaining coherence
+requires access to prior states that preserve subjects,
+scene structure, and motion. These states are stored in
+the transformer key–value (KV) cache, which serves
+as visual working memory during generation. As reso-
+lution and video length increase, the cache can become
+a dominant memory cost. Discarding cached states
+removes their availability to later attention; KV-cache
+quantization instead uses fewer bits per value while
+retaining the history.
+Existing quantization methods such as KIVI and
+QuantVideo reduce KV-cache storage to 2 bits per
+element (Liu et al., 2024; Xi et al., 2026), substantially
+lowering the cost of retaining history. However, their
+representations still assign a separate fixed-width code
+to each cached value. Under a tighter cache budget,
+this representation reaches a hard limit: once fewer
+1
+arXiv:2612.15740v1  [cs.CV]  9 Dec 2026
+
+
+Preprint
+Figure 2: Delayed post-boundary discontinuity on Wan2.2. QuantVideo INT2 (4.77×) versus
+SuBitKV at Q = 0.2 (21.42×). TWE denotes temporal warping error, which is motion-aligned
+frame error after optical-flow alignment (lower is better); error-map multipliers are relative to BF16.
+Dashed lines mark chunk boundaries.
+than one bit is available per original KV element on
+average, even a one-bit code per value exceeds the budget. This makes sub-bit KV-cache compression
+a distinct representation challenge: how can the full KV cache remain represented when fewer than
+one bit is available per original element?
+Therefore, we propose SuBitKV, a KV-cache compression framework for autoregressive video
+generation that compresses KV cache below one bit per element while preserving the full visual history.
+To achieve sub-bit storage, SuBitKV constructs a compact persistent base by jointly representing the
+elements of each key or value vector with shared codebook indices. We implement this base using
+residual vector quantization (RVQ), preserving an approximation of the full KV history. SuBitKV
+uses the remaining capacity within a fixed memory budget to store truncatable residual refinements,
+improving KV fidelity without increasing peak memory usage. It dynamically allocates refinement
+bits across chunks, retaining higher precision early in generation and progressively reducing it as the
+cache grows, without re-encoding. Even when a chunk’s residual refinement is removed entirely, its
+persistent base remains available to attention.
+We evaluate SuBitKV on three backbones: Wan2.2-5B (WorldPlay AR-distilled; hereafter Wan2.2),
+Self-Forcing-Wan-1.3B, and HY-WorldPlay 8B. On Wan2.2, SuBitKV offers a strong memory–quality
+trade-off (Fig. 1), achieving 21.42× KV-cache compression with near-BF16 VBench performance
+and reaching 30.09× under tighter memory budgets, while incurring less than 3.4% end-to-end
+latency overhead. The example in Fig. 2 shows less delayed post-boundary discontinuity for SuBitKV
+at 21.42× compression than QuantVideo INT2 at 4.77×. Beyond reducing cache storage, these
+savings enable HY-WorldPlay 8B to generate 189-frame videos on a single 24GB RTX 4090 with
+negligible quality degradation. SuBitKV lowers the memory barrier to long autoregressive video
+generation while preserving access to the full visual history.
+2
+BACKGROUND AND MOTIVATION
+KV-cache compression.
+Autoregressive video generators and world models use the KV cache to
+condition new frames on earlier content (Huang et al., 2025; Yang et al., 2026; Zhu et al., 2025).
+Rolling windows and selective caching control memory by restricting the history available to attention
+(Ma et al., 2026; Ji et al., 2026). WorldPlay reconstructs historical context to support geometric
+consistency (Sun et al., 2025). Another line of work compresses the retained KV cache. KIVI adapts
+quantization to key–value statistics (Liu et al., 2024), while TurboQuant combines random rotations
+with quantization (Zandieh et al., 2025). For video generation, QuantVideo uses chunk-specific
+centroids and residual refinement (Xi et al., 2026). These methods have advanced low-bit KV-cache
+compression. Our focus is on reducing storage further, to less than one bit per element on average
+while retaining the full KV history. This goal requires preserving temporal continuity alongside
+individual-frame quality. In our Wan2.2 comparison, for example, the QuantVideo INT2 output in
+Fig. 2 shows an appearance jump between the first two frames after a chunk boundary despite visually
+plausible individual frames. We therefore examine whether recurring structure in the KV cache
+can support a more compact representation while preserving the information needed for continuous
+generation.
+2
+
+
+Preprint
+Cosine similarity
+Within­cluster similarity > cross­cluster similarity
+C1
+C1
+C2
+C2
+C3
+C3
+C4
+C4
+C5
+C5
+C6
+C6
+C7
+C7
+C8
+C8
+C9
+C9
+C10
+C10
+C11
+C11
+C12
+C12
+K vectors ordered by cluster
+­0.6
+0.0
+0.5
+1.0
+10−3
+10−2
+10−1
+10−3
+10−2
+10−1
+Calibration dictionary error
+Video-specific dictionary error
+(a) Similarity among key vectors
+(b) Shared vs. video­specific
+Figure 3: Key similarity and dictionary reuse. (a) Pairwise cosine similarity of key vectors ordered
+by k-means clusters, labeled C1–C12. (b) Reconstruction error on the same video using shared
+calibration and video-specific dictionaries; the dashed diagonal marks equal error.
+Shared vector structure.
+Vector quantization jointly represents the elements of a KV vector
+using compact codebook indices (Kumar, 2024). This approach can reduce storage per element,
+but its accuracy depends on whether a small dictionary captures the vectors encountered during
+generation. Figure 3(a) shows stronger within-cluster directional similarity, suggesting recurring
+patterns that compact codebook indices can represent. Panel (b) tests reuse: a calibration dictionary
+gives reconstruction error comparable to a video-specific dictionary on the same video. This motivates
+dictionaries shared across videos, but separate for each layer, attention head, and tensor type. The
+remaining reconstruction error motivates allocating additional precision within the memory budget.
+Progressive precision.
+Progressive quantization improves memory utilization by adapting precision
+as the KV cache grows. PM-KVQ progressively lowers KV bit-widths and assigns higher precision
+to more sensitive transformer blocks (Liu et al., 2025), allowing the smaller cache early in generation
+to use otherwise idle memory. Its precision schedule operates on per-element codes with bit-widths
+from 16 down to 2. Embedded image coding and nested quantization encode information at multiple
+precision levels, allowing refinement bits to be discarded to reduce storage (Said and Pearlman, 1996;
+Skodras et al., 2001; Nair et al., 2025). In SuBitKV, refinement bits encode the residual relative
+to a persistent sub-bit base, which remains available to attention when residual precision reaches
+zero. This lets us use spare memory to improve reconstruction accuracy and later reclaim it without
+removing historical KV vectors.
+3
+METHOD
+Based on the insights in Section 2, we introduce SuBitKV, a sub-bit KV-cache compression framework
+for autoregressive video generation. Figure 4 illustrates the dataflow of SuBitKV. For each cached key
+or value vector x, let s denote its persistent base: a fixed approximation of x with the same dimension.
+Stage 1 constructs s by summing entries selected from offline-shared codebooks {Cl} and stores their
+indices z, rather than an additional dense copy of s. Stage 2 encodes the remaining residual r = x−s
+as a truncatable refinement. At chunk-admission step t, the precision scheduler assigns each cached
+chunk i ≤t a nominal residual precision bi(t) based on sensitivity and age, subject to the memory
+budget. This precision controls both K and V refinements. As new chunks enter the cache, earlier
+refinements are truncated as needed without re-encoding, while the stored indices and corresponding
+bases remain unchanged. When attention reads the cache, codebook lookup and summation recover
+s, and the decoded residual refinement is added to reconstruct x approximately.
+3.1
+DEPTH-ADAPTIVE PERSISTENT BASE
+To store the full KV history at a sub-bit rate, we cannot assign quantization bits to each KV element
+independently: even one bit per element already exceeds the target rate. Figure 3 shows that KV
+vectors share similar patterns and that dictionaries learned from calibration videos can be reused
+across videos. This motivates us to represent each complete KV vector jointly using indices into
+3
+
+
+Preprint
+Codebook C1
+z1 = 2
+C2
+z2 = 6
+CL*
+zL* = 1
+Stored indices z
+Stage 1: Persistent base
+Stage 2: Truncatable residual refinement
+x
+Residual r = x − s
+K residual
+V residual
+Frame-mean
+centering
+Hadamard
+mixing
+Qb
+Qb
+Precision scheduler
+Sensitivity · age · budget
+b = bi(t)
+Persistent base
+Retained detail
+Discarded
+compressed representation
+Persistent base:  s = ∑ Cl[zl]
+l
+Figure 4: SuBitKV overview. Stage 1 stores indices z into shared codebooks whose selected
+entries sum to the persistent base s. Stage 2 encodes r = x −s as truncatable refinements, with
+key-only conditioning. Dashed arrows indicate the scheduler-assigned precision b = bi(t) for both
+quantization paths. The brace groups the persistent base and retained refinement into the compressed
+representation, excluding discarded bits. Attention reconstructs ˆxb = s + Qb(r), where Qb decodes
+the retained refinement and Q0 = 0.
+shared dictionaries, spreading the index cost across all its elements. However, adding more stages
+improves reconstruction but also increases the indices that must be stored throughout generation. We
+thus propose a depth-adaptive persistent base that keeps adding stages only when they provide
+enough reconstruction gain.
+We jointly encode each key or value across its full channel dimension within an attention head,
+without channel partitioning. Each dictionary entry, called a prototype, has the same dimension as
+the vector; selected prototypes are summed to approximate it, spreading their index cost across its
+elements. We learn the dictionaries offline from complete calibration vectors sampled separately for
+each layer, attention head, and tensor type. The first dictionary is formed by k-means centers, and
+subsequent dictionaries are learned from residuals left by preceding stages. The video generation
+model remains unchanged, and the dictionaries are fixed and reused across videos.
+During generation, we construct the persistent base using residual vector quantization (RVQ) with the
+frozen dictionaries (Kumar, 2024). For a KV vector x, let r(l−1) denote the remaining error before
+stage l, starting with r(0) = x. The stage selects a prototype from dictionary Cl = {c(l)
+k }K
+k=1:
+zl = arg
+min
+k∈{1,...,K} ∥r(l−1) −c(l)
+k ∥2
+2,
+r(l) = r(l−1) −c(l)
+zl .
+(1)
+After the selected number of stages L⋆, the stored indices reconstruct the persistent base as s =
+∑︁L⋆
+l=1 c(l)
+zl . Subsequent attention reads reuse these indices without repeating the prototype selection.
+To select the retained depth, we measure each stage’s reduction in residual MSE as a fraction of the
+previous stage’s MSE. Each stage adds a nominal index rate of Rs = log2 K/d bits per element,
+where d is the full per-head vector dimension. Using the Gaussian rate–distortion relation as a
+reference, we set the stopping threshold to
+τ = 1 −λ2−2Rs,
+(2)
+where λ scales the Gaussian remaining-distortion reference 2−2Rs. We stop when the relative MSE
+reduction falls below τ for two consecutive stages, subject to preset minimum and maximum stage
+counts. For each new chunk, we choose the depth for keys and values separately in each layer. The
+selected depth and indices then remain fixed, so later precision changes modify only the residual
+refinement while retaining the same persistent base.
+3.2
+KV-AWARE TRUNCATABLE REFINEMENT
+Building on the compact persistent base in Section 3.1, we use the remaining memory budget to
+improve KV reconstruction by retaining residual detail. As new chunks enter the cache, more of
+the budget is needed for their bases, leaving less room for these residuals. This requires the stored
+4
+
+
+Preprint
+residual representation itself to support precision reduction: independently quantized bit-widths
+would otherwise require historical residuals to be re-encoded. We therefore propose KV-aware
+truncatable refinement, which reconstructs lower precision directly from shorter prefixes of the
+stored codes:
+ˆxb =
+s
+⏞⏟⏟⏞
+persistent base
++
+Qb(x −s)
+⏞
+⏟⏟
+⏞
+truncatable refinement
+.
+(3)
+Here, x is the original KV vector, s its persistent base defined in Section 3.1, and ˆxb its reconstruction
+at nominal residual precision b. The decoder Qb uses QK
+b for keys and QV
+b for values, with Q0 = 0
+for base-only reconstruction.
+To recover lower precision directly from stored data, each retained prefix identifies a coarser interval
+of the original quantization grid. For each complete residual vector, we store a positive scale a. Let
+b0 denote the initial code bit-width. For a value residual element r, the initial code is c = q −qmin,
+where q is obtained by rounding and clipping r/a to 2b0 consecutive integer levels starting at qmin.
+Thus, c ∈{0, . . . , 2b0 −1}. Retaining the first b most significant bits gives pb = ⌊c/sb⌋, where
+sb = 2b0−b. This prefix identifies sb adjacent grid levels, whose midpoint gives the reconstruction:
+QV
+b (r) = a
+(︃
+qmin + sbpb + sb −1
+2
+)︃
+,
+1 ≤b ≤b0.
+(4)
+Lower-precision reconstructions therefore reuse the same stored code and scale, without a new
+quantization pass.
+0
+8
+16
+23
+0
+10
+20
+29
+Layer
+0
+8
+16
+23
+0.01
+0.1
+1
+10
+CV
+Head
+(a) Key residual
+(b) Value residual
+Figure 5: Base-residual energy variation.
+Each cell shows the channel-energy CV
+(standard deviation / mean) for one layer and
+head. Darker colors indicate greater uneven-
+ness on a shared logarithmic scale.
+Truncatability alone does not address the different
+residual statistics of K and V. Figure 5 shows that
+key residuals generally have more uneven channel
+energy than value residuals. With one scale per vector,
+channels with different energy levels share the same
+quantization step. We therefore condition keys before
+applying the prefix quantizer: we subtract the spatial
+mean within each latent frame and apply a signed
+Hadamard transform over the full per-head channel
+dimension to spread the remaining energy more evenly
+(Ashkboos et al., 2024). Value residuals use the prefix
+quantizer directly.
+For a fixed layer and attention head, let rK,j be the
+base residual of spatial token j in latent frame f, ˜︁µf
+the stored per-channel mean over that frame’s spa-
+tial tokens, and R the orthogonal signed Hadamard
+transform. The transformed residual yK,j and its re-
+construction are
+yK,j = R(rK,j −˜︁µf),
+QK
+b (rK,j) = ˜︁µf + R⊤QV
+b (yK,j) ,
+1 ≤b ≤b0.
+(5)
+Here, QV
+b acts elementwise using the transformed key vector’s own scale, grid parameters, and code
+prefixes; the superscript V identifies the shared quantizer, not its input type. The transpose R⊤
+reverses the transform, and adding ˜︁µf restores the mean.
+The scale and, for K, the frame mean remain fixed across positive-precision prefixes. Reducing b
+therefore reuses the stored representation without refitting these fields or recomputing the persistent
+base. At b = 0, we set QK
+0 = QV
+0 = 0 and remove all residual codes, scales, and K means. Refine-
+ment storage can thus be reclaimed completely while the historical KV state remains represented by
+its unchanged persistent base.
+3.3
+TIME-ADAPTIVE REFINEMENT ALLOCATION
+Early in generation, a small cache leaves room for finer refinements. As new chunks arrive, their
+persistent bases take up more capacity. SuBitKV uses an offline schedule to reduce refinement
+precision over time, preserving every historical base. Online generation follows this schedule through
+prefix truncation.
+5
+
+
+Preprint
+For a horizon of N equally sized chunks, the refinement allowance Q sets the resident-cache budget:
+Bcache = N
+(︃
+Mbase + Q
+16MBF 16
+)︃
++ Mcodebook.
+(6)
+Here, Mbase and MBF 16 are the per-chunk base and BF16 storage costs; shared codebooks are
+counted once. With workspace reservation W, the execution budget is B = Bcache+W. At admission
+t, F(t) reserves the resident bases, shared storage, and workspace, leaving C(t) = B −F(t) for
+refinements.
+Offline replay estimates chunk importance wi(t) and distortion D(b) at each supported precision
+b ∈S = {16, 8, 4, 3, 2, 1, 0}. The cost Mi(b) includes refinement codes and metadata; Mi(0) = 0
+leaves the base only, and Mi(16) counts BF16 KV. Algorithm 1 uses dynamic programming to
+allocate the available capacity according to these calibrated profiles. Existing chunks can retain or
+lower their precision; each incoming chunk can start at any supported precision.
+Algorithm 1 Offline scheduling and online cache updates
+Inputs: horizon N, budget B, precisions S, importance wi(t), distortion D(b), reserved costs F(t),
+refinement costs Mi(b).
+Offline schedule construction
+1
+for t = 1, . . . , N do
+2
+C ←B −F(t)
+3
+Ai ←{b ∈S : b ≤bi(t −1)} for i < t
+4
+At ←S
+5
+b(t) ←DPAllocate(C, {Ai}, {wi(t)}, D, {Mi})
+6
+if no feasible allocation exists: reject budget and stop
+7
+Store b(t)
+Online generation
+8
+for each admission t ≤N do
+9
+Read the stored allocation b(t)
+10
+Truncate existing refinements to their target precisions
+11
+Construct the incoming RVQ base and selected refinement once
+12
+Install the incoming representation; retain every historical base
+13
+Decode retained representations using reserved workspace
+14
+Check actual cache and workspace usage against B
+DPAllocate minimizes calibrated attention-weighted distortion within the remaining capacity (Ap-
+pendix A.1.1). The schedule is computed once for each backbone, horizon, and budget, then reused
+across prompts. A shorter generation uses its first T ≤N rows. Figure 8 illustrates the resulting
+precision and storage trajectories.
+4
+EXPERIMENTS
+4.1
+EXPERIMENTAL SETUP
+Models and generation settings. We evaluate Wan2.2-5B (WorldPlay AR-distilled) (Team Wan et al.,
+2025; Sun et al., 2025), HY-WorldPlay 8B (Sun et al., 2025), and Self-Forcing-Wan-1.3B (Huang
+et al., 2025). Wan2.2 and Self-Forcing use causal attention across chunks with persistent historical
+KV; SuBitKV calibrates the codec offline without generator fine-tuning. Wan2.2 uses the WorldPlay
+four-step distilled sampler with guidance scale 1; Self-Forcing uses the four-step DMD sampler with
+EMA weights. Appendix A.2 details checkpoints, generation layouts, conditioning, and measurement
+scopes.
+Evaluation data. We use MovieGenVideoBench (Polyak et al., 2024). Calibration uses 20 prompts
+unless otherwise stated; Figure 10 reports calibration-size sensitivity. Excluding the 20 calibration
+prompts and 10 prompts reserved for earlier experiments from the 1003-prompt benchmark leaves a
+973-sample held-out split shared by all three models. For HY-WorldPlay, each text prompt is paired
+with the first frame of the corresponding MovieGen video as its image condition.
+Metrics. PSNR, SSIM (Wang et al., 2004), and LPIPS (Zhang et al., 2018) compare against same-
+seed BF16 generations, excluding uncompressed prefixes. VBench (Huang et al., 2024) scores (0–1
+scale) cover subject consistency, background consistency, imaging quality, and aesthetic quality.
+6
+
+
+Preprint
+Table 1: KV-cache compression on Wan2.2 and HY-WorldPlay. TWE evaluates the first adjacent-
+frame pair inside the next chunk, i.e. (e + 1, e + 2), excluding the first chunk; lower is better.
+Configurations denote nominal quantization settings for baselines and the residual-budget parameter
+Q for SuBitKV. Compression ratios include shared codebooks, metadata, and cache-related workspace.
+Change is the percentage change in TWE from BF16; negative values indicate lower error. Dashes in
+BF16 reconstruction columns omit self-comparisons because BF16 is the reference.
+Reconstruction
+VBench
+Temporal
+Method
+Config.
+Comp. ↑
+PSNR ↑
+SSIM ↑
+LPIPS ↓
+Subj. ↑
+Bkg. ↑
+Img. ↑
+Aes. ↑
+TWE ↓
+Change ↓
+Wan2.2-5B
+BF16
+BF16
+1.00×
+–
+–
+–
+.866
+.897
+.757
+.562
+0.0200
+0.0%
+QuantVideo
+INT4
+2.99×
+19.59
+.684
+.263
+.867
+.897
+.758
+.562
+0.0201
++0.4%
+KIVI
+INT4
+3.20×
+19.73
+.689
+.261
+.867
+.897
+.757
+.562
+0.0201
++0.4%
+TurboQuant
+K4/V4
+3.82×
+15.92
+.538
+.369
+.868
+.898
+.756
+.565
+0.0210
++4.9%
+SuBitKV
+Q = 4
+3.48×
+27.60
+.851
+.152
+.866
+.897
+.757
+.562
+0.0200
++0.1%
+SuBitKV
+Q = 2
+6.14×
+24.09
+.793
+.191
+.866
+.897
+.757
+.562
+0.0202
++1.0%
+SuBitKV
+Q = 1
+9.98×
+20.82
+.703
+.253
+.865
+.896
+.756
+.562
+0.0212
++5.8%
+QuantVideo
+INT2
+4.77×
+13.94
+.435
+.473
+.853
+.888
+.738
+.562
+0.0250
++24.9%
+KIVI
+INT2
+5.33×
+15.24
+.517
+.388
+.867
+.897
+.752
+.560
+0.0218
++8.9%
+TurboQuant
+K2/V2
+7.31×
+12.88
+.354
+.589
+.798
+.863
+.642
+.494
+0.0284
++41.7%
+SuBitKV
+Q = 0.5
+14.98×
+20.19
+.673
+.276
+.864
+.895
+.754
+.563
+0.0223
++11.3%
+SuBitKV
+Q = 0.2
+21.42×
+18.32
+.610
+.327
+.859
+.892
+.752
+.563
+0.0231
++15.4%
+SuBitKV
+Q = 0
+30.09×
+16.30
+.513
+.416
+.841
+.883
+.754
+.556
+0.0280
++40.1%
+HY-WorldPlay 8B
+BF16
+BF16
+1.00×
+–
+–
+–
+.852
+.918
+.594
+.526
+0.0109
+0.0%
+QuantVideo
+INT4
+3.30×
+26.53
+.823
+.201
+.852
+.918
+.592
+.524
+0.0110
++0.5%
+KIVI
+INT4
+3.19×
+26.58
+.824
+.201
+.852
+.919
+.594
+.525
+0.0109
+−0.4%
+TurboQuant
+K4/V4
+3.82×
+22.49
+.724
+.269
+.852
+.918
+.594
+.524
+0.0117
++7.0%
+SuBitKV
+Q = 4
+3.41×
+40.16
+.907
+.132
+.852
+.918
+.594
+.525
+0.0109
+−0.2%
+SuBitKV
+Q = 2
+5.94×
+31.07
+.876
+.161
+.852
+.918
+.593
+.525
+0.0110
++0.8%
+SuBitKV
+Q = 1
+9.45×
+26.31
+.799
+.220
+.847
+.916
+.587
+.522
+0.0113
++3.2%
+QuantVideo
+INT2
+5.61×
+18.87
+.574
+.408
+.822
+.901
+.567
+.493
+0.0205
++88.0%
+KIVI
+INT2
+5.32×
+20.13
+.650
+.341
+.849
+.915
+.576
+.509
+0.0119
++8.9%
+TurboQuant
+K2/V2
+7.31×
+16.45
+.485
+.498
+.788
+.888
+.498
+.440
+0.0258
++136.3%
+SuBitKV
+Q = 0.5
+13.33×
+25.11
+.759
+.252
+.841
+.913
+.585
+.519
+0.0134
++22.7%
+SuBitKV
+Q = 0.2
+18.20×
+22.93
+.698
+.305
+.832
+.908
+.582
+.516
+0.0155
++42.1%
+SuBitKV
+Q = 0
+24.02×
+21.43
+.655
+.341
+.827
+.906
+.580
+.520
+0.0185
++69.4%
+Delayed post-boundary discontinuity. Following motion-warped temporal evaluation (Lai et al.,
+2018), we use Temporal Warping Error (TWE) to measure the second-frame appearance jump after
+each chunk boundary. We evaluate the fixed (ek +1, ek +2) transition without window maximization,
+excluding the first chunk, and average results over the held-out videos per setting. The tables also
+report percentage change from BF16; Appendix A.3 gives the full protocol.
+Baselines. QuantVideo (Xi et al., 2026), TurboQuant (Zandieh et al., 2025), and KIVI (Liu et al.,
+2024) adapters share a common retention policy, prompts, seeds, and generation settings; each admit-
+ted history chunk is quantized once. Table 6 summarizes the common evaluation protocol. Throughout
+the evaluation, cache accounting covers dynamic KV, shared codebooks, scales, predictors, cache
+metadata, and peak cache-related quantization/dequantization workspace (Appendix A.2).
+Implementation. Compression precedes positional encoding. We use layer–head-specific 64-entry
+INT4 RVQ codebooks over the full per-head vector, with adaptive depth from 4–16 stages using
+Eq. (2). Q denotes the residual-bit allowance rather than the effective cache-memory rate. Layer–head
+precision routing is determined offline from calibration statistics. Appendix A.1 and Appendix A.2
+give the codec, calibration, schedule-reuse, and hardware details.
+4.2
+MAIN RESULTS
+Sub-bit storage with improved reference fidelity. On Wan2.2, Q=0.2 reaches 21.42× compression,
+or 0.747 effective bits per KV element (beff = 16/R). Compared with KIVI INT2, it uses a 4.02×
+smaller cache and reduces LPIPS from 0.388 to 0.327 (15.7%). VBench remains close to BF16 on
+Wan2.2 and HY-WorldPlay (Table 1). At Q=0.5 on Wan2.2, SuBitKV reaches 14.98× compression
+with 0.276 LPIPS, versus 4.77× and 0.473 for QuantVideo INT2: a 3.14× smaller cache with 41.6%
+7
+
+
+Preprint
+0
+0.25
+0.5
+0.75
+1
+0
+25
+50
+75
+100
+63%
+77%
+87%
+Normalized attention KL ↓
+Memory share (%)
+1
+2
+3
+4
+4.37×
+lower
+4.37×
+lower
+3.58×
+lower
+4.36×
+lower
+3.69×
+lower
+4.04×
+lower
+3.73×
+lower
+4.03×
+lower
+Residual
+Indices
+Codebook
+Scale
+Meta
+(b) Attention preservation
+(c) Memory composition
+14.96× comp.
+14.98× comp.
+0
+0.25
+0.5
+0.75
+1
+Relative to Direct Q 1bit
+K MSE ↓V MSE ↓LPIPS ↓
+1.69×
+lower
+2.27×
+lower
+19.7%
+lower
+(a) Local error and video LPIPS
+w/o base Q=1
+w base Q=0.5
+LPIPS 0.344 → 0.276
+Refinement budget Q
+refinement
++base
++adaptive routing
+Q=1
+Q=2
+Q=4
+Figure 6: Representation quality and storage. (a) K/V MSE and video LPIPS with (Q = 0.5) and
+without (Q = 1) the persistent base, normalized to the latter. LPIPS uses default temporal scheduling.
+(b) Attention KL relative to BF16, normalized to refinement-only at each Q. Refinement denotes
+direct quantization; +base adds the persistent base; +adaptive routing adds fixed, offline-calibrated
+layer–head precision allocation. (c) Memory composition at Q = 1, 2, 4.
+lower LPIPS. Even at Q=0, Wan2.2 reaches 30.09× compression with 0.416 LPIPS, still 12.1% lower
+than QuantVideo INT2.
+Higher fidelity across backbones. On Wan2.2, Q=2 gives 6.14× compression with 0.191 LPIPS,
+using a 1.92× smaller cache than KIVI INT4 while lowering LPIPS by 26.8%. On HY-WorldPlay,
+Q=2 yields 31.07 dB/0.161 at 5.94× compression, versus approximately 26.5 dB/0.201 for 4-bit
+QuantVideo and KIVI at about 3.2×. Self-Forcing shows the same trend (Appendix A.4).
+Delayed post-boundary discontinuity.
+At Q=1, SuBitKV lowers next-pair TWE relative to
+QuantVideo INT2 by 15.3% on Wan2.2 and 45.1% on HY-WorldPlay. Self-Forcing shows the
+same trend, with slightly lower TWE than KIVI INT2; at Q=0, SuBitKV has higher TWE than
+QuantVideo INT2 on Wan2.2 and Self-Forcing, but lower TWE on HY-WorldPlay (Appendix A.4).
+Cross-metric trade-offs. At Q=0.2 on HY-WorldPlay, SuBitKV uses 3.42× smaller cache footprints
+than KIVI INT2 and improves LPIPS from 0.341 to 0.305, while subject consistency decreases from
+0.849 to 0.832 and next-pair TWE increases by 30.5% (0.011899 to 0.015526).
+4.3
+REPRESENTATION ABLATIONS
+Persistent base. At nearly matched storage, Figure 6(a) shows that adding the persistent base lowers
+LPIPS from 0.344 to 0.276 (19.7%) and reduces K/V reconstruction MSE by 1.69×/2.27× relative to
+refinement-only quantization (14.98× versus 14.96× compression). These gains at comparable cache
+sizes indicate that the joint base–refinement representation uses the available bits more effectively
+than refinement alone.
+Hadamard conditioning for keys. Table 2 eval-
+uates Hadamard mixing on the base residual. For
+K residuals, the transform reduces the channel-
+energy coefficient of variation by 89.2% and kur-
+tosis by 88.9%; logit and attention-output MSE
+decrease by 70.0% and 94.5%. V residuals are al-
+ready more isotropic, supporting the lighter direct
+path for V.
+Table 2: Effect of Hadamard mixing.
+Metric
+w/o H.
+w H.
+∆
+K energy CV
+.2551
+.0276
+−89.2%
+K kurtosis
+9.274
+1.030
+−88.9%
+V energy CV
+.0156
+.0143
+−8.1%
+Logit MSE
+1.50×10−2
+4.50×10−3
+−70.0%
+Output MSE
+1.39×10−4
+7.61×10−6
+−94.5%
+Attention preservation and sensitivity allocation. The persistent base lowers attention KL by
+3.58–4.37× relative to direct quantization (Figure 6(b)). At 2 bits, layer–head routing further reduces
+KL by approximately 17.9% relative to the same base–refinement representation without routing ,
+reaching a 4.36× total reduction. This diagnostic fixes average residual precision, with additional
+storage for the persistent base; panel (a) provides the comparison at nearly matched total storage.
+8
+
+
+Preprint
+1
+3
+5
+7
+9
+11
+Generation chunk
+0.50
+0.60
+0.70
+0.75
+Imaging quality ↑
+1
+3
+5
+7
+9
+11
+Generation chunk
+0.0
+0.2
+0.4
+0.6
+0.8
+LPIPS vs. BF16 ↓
+1
+3
+5
+7
+9
+11
+Generation chunk
+0.0
+0.2
+0.4
+0.6
+0.8
+LPIPS vs. BF16 ↓
+(a) Imaging quality
+(b) Reference fidelity
+(c) Zero terminal budget
+BF16
+SuBitKV Q=1
+SuBitKV Q=2
+Uniform Q=2
+QuantVideo INT2
+TurboQuant K2/V2
+KIVI INT2
+Static Q=0
+Time-adaptive Q=0
+(c) Zero terminal refinement budget
+Figure 7: Quality over generation on Wan2.2. (a) Imaging Quality; (b) per-chunk LPIPS; (c)
+static Q = 0 uses no residual refinements throughout generation, while time-adaptive Q = 0 retains
+temporary refinements before removing them all at the final admission. LPIPS in (b,c) is evaluated
+independently per chunk. Uniform and time-adaptive Q=2 share the same nominal peak KV capacity.
+4.4
+TIME-ADAPTIVE PRECISION ALLOCATION
+Uniform Q=2 outperforms the compression baselines in per-chunk LPIPS, and time-adaptive Q=2
+improves it further at the same nominal peak KV capacity (Figure 7(b)). Scheduled Q=1 and Q=2
+retain Imaging Quality close to BF16 (Figure 7(a)).
+Zero terminal residual budget. Figure 7(c) compares static and time-adaptive Q=0, both ending
+with zero residual payload. Time-adaptive precision uses otherwise idle cache capacity for temporary
+refinements and lowers independently evaluated per-chunk LPIPS, including on the final chunk.
+Early cache reads condition subsequent chunks, which in turn produce new keys and values. Earlier
+precision can therefore affect states later retained in a base-only cache; each run retains its own
+generated history. LPIPS rises with generation length in both settings, with lower deviation from
+BF16 under adaptive precision.
+4.5
+EFFICIENCY EVALUATION
+Memory footprint and cache capacity. Figure 6(c) breaks down cache storage across refinement
+budgets. Lower budgets reclaim refinement storage while preserving the persistent bases; at Q = 0,
+the terminal refinement payload is fully removed.
+Offline calibration cost. Offline calibration uses 20 videos per backbone to fit shared codebooks and
+routing profiles, taking approximately 62 minutes on Wan2.2 and 140 minutes on HY-WorldPlay,
+mostly for generation and KV-cache saving. This one-time cost is below 30 times the corresponding
+single-video end-to-end latency; fitted parameters are reused across held-out generations.
+End-to-end latency. Table 3 reports mean Wan2.2
+runtime. SuBitKV adds 0.44–3.37% end-to-end
+overhead relative to BF16 in these measurements.
+Encoding takes 1.26–1.59 s, while decoding in-
+creases from 2.00 s at Q = 0 to 5.13 s at Q = 4 as
+more residual detail is retained. These codec costs
+keep the runtime impact small across the reported
+budgets. Calibration and dynamic programming
+remain offline.
+Table 3: Wan2.2 runtime (s) and overhead over
+BF16. Enc./Dec.: encoding/decoding.
+Config.
+E2E
+Overhead
+Enc. / Dec.
+BF16
+255.85
+—
+—
+Q = 0
+258.20
++0.92%
+1.26 / 2.00
+Q = 0.2
+261.03
++2.02%
+1.50 / 2.56
+Q = 0.5
+263.76
++3.09%
+1.48 / 3.38
+Q = 1
+257.71
++0.73%
+1.44 / 4.01
+Q = 2
+256.99
++0.44%
+1.51 / 4.32
+Q = 4
+264.49
++3.37%
+1.59 / 5.13
+5
+CONCLUSION
+In this work, we introduce SuBitKV, a training-free sub-bit KV cache compression framework for
+autoregressive video generation. It uses residual vector quantization to maintain a low-memory
+approximation of the full KV cache. Our time-adaptive strategy further uses available memory to
+improve cache fidelity without increasing peak memory usage. Extensive experiments across three
+9
+
+
+Preprint
+video-generation and world-model backbones demonstrate a strong memory–quality trade-off. On
+Wan2.2, SuBitKV achieves 21.42× compression with near-BF16 VBench scores and reaches 30.09×
+under tighter memory budgets. Together, these results demonstrate that sub-bit KV compression can
+make full-history autoregressive video generation practical under limited GPU memory.
+10
+
+
+Preprint
+REPRODUCIBILITY STATEMENT
+Section 4.1 and Appendix A.2 report generation settings, evaluation protocols, hardware, and cache-
+memory accounting. Section 3 and Appendix A.1 describe the codec, calibration, and precision-
+schedule construction. Appendix A.3 specifies the temporal-error evaluation.
+AI USE STATEMENT
+Generative AI tools were used to assist with manuscript drafting and editing, figure and table
+presentation, and feedback on research methodology, experimental design, and interpretation of
+results. The authors reviewed all AI-assisted work and take responsibility for the final content, claims,
+and artifacts in this submission.
+REFERENCES
+Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L. Croci, Bo Li, Pashmina Cameron, Martin
+Jaggi, Dan Alistarh, Torsten Hoefler, and James Hensman. QuaRot: Outlier-free 4-bit inference
+in rotated LLMs. arXiv preprint arXiv:2404.00456, 2024. URL https://arxiv.org/abs/
+2404.00456.
+Xun Huang, Zhengqi Li, Guande He, Mingyuan Zhou, and Eli Shechtman. Self forcing: Bridging
+the train-test gap in autoregressive video diffusion. arXiv preprint arXiv:2506.08009, 2025. URL
+https://arxiv.org/abs/2506.08009.
+Ziqi Huang, Yinan He, Jiashuo Yu, Fan Zhang, Chenyang Si, Yuming Jiang, Yuanhan Zhang, Tianxing
+Wu, Qingyang Jin, Nattapol Chanpaisit, Yaohui Wang, Xinyuan Chen, Limin Wang, Dahua Lin,
+Yu Qiao, and Ziwei Liu. VBench: Comprehensive benchmark suite for video generative models.
+In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition, 2024.
+URL https://arxiv.org/abs/2311.17982.
+Yicheng Ji, Zhizhou Zhong, Jun Zhang, Qin Yang, XiTai Jin, Ying Qin, Wenhan Luo, Shuiyang Mao,
+Wei Liu, and Huan Li. Forcing-kv: Hybrid kv cache compression for efficient autoregressive video
+diffusion models. arXiv preprint arXiv:2605.09681, 2026. URL https://arxiv.org/abs/
+2605.09681.
+Ankur Kumar. Residual vector quantization for KV cache compression in large language model. In
+Proceedings of the 4th NeurIPS Efficient Natural Language and Speech Processing Workshop,
+volume 262 of Proceedings of Machine Learning Research, pages 485–490. PMLR, 2024. URL
+https://proceedings.mlr.press/v262/kumar24a.html.
+Wei-Sheng Lai, Jia-Bin Huang, Oliver Wang, Eli Shechtman, Ersin Yumer, and Ming-Hsuan Yang.
+Learning blind video temporal consistency. In European Conference on Computer Vision, 2018.
+URL https://arxiv.org/abs/1808.00449.
+Tengxuan Liu, Shiyao Li, Jiayi Yang, Tianchen Zhao, Feng Zhou, Xiaohui Song, Guohao Dai,
+Shengen Yan, Huazhong Yang, and Yu Wang. PM-KVQ: Progressive mixed-precision KV cache
+quantization for long-CoT LLMs. arXiv preprint arXiv:2505.18610, 2025. URL https://
+arxiv.org/abs/2505.18610.
+Zirui Liu, Jiayi Yuan, Hongye Jin, Shaochen Zhong, Zhaozhuo Xu, Vladimir Braverman, Beidi Chen,
+and Xia Hu. KIVI: A tuning-free asymmetric 2bit quantization for KV cache. In Proceedings of
+the 41st International Conference on Machine Learning, volume 235 of Proceedings of Machine
+Learning Research, pages 32332–32344. PMLR, 2024. URL https://proceedings.mlr.
+press/v235/liu24bz.html.
+Yuexiao Ma, Xuzhe Zheng, Jing Xu, Xiwei Xu, Feng Ling, Xiawu Zheng, Huafeng Kuang, Huixia
+Li, Xing Wang, Xuefeng Xiao, Fei Chao, and Rongrong Ji. Flow caching for autoregressive
+video generation. In International Conference on Learning Representations, 2026. URL https:
+//openreview.net/forum?id=vko4DuhKbh.
+11
+
+
+Preprint
+Simon Meister, Junhwa Hur, and Stefan Roth. UnFlow: Unsupervised learning of optical flow with a
+bidirectional census loss. In Proceedings of the AAAI Conference on Artificial Intelligence, 2018.
+URL https://arxiv.org/abs/1711.07837.
+Pranav Ajit Nair, Puranjay Datta, Jeff Dean, Prateek Jain, and Aditya Kusupati. Matryoshka Quanti-
+zation. In Proceedings of the 42nd International Conference on Machine Learning, volume 267,
+pages 45484–45506, 2025. URL https://proceedings.mlr.press/v267/nair25a.
+html.
+Adam Polyak, Amit Zohar, Andrew Brown, Andros Tjandra, Animesh Sinha, Ann Lee, Apoorv Vyas,
+Bowen Shi, Chih-Yao Ma, Ching-Yao Chuang, et al. Movie Gen: A cast of media foundation
+models. arXiv preprint arXiv:2410.13720, 2024. URL https://arxiv.org/abs/2410.
+13720.
+Amir Said and William A. Pearlman. A new, fast, and efficient image codec based on set partitioning
+in hierarchical trees. IEEE Transactions on Circuits and Systems for Video Technology, 6(3):
+243–250, 1996. doi: 10.1109/76.499834.
+Athanassios Skodras, Charilaos Christopoulos, and Touradj Ebrahimi. The JPEG 2000 still image
+compression standard. IEEE Signal Processing Magazine, 18(5):36–58, 2001. doi: 10.1109/79.
+952804.
+Wenqiang Sun, Haiyu Zhang, Haoyuan Wang, Junta Wu, Zehan Wang, Zhenwei Wang, Yunhong
+Wang, Jun Zhang, Tengfei Wang, and Chunchao Guo. WorldPlay: Towards long-term geometric
+consistency for real-time interactive world modeling. arXiv preprint arXiv:2512.14614, 2025.
+URL https://arxiv.org/abs/2512.14614.
+Team Wan, Ang Wang, Baole Ai, Bin Wen, Chaojie Mao, Chen-Wei Xie, Di Chen, Feiwu Yu,
+Haiming Zhao, et al. Wan: Open and advanced large-scale video generative models. arXiv preprint
+arXiv:2503.20314, 2025. URL https://arxiv.org/abs/2503.20314.
+Zachary Teed and Jia Deng. RAFT: Recurrent all-pairs field transforms for optical flow. In European
+Conference on Computer Vision, 2020. URL https://arxiv.org/abs/2003.12039.
+Zhou Wang, Alan C. Bovik, Hamid R. Sheikh, and Eero P. Simoncelli. Image quality assess-
+ment: From error visibility to structural similarity. IEEE Transactions on Image Processing, 13
+(4):600–612, 2004. doi: 10.1109/TIP.2003.819861. URL https://ece.uwaterloo.ca/
+˜z70wang/publications/ssim.html.
+Haocheng Xi, Shuo Yang, Yilong Zhao, Muyang Li, Han Cai, Xingyang Li, Yujun Lin, Zhuoyang
+Zhang, Jintao Zhang, Xiuyu Li, Zhiying Xu, Jun Wu, Chenfeng Xu, Ion Stoica, Song Han, and Kurt
+Keutzer. Quant videogen: Auto-regressive long video generation via 2-bit KV-cache quantization.
+arXiv preprint arXiv:2602.02958, 2026. URL https://arxiv.org/abs/2602.02958.
+Shuai Yang, Wei Huang, Ruihang Chu, Yicheng Xiao, Yuyang Zhao, Xianbang Wang, Muyang Li,
+Enze Xie, Yingcong Chen, Yao Lu, Song Han, and Yukang Chen. Longlive: Real-time interactive
+long video generation. In International Conference on Learning Representations, 2026. URL
+https://arxiv.org/abs/2509.22622.
+Amir Zandieh, Majid Daliri, Majid Hadian, and Vahab Mirrokni.
+Turboquant: Online vector
+quantization with near-optimal distortion rate. arXiv preprint arXiv:2504.19874, 2025. URL
+https://arxiv.org/abs/2504.19874.
+Richard Zhang, Phillip Isola, Alexei A. Efros, Eli Shechtman, and Oliver Wang. The unreasonable
+effectiveness of deep features as a perceptual metric. In Proceedings of the IEEE Conference on
+Computer Vision and Pattern Recognition, 2018. URL https://arxiv.org/abs/1801.
+03924.
+Yixuan Zhu, Jiaqi Feng, Wenzhao Zheng, Yuan Gao, Xin Tao, Pengfei Wan, Jie Zhou, and Jiwen
+Lu.
+Astra: General interactive world model with autoregressive denoising.
+arXiv preprint
+arXiv:2512.08931, 2025. URL https://arxiv.org/abs/2512.08931.
+12
+
+
+Preprint
+A
+APPENDIX
+A.1
+METHOD CONFIGURATION AND PRECISION SCHEDULE
+Table 4 supplements Sections 3.1–3.3; Figure 8 shows the stored schedule used online.
+Table 4: Method configuration. Settings are frozen before held-out generation.
+Component
+Setting
+Encoding unit
+One complete per-head K/V vector; no channel partitioning. Dictionaries are
+separate for each layer, head, and tensor type.
+Persistent base
+(§3.1)
+64 prototypes per RVQ stage, stored in INT4; 4–16 stages. Stop after two
+consecutive relative MSE reductions below τ in Eq. (2), with λ = 1. Depth
+and indices then remain fixed.
+K refinement (§3.2)
+Frame-wise spatial centering and full-vector signed Hadamard mixing,
+followed by truncatable residual refinement. The decoder reverses the
+transform and restores the stored mean.
+V refinement (§3.2)
+Truncatable refinement in the original residual coordinates. Positive-rate
+truncation reuses the stored scale; no historical residual is re-encoded.
+Precision states
+b = 16: BF16 KV; b ∈{8, 4, 3, 2, 1}: persistent base plus residual codes and
+local metadata; b = 0: base only, with residual codes, scales, and K means
+removed.
+Calibration
+20 videos per backbone. BF16 replay supplies age-dependent attention-mass
+weights; K records attention KL and output normalized MSE, and V records
+output normalized MSE.
+Allocation (§3.3)
+DP uses calibrated importance and distortion profiles to construct a schedule
+for the planning horizon and cache budget. The stored schedule is reused
+across prompts.
+Cache lifecycle
+Look up target precisions; truncate old prefixes; construct each incoming
+persistent base once and install the selected representation. Attention reads
+decode retained history; later truncations do not recompute the base or refit
+scales.
+1
+3
+6
+10
+Cache admissions
+1
+5
+10
+Cached chunk
+4
+2
+1
+1
+1
+0
+0
+0
+0
+0
+4
+2
+1
+0
+0
+0
+0
+0
+0
+2
+1
+1
+1
+0
+0
+0
+0
+2
+1
+1
+0
+0
+0
+0
+1
+1
+1
+0
+0
+0
+1
+1
+1
+0
+0
+1
+1
+0
+0
+1
+1
+0
+1
+1
+1
+Not yet
+admitted
+1
+3
+6
+10
+Cache admissions
+0
+50
+100
+Cache use (% of B)
+RVQ bases
+Residual
+refinements
+Residual bits
+0
+1
+2
+4
+Fixed budget B
+(a) Reclaim residual precision
+(b) Reuse cache capacity
+Figure 8: Wan2.2 Q = 0.2 precision schedule (Section 3.3). (a) White cells indicate unadmitted
+chunks; zero bits retain the persistent base only. The first chunk follows 4→2→1→0; the final two
+retain one-bit refinements. In contrast, Q = 0 ends with no residuals. (b) Illustrative resident-cache
+allocation with equal-sized bases.
+A.1.1
+DYNAMIC PROGRAMMING FOR THE PRECISION SCHEDULE
+Algorithm 1 constructs one schedule row at each admission. For row t, it reserves F(t) bytes for
+persistent bases, shared storage, and workspace, leaving C(t) = B −F(t) for refinements. The
+candidate set Ai contains the precisions still available to chunk i; the new chunk has access to all
+states in S.
+13
+
+
+Preprint
+Let Vi(c) be the minimum weighted distortion for the first i chunks using at most c bytes of refinement
+storage. Initialize V0(c) = 0 for c ≥0. The transition is
+Vi(c) =
+min
+b∈Ai
+Mi(b)≤c
+[Vi−1(c −Mi(b)) + wi(t)D(b)] .
+(7)
+An empty candidate set gives Vi(c) = +∞. A row is feasible when C(t) ≥0 and Vt(C(t)) is finite.
+Backtracking from this state recovers the selected precisions b(t), which become the upper bounds
+for existing chunks in the next row. The importance and distortion profiles are calibrated once and
+remain fixed during schedule construction.
+Online generation reads the stored row and truncates old refinements before installing the incoming
+representation. Each incoming base is constructed once; later precision reductions shorten the
+residual prefixes while retaining the base. The workspace reservation covers cache construction and
+attention-time decoding. Cache and workspace bytes are checked against the execution budget B;
+model weights and unrelated activations are outside this budget.
+A.2
+EVALUATION SETTINGS AND MEMORY ACCOUNTING
+Clarification on experimental settings.
+We use the Wan2.2-5B (WorldPlay AR-distilled) check-
+point, with causal attention across chunks and persistent historical KV, rather than the bidirectional
+attention of vanilla Wan2.2-5B. SuBitKV compresses the historical KV using offline codec calibration,
+with no additional generator fine-tuning. Throughout the paper, Wan2.2 and Wan2.2-5B refer to this
+WorldPlay AR-distilled checkpoint. Table 5 specifies the two Wan-based checkpoints and generation
+layouts; Table 6 supplements the measurement scopes in Section 4.1.
+Table 5: Checkpoint and generation settings for the two Wan-based models. Latent layouts count
+chunks and latent frames per chunk.
+Setting
+Wan2.2-5B (WorldPlay AR-distilled)
+Self-Forcing 1.3B
+Base
+Wan2.2-TI2V-5B
+Wan2.1-T2V-1.3B
+Post-trained
+checkpoint
+WorldPlay wan_distilled_
+model/model.pt
+Self-Forcing
+self_forcing_dmd.pt, EMA
+weights
+Attention /
+generation
+Causal across chunks; persistent
+historical KV
+Causal across chunks; persistent
+historical KV
+Latent layout
+11 chunks × 4 frames = 44
+10 chunks × 3 frames = 30
+RGB output
+173 frames, 1280 × 704
+117 frames, 832 × 480
+Denoising
+Four-step distilled sampler; guidance
+scale 1
+Four-step DMD sampler
+Cache-memory scope.
+Using the storage terms in Algorithm 1,
+Mpersistent(t) = Mshared + Mmetadata +
+t
+∑︂
+i=1
+[Mbase,i(t) + Mref,i(bi(t))] ,
+Mcache,peak = max
+t
+[Mpersistent(t) + Mworkspace(t)] .
+(8)
+Shared codebooks and frozen codec parameters are counted once; local refinement includes its
+required scales and means, with Mref,i(0) = 0. All terms use physical stored bytes. Cache-related
+workspace is included; model weights and unrelated activations are not.
+Historical chunks decode directly into the current layer’s preallocated K/V buffers, reusing chunk-
+local scratch rather than a second concatenated history copy.
+A.3
+DELAYED POST-BOUNDARY DISCONTINUITY PROTOCOL
+Table 7 specifies the targeted temporal metric in Section 4.1, also reported in Tables 1 and 8.
+14
+
+
+Preprint
+Table 6: Evaluation settings and measurement scopes.
+Item
+Protocol
+Wan2.2-5B
+1280 × 704, 16 fps; 11 chunks / 173 decoded frames; four denoising steps,
+guidance scale 1.
+Self-Forcing
+832 × 480; 10 chunks / 30 latent frames / 117 decoded frames; four-step
+DMD sampler with EMA weights.
+HY-WorldPlay-8B
+Image, text, and camera-action conditioning; 12 chunks for main quality
+evaluation, 10 chunks for temporal evaluation; 832 × 480.
+Held-out split
+973 MovieGenVideoBench samples, excluding 20 calibration prompts and
+10 earlier-experiment prompts from 1003. HY uses each source video’s first
+frame as the image condition.
+Reconstruction
+Same-seed BF16 references; uncompressed prefixes excluded. Self-Forcing
+VBench coverage is specified in Table 8.
+Common baseline
+policy
+Same prompts, seeds, settings, attention-visible history, and retention policy.
+Each admitted chunk is encoded once and decoded on later reads; no extra
+persistent high-precision history window.
+Compression
+interface
+Before positional encoding; decoded KV enters the original attention
+interface.
+Precision units
+bi(t): chunk i’s retained precision; Q: target residual-budget parameter;
+beff = 16/R: effective physical rate at measured compression ratio R.
+Hardware
+A100 GPUs for large-scale runs; RTX 6000 Ada GPUs for system profiling.
+Table 7: Delayed post-boundary discontinuity evaluation. The offset is identical across methods.
+Step
+Setting
+Subset
+The same held-out videos per setting for temporal and quality evaluation.
+Prompts, seeds, and chunk boundaries match across methods within each
+backbone.
+Frame selection
+If chunk k ends at ek, score exactly the first adjacent-frame pair inside the
+next chunk, (ek + 1, ek + 2), when both frames exist, excluding the first
+chunk; no offset search or window maximization.
+Optical flow
+Resize RGB to 640 × 352; torchvision RAFT-small with official default
+weights and preprocessing (Teed and Deng, 2020). Estimate forward flow F
+and backward flow B.
+Alignment and
+mask
+Backward-warp It and F into frame t + 1 coordinates using B, yielding ˆ︁It
+and ˆ︁F. Mask Mt retains in-bounds pixels satisfying
+∥B + ˆ︁F∥2
+2 ≤0.01(∥B∥2
+2 + ∥ˆ︁F∥2
+2) + 0.5 (Meister et al., 2018).
+Signal
+Luminance Y = 0.2126R + 0.7152G + 0.0722B; exclude empty-mask
+pairs rather than assign zero.
+Aggregation
+Average valid selected pairs within each video, then equally across videos.
+Report TWE and its percentage change from BF16; lower is better.
+15
+
+
+Preprint
+TWEm
+i,t =
+∑︁
+x Mt(x) |Y (It+1)(x) −Y (ˆ︁It)(x)|
+∑︁
+x Mt(x)
+.
+(9)
+This fixed offset targets the observed second-frame appearance jump. TWE is reported alongside
+reconstruction and VBench scores.
+A.4
+ADDITIONAL BACKBONE RESULTS
+Table 8 extends the main comparison (Section 4.2) to Self-Forcing.
+Table 8: Self-Forcing results. Metrics and notation follow Table 1; reconstruction and VBench use
+the same held-out prompts for all methods and configurations. TWE evaluates the first adjacent-frame
+pair inside the next chunk, i.e. (e + 1, e + 2), excluding the first chunk; lower is better.
+Reconstruction
+VBench
+Temporal
+Method
+Config. Comp. ↑PSNR ↑SSIM ↑LPIPS ↓Subj. ↑Bkg. ↑Img. ↑Aes. ↑TWE ↓
+Change
+(%) ↓
+BF16
+BF16
+1.00×
+–
+–
+–
+.940
+.944
+.701
+.603 0.0127
+0.0%
+QuantVideo INT4
+3.16×
+25.02
+.816
+.102
+.940
+.944
+.701
+.603 0.0127 −0.2%
+KIVI
+INT4
+3.19×
+25.32
+.823
+.099
+.940
+.944
+.701
+.603 0.0128 +0.4%
+TurboQuant K4/V4
+3.82×
+19.31
+.659
+.203
+.939
+.943
+.696
+.600 0.0131 +2.9%
+SuBitKV
+Q = 4
+3.37×
+33.40
+.916
+.044
+.940
+.944
+.701
+.603 0.0127 +0.2%
+SuBitKV
+Q = 2
+5.83×
+30.27
+.888
+.060
+.940
+.944
+.701
+.603 0.0127 −0.0%
+SuBitKV
+Q = 1
+9.18×
+26.32
+.831
+.093
+.939
+.944
+.701
+.603 0.0127 −0.0%
+QuantVideo INT2
+5.22×
+17.95
+.605
+.251
+.933
+.941
+.699
+.597 0.0138 +9.0%
+KIVI
+INT2
+5.32×
+19.09
+.662
+.195
+.942
+.945
+.700
+.602 0.0127 +0.2%
+TurboQuant K2/V2
+7.31×
+15.97
+.502
+.463
+.846
+.903
+.588
+.524 0.0154 +21.2%
+SuBitKV
+Q = 0.5 13.20×
+25.28
+.802
+.114
+.936
+.943
+.699
+.602 0.0134 +5.2%
+SuBitKV
+Q = 0.2 17.95×
+22.79
+.741
+.161
+.932
+.941
+.698
+.601 0.0138 +8.3%
+SuBitKV
+Q = 0 23.53×
+19.70
+.637
+.255
+.915
+.932
+.696
+.595 0.0161 +26.5%
+16
+
+
+Preprint
+A.5
+PERSISTENT-BASE DEPTH AND CALIBRATION
+These controlled Wan2.2 diagnostics examine base reconstruction, conditioning, and temporal
+importance on the stated held-out subsets, separately from the 973-sample comparison in Table 1.
+Diminishing stage gains.
+Figure 9(a) reports relative reductions in aggregate mean MSE over 720
+layer–head units. The first stage removes 79.78% of key MSE and 34.65% of value MSE; at stage 64,
+marginal gains fall to 3.35% and 3.24%. With 64 prototypes, 128 channels, and λ = 1, the reference
+threshold is τ ≃6.29%. The aggregate curves first cross it at stages 11 and 7. These crossings
+illustrate diminishing returns; selected depths follow the per-chunk, two-consecutive-stage rule.
+1
+2
+4
+8
+16
+32
+64
+RVQ stages
+3
+6.29
+10
+30
+80
+Relative MSE reduction (%)
+τ=6.29%
+(a) Marginal reconstruction gain
+K
+V
+4
+6
+8
+10
+12
+14
+16
+Selected depth
+0
+10
+20
+30
+Layer–chunk records (%)
+(b) Adaptive depth distribution
+K
+V
+Figure 9: Stage gains and selected depths. Left: marginal MSE reduction from a 64-stage sweep,
+aggregated over 720 held-out layer–head units. Right: selected depths in a separate adaptive-depth
+replay of 10 prompts, 30 layers, and chunks 0, 4, and 9 (900 records per tensor). The dashed line is
+the rate–distortion reference used by the stopping rule.
+Depth stability.
+The adaptive replay selects mean depths of 10.05 for K and 7.28 for V. At a fixed
+layer and chunk, the across-prompt standard deviation averages 0.40 and 0.23 stages, and the mean
+range is 1.01 and 0.58 stages, respectively. No range exceeds two stages. This supports adapting
+depth to residual structure without establishing that the threshold is optimal for every backbone.
+Calibration diversity.
+Figure 10 gives the existing calibration-size sweep. Table 9 separately
+increases source prompts from 20 to 100 at a fixed budget of 50,000 training vectors per layer and
+head. Evaluation uses the same 10 held-out prompts and frozen time-adaptive Q = 1 setting. Base
+MSE falls by 1.72% for K and 1.19% for V, without better mean video scores. Paired video p-values
+are 0.208/0.296/0.172 for PSNR/SSIM/LPIPS; the differences are not statistically significant. This
+supports the practical 20-video default, not its optimality.
+1
+2
+4
+8
+12
+16
+Calibration prompts (log2 scale)
+0.2
+0.4
+0.6
+0.8
+Held-out relative MSE ↓
+K
+V
+Figure 10: Calibration-size sensitivity. Held-
+out relative reconstruction error with the evalu-
+ation setting fixed.
+Table 9: Calibration diversity. Fixed training-
+vector count; video scores use 10 held-out BF16
+references.
+Metric
+20
+100
+K base MSE ↓0.24440 0.24020
+V base MSE ↓0.52106 0.51484
+PSNR ↑
+22.8247 22.5428
+SSIM ↑
+0.72950 0.72293
+LPIPS ↓
+0.23105 0.23692
+17
+
+
+Preprint
+A.6
+RESIDUAL STRUCTURE AND KEY CONDITIONING
+K/V dispersion across prompts.
+We compare 1,200 matched residual records (10 prompts, 30
+layers, four spans) from a fixed eight-stage, 64-prototype RVQ base with INT4 codebooks. K has
+higher channel-energy CV than V in every record; the median paired ratio is 10.96. This measures
+unevenness of channel-wise mean-square energy, not an absolute K/V energy ratio.
+10
+−2
+10
+−1
+10
+0
+V channel-energy CV
+10
+−2
+10
+−1
+10
+0
+K channel-energy CV
+(a) Matched residual dispersion
+0
+5
+10
+15
+20
+25
+30
+Layer
+10
+−5
+10
+−4
+10
+−3
+Attention output squared error
+(b) Layer-wise conditioning effect
+Centering only
+Centering + Hadamard
+Figure 11: Residual dispersion and attention-output sensitivity. Left: matched raw-residual CV;
+the diagonal denotes equality. Right: attention-output squared error, averaged over 10 prompts and
+24 heads per layer (7,200 units, standard RoPE). The panels use different statistical units.
+Layer-wise effect of Hadamard mixing.
+Holding spatial centering fixed, Hadamard mixing
+reduces mean output error by 94.50%, with lower means in 28 of 30 layers. Layer 29 supplies 58.6%
+of the baseline error; excluding it still gives an 87.80% reduction. The effect is heterogeneous but
+extends beyond the last layer. These attention-replay errors do not measure independent video-quality
+gains.
+What spatial centering removes.
+For a frame with nf spatial tokens and residual mean µf, we
+report the shared-mean energy fraction nf∥µf∥2
+2/ ∑︁
+j ∥rf,j∥2
+2. In the corresponding fixed-base
+diagnostic, the mean fraction is 7.63% for K and 2.79% for V. Figure 12 shows its layer dependence.
+This shared component motivates separating the key mean before mixing, without implying an
+independent LPIPS gain.
+0
+5
+10
+15
+20
+25
+Layer
+0
+20
+40
+Frame-mean energy (%)
+K
+V
+Figure 12: Frame-mean energy in base residuals. Layer means over 10 held-out prompts, with
+10th–90th percentile bands across prompt means. V is a structural comparison; the proposed value
+path does not subtract its mean.
+18
+
+
+Preprint
+A.7
+HISTORY AGE AND ATTENTION IMPORTANCE
+We replay attention over 10 prompts, 30 layers, and nine history chunks to examine the weights in
+Section 3.3. Each intervention compresses one K or V chunk; all other cache tensors stay BF16. This
+diagnostic uses adaptive RVQ and frozen refinements.
+A
+0
+1
+2
+3
+4
+5
+6
+7
+History age (A: first anchor)
+1
+2
+3
+4
+8
+Residual precision (bits)
+(a) K intervention
+A
+0
+1
+2
+3
+4
+5
+6
+7
+History age (A: first anchor)
+1
+2
+3
+4
+8
+Residual precision (bits)
+(b) V intervention
+10
+−8
+10
+−6
+10
+−4
+10
+−2
+Normalized output error
+Figure 13: Precision and temporal importance in isolated interventions. Mean normalized output
+error under standard RoPE. Age increases from recent to older chunks; A is the first anchor. Both
+panels use the same log scale; the zero-error BF16 control is omitted.
+Across ordinary ages, mean Spearman correlations of attention mass with K KL/K output error/V
+output error are 0.941/0.877/0.892 for standard RoPE and 0.928/0.843/0.898 for camera PRoPE,
+averaged over prompt–layer units and five positive precisions (anchor excluded). This supports
+importance-weighted distortion. The replay has no b = 0 intervention and does not establish
+multi-chunk schedule optimality.
+A.8
+RVQ DEPTH AND COMPUTATIONAL COST
+The sweep in Figure 14 uses 720 layer–head units from 10 prompts, sampling 1,024 vectors per
+source prompt/layer/head. Reconstruction error is mean MSE at depth L divided by mean MSE at
+depth zero.
+0
+20
+40
+60
+RVQ stages
+10
+−2
+10
+−1
+10
+0
+MSE / stage-0 MSE
+(a) Reconstruction, 10 prompts
+K
+V
+0
+20
+40
+60
+RVQ stages
+0.0
+0.5
+1.0
+1.5
+Latency (ms)
+(b) BF16-codebook microbenchmark
+Encode
+Decode
+Figure 14: Reconstruction and depth-scaling cost. Left: K/V normalized MSE with 95% paired-
+bootstrap intervals (720 units, 10,000 resamples). Right: median encode/decode latency with
+interquartile bands; BF16-codebook microbenchmark.
+The timing input is one K tensor of shape [1, 24, 3520, 128] from prompt 0, layer 0, on RTX 6000 Ada:
+10 warm-up and 100 timed iterations, CUDA synchronization around each region, no file/codebook
+loading. The timed RVQ operations use BF16 codebooks and scales. These are depth-cost diagnostics,
+not separate K/V timings or production end-to-end measurements.
+19
+
+
+Preprint
+A.9
+ADDITIONAL QUALITATIVE VIDEO COMPARISONS
+We select five examples from the 10-prompt gallery: cycling (06), window light (09), a dog in a
+residential street (08), a lakeside cabin (02), and ice skating (03). All use the WorldPlay AR-distilled
+Wan2.2-5B checkpoint, seed 42, four denoising steps, and 173 frames at 1280 × 704. Prompts 06 and
+08 use QuantVideo post-boundary TWE peaks separated by at least 48 frames; prompts 09, 02, and
+03 use fixed pairs. Indices match across methods. Heatmaps share [0, 0.10]; white pixels are invalid.
+Curves retain all 172 pairs under Section A.3’s definition. These selected illustrations supplement
+aggregate scores; Q = 0.2 is the residual budget.
+61
+62
+TWE 0.0325
+Error map
+125
+126
+TWE 0.0285
+Error map
+TWE 0.0643
+TWE 0.0588
+TWE 0.0340
+TWE 0.0338
+0.00
+0.05
+0.10
+20
+40
+60
+80
+100
+120
+140
+160
+Destination frame index
+0.02
+0.04
+0.06
+TWE
+BF16
+QuantVideo INT2
+SuBitKV Q=0.2
+BF16
+QuantVideo
+INT2
+SuBitKV
+Q=0.2
+Prompt 06: A cyclist powering up a steep hill in a road race.
+45
+46
+TWE 0.0143
+Error map
+109
+110
+TWE 0.0093
+Error map
+TWE 0.0308
+TWE 0.0136
+TWE 0.0132
+TWE 0.0117
+0.00
+0.05
+0.10
+20
+40
+60
+80
+100
+120
+140
+160
+Destination frame index
+0.01
+0.02
+0.03
+TWE
+BF16
+QuantVideo INT2
+SuBitKV Q=0.2
+BF16
+QuantVideo
+INT2
+SuBitKV
+Q=0.2
+Prompt 09: A glass of water placed on a windowsill, with sunlight passing through it and casting dancing,
+refracted light patterns onto the surface below.
+Figure 15: Cycling and window-light comparisons. Prompt 06 uses 61 →62 and 125 →126;
+prompt 09 uses 45 →46 and 109 →110. Rows show BF16, QuantVideo INT2, and SuBitKV
+Q = 0.2. Each group shows two frames and their motion-aligned error map. Dashed curve markers
+denote chunk boundaries; solid markers denote the displayed destination frames. All frame indices
+are zero-based.
+20
+
+
+Preprint
+13
+14
+TWE 0.0283
+Error map
+77
+78
+TWE 0.0278
+Error map
+TWE 0.0419
+TWE 0.0615
+TWE 0.0274
+TWE 0.0326
+0.00
+0.05
+0.10
+20
+40
+60
+80
+100
+120
+140
+160
+Destination frame index
+0.02
+0.04
+0.06
+TWE
+BF16
+QuantVideo INT2
+SuBitKV Q=0.2
+BF16
+BF16
+QuantVideo
+INT2
+QuantVideo
+INT2
+SuBitKV
+Q=0.2
+SuBitKV
+Q=0.2
+Prompt 08: A dog accelerating after being let off the leash, running towards a ball.
+Figure 16: Dog and residential-street comparison (prompt 08). The upper block shows 13→14,
+and the lower block shows 77 →78. Each block orders BF16, QuantVideo INT2, and SuBitKV
+Q = 0.2 from top to bottom, with frames and the motion-aligned error map from left to right. The
+shared color scale and full TWE curves use the same definitions as Figure 15.
+21
+
+
+Preprint
+45
+46
+TWE 0.0279
+Error map
+109
+110
+TWE 0.0286
+Error map
+TWE 0.0662
+TWE 0.0557
+TWE 0.0302
+TWE 0.0351
+0.00
+0.05
+0.10
+20
+40
+60
+80
+100
+120
+140
+160
+Destination frame index
+0.02
+0.04
+0.06
+TWE
+BF16
+QuantVideo INT2
+SuBitKV Q=0.2
+BF16
+QuantVideo
+INT2
+SuBitKV
+Q=0.2
+Prompt 02: A serene lakeside cabin with a wooden dock and a rowboat.
+45
+46
+TWE 0.0207
+Error map
+109
+110
+TWE 0.0173
+Error map
+TWE 0.0566
+TWE 0.0397
+TWE 0.0224
+TWE 0.0223
+0.00
+0.05
+0.10
+20
+40
+60
+80
+100
+120
+140
+160
+Destination frame index
+0.02
+0.04
+TWE
+BF16
+QuantVideo INT2
+SuBitKV Q=0.2
+BF16
+QuantVideo
+INT2
+SuBitKV
+Q=0.2
+Prompt 03: A person ice skating on a frozen river of lava.
+Figure 17: Lakeside-cabin and skating comparisons (prompts 02 and 03). Both examples use the
+fixed pairs 45→46 and 109→110. Rows show BF16, QuantVideo INT2, and SuBitKV Q = 0.2;
+each group contains two frames and their motion-aligned error map. The shared color scale, full
+TWE curves, and boundary markers follow Figure 15.
+22
