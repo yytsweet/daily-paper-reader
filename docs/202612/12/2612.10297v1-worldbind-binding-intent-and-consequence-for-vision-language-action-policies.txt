@@ -1,0 +1,1328 @@
+WorldBind: Binding Intent and Consequence for Vision-Language-Action Policies
+Lurui Wang1,2
+Yongkang Cheng3
+Can Xu1†
+1College of Smart Agriculture (College of Artificial Intelligence), Nanjing Agricultural University
+2Johns Hopkins University
+3Mohamed bin Zayed University of Artificial Intelligence
+lwang255@jh.edu, 2571642004@qq.com, xucan@njau.edu.cn
+Abstract
+Robots increasingly understand what to do, yet they often fail
+to realize what their actions should physically change. Ex-
+isting Vision-Language-Action (VLA) models extract strong
+semantic intent from visual observations and language in-
+structions, enabling goal recognition, instruction following,
+and task-level planning. However, directly translating intent
+into actions can compress local geometry, contact evolution,
+and long-horizon execution details into a single control out-
+put. We present WorldBind, a VLA control framework that
+binds intent and consequence inside the action generation
+process. WorldBind follows a simple principle: Action =
+Intent + Consequence. A VLM planner produces semantic
+plan tokens, while a coupled generator forms action tokens
+together with latent world-transition tokens supervised by
+real future observations. Thus, the policy does not render
+an explicit future image or goal and then chase it; instead,
+action generation is trained with a consequence branch that
+predicts the latent transition the action should realize, with-
+out exposing future targets to the Action stream. We further
+introduce RAMP, a reliability-aware motion prior that ini-
+tializes generation from a filtered mixture of action-state
+memory and Gaussian noise, preserving motion continuity
+while retaining freedom to correct stale history. Experiments
+validate these design choices: WorldBind achieves competi-
+tive performance on the LIBERO benchmark with a compact
+VLA backbone and is successfully deployed on UR5e real-
+robot drawing tasks. The results show that consequence-
+aware action generation improves not only task execution,
+but also the physical traces left by the robot.
+1. Introduction
+Robot action is not only body motion; it also leaves a trace in
+the world. When a robot draws a curve, the hand trajectory
+and the ink trace are formed together. When it opens a
+door, arm motion and door rotation are coupled. When it
+†Corresponding author.
+grasps an object, the target, contact point, finger closure,
+and subsequent object motion jointly determine success. A
+meaningful action is therefore not merely a response to an
+instruction, but a commitment to a future physical state.
+The key challenge for general robot policies is not only
+to understand the task, but to turn that understanding into
+execution that produces the intended physical consequence.
+Vision-Language-Action models (VLAs) have made sub-
+stantial progress toward this goal by leveraging pretrained
+multimodal representations. They map visual observations,
+language instructions, and robot states into executable ac-
+tions, inheriting broad semantic priors for object grounding,
+relation understanding, and task planning [1–3, 19, 35, 43].
+Recent work further improves continuous action modeling,
+action chunking, efficient fine-tuning, flow or diffusion ac-
+tion decoding, compact architectures, and deployment effi-
+ciency [20, 33, 39, 54, 64, 65]. These advances show that
+VLMs can provide strong task-level semantics for robotic
+control.
+However, task-level semantics do not automatically de-
+termine physical execution. Language and vision usually
+describe goals, relations, and events, whereas a robot must
+output continuous, local, contact-sensitive control sequences.
+The mismatch becomes pronounced in tasks sensitive to
+local geometry, contact timing, curvature, and long-range
+structure: a robot may understand “draw a circle” without
+preserving curvature, understand “write a character” with-
+out maintaining stroke structure, or understand “grasp the
+target” without closing at the correct contact point. Re-
+cent reasoning and spatially grounded VLAs introduce in-
+termediate plans, chain-of-thought, affordance cues, action
+maps, or geometric representations to bridge part of this gap
+[11, 24, 27, 48, 56, 58, 60, 61, 73]. Yet the physical conse-
+quence of the generated action often remains only implicit.
+To make this missing physical signal available to a VLA
+policy, recent methods have introduced future feedback into
+robot control. Some approaches generate future images,
+videos, goal observations, or subgoals as intermediate plans
+before action prediction [10, 21, 66, 75]. Others learn latent
+predictive representations or world-action models, using fu-
+arXiv:2612.10297v1  [cs.RO]  7 Dec 2026
+
+
+Figure 1. WorldBind overview. The robot observes the scene, uses a VLM planner to form a semantic plan, and then enters a coupled
+Bind2Act stage. Instead of treating future change as an external target, WorldBind jointly predicts consequence (what the action will change)
+and action (what the robot should execute) under the same semantic plan.
+ture states as training-time supervision or action-conditioned
+dynamics feedback [23, 49, 62, 67]. More recent systems
+attempt to unify language reasoning, future prediction, and
+action synthesis within a shared model or decision chain
+[5, 6, 30, 34, 41]. These directions reveal a useful principle:
+a robot action should be treated as a physical intervention
+that changes the world.
+Nevertheless, an interface problem remains: how should
+high-level semantics condition low-level physical conse-
+quences? Existing methods demonstrate that future informa-
+tion can help as a blueprint, representation, auxiliary loss,
+or prior. But for execution, the useful future is not arbitrary
+visual change; it is the transition relevant to the current intent.
+Which contact should happen? Which local curve should
+be preserved? Which state transition makes a long-horizon
+plan reliable? The central question is therefore how to make
+future-transition supervision shape action generation without
+turning future labels into action inputs.
+We propose WorldBind, a robot control framework for
+this semantic-to-physical crafting problem. Its core principle
+is Action = Intent + Consequence. The equation is not a lit-
+eral vector addition. It defines a division of roles: the VLM
+provides task intent, a consequence-grounded generator pre-
+dicts an action-relevant world transition, and the action head
+is optimized together with that transition predictor. As il-
+lustrated in Fig. 1, WorldBind does not explicitly render a
+future image, video, or goal observation and then chase it.
+Instead, latent future-transition supervision is folded into the
+same masked generator that produces the action chunk.
+WorldBind realizes this principle through VLM-guided
+consequence crafting. A VLM planner provides semantic
+tokens that carry the task context from the current obser-
+vation and instruction. A lower-level BindFlow generator
+then updates Action and Consequence streams under a struc-
+tured causal mask. The Consequence stream is supervised
+by relative latent encodings of real future observations; it is
+therefore a training signal for action-relevant world transi-
+tion, rather than an explicit image target or a label fed to the
+Action stream. This places the semantic strength of VLAs
+and the physical signal of future-state supervision into a
+single action interface.
+The source distribution of action generation is equally
+important. Diffusion and flow policies were originally moti-
+vated by high-fidelity generative modeling, where generation
+commonly begins from uninformed Gaussian noise because
+no meaningful prior state is available [15, 28, 29, 45]. Robot
+control operates in a different regime. Modern robots con-
+tinuously sense proprioception, visual state, and recent exe-
+cution history; starting every prediction from random noise
+wastes transport distance under a limited sampling budget.
+History-informed initialization offers a shorter path to future
+actions, as explored by action-to-action flow matching [18].
+However, previous actions are not always trustworthy: a real
+robot may already have drifted, missed contact, or followed
+an outdated local plan. WorldBind therefore introduces
+RAMP (Reliability-Aware Motion Prior), an observation-
+conditioned source that keeps the reliable part of motion
+memory and injects noise only where correction freedom is
+needed.
+Extensive experiments validate the effectiveness of this
+design. WorldBind achieves competitive performance on
+LIBERO with a compact 0.5B VLM planner and is suc-
+cessfully deployed on UR5e real-robot tasks. Ablations
+verify the roles of consequence grounding, coupled plan-
+
+
+consequence-action interaction, and RAMP-based action
+initialization. In short, WorldBind reframes VLA control
+from instruction following alone to action generation with
+physical expectation. Our contributions are:
+• We formulate robot action generation as a semantic-to-
+physical crafting problem and introduce BindFlow, a cou-
+pled plan-consequence-action generator following the
+principle Action = Intent + Consequence.
+• We propose RAMP, a reliability-aware motion prior that
+filters action-state memory with Gaussian noise for effi-
+cient and robust few-step generation.
+• We evaluate WorldBind on both LIBERO and UR5e draw-
+ing tasks, measuring not only plan-level success but also
+the physical traces, trajectory errors, and drift left by
+robot actions.
+2. Related Work
+2.1. Vision-Language-Action Policies with Future
+Feedback
+Vision-Language-Action models use pretrained vision-
+language representations to map visual observations, lan-
+guage instructions, and robot states into executable actions
+[1–3, 19, 35, 43]. Recent variants improve continuous action
+heads, action chunking, efficient fine-tuning, token caching,
+quantization, compact backbones, and flow-based deploy-
+ment [12, 20, 26, 33, 39, 52, 54, 59, 64, 65]. These methods
+demonstrate strong task-level semantic understanding, but
+the physical consequence of an action is usually not modeled
+as a first-class variable. Another line of work inserts inter-
+mediate reasoning or spatial feedback between language and
+action, including chain-of-thought, interactive correction,
+affordance grounding, action maps, and 3D/4D geometric
+representations [11, 24, 27, 48, 53, 56, 58, 60, 61, 73]. Such
+representations make the decision process more structured,
+yet they often specify where or what to act on rather than
+what world transition the action should realize.
+Future-aware VLAs address the same gap from the dy-
+namics side. One family first predicts future images, videos,
+goal observations, or subgoals, then converts them into ac-
+tions through a policy or inverse dynamics module [10, 21,
+66, 75]. Another family jointly models future, language, and
+action through latent transition alignment, video-action mod-
+eling, world-action priors, or memory-imagination mech-
+anisms [5–7, 23, 30, 32, 34, 41, 49, 55, 62, 67]. These
+methods show that future feedback improves physical dy-
+namics understanding. However, the future is often used
+as an external blueprint, auxiliary supervision, or parallel
+output. WorldBind differs by coupling the action generator
+with a consequence-supervised transition branch under the
+VLM intent, so future supervision shapes the learned action
+field without being exposed as a future label to the Action
+stream.
+2.2. Generative Action Decoding from Gaussian
+Priors
+Generative action decoders are widely used to model mul-
+timodal robot behavior. Compared with direct regression,
+latent action chunks, energy-based policies, diffusion poli-
+cies, and flow-based decoders can represent multiple feasi-
+ble actions and reduce mode averaging in contact-rich tasks
+[8, 13, 28, 29, 69]. This expressiveness comes with a sam-
+pling cost. Classic diffusion sampling relies on an iterative
+denoising chain; accelerated samplers, ODE solvers, pro-
+gressive distillation, and consistency-style models reduce
+the number of required steps [15, 31, 40, 45, 47]. Flow
+matching and rectified flows further simplify the transport
+path from a source distribution to data. In robotics and VLAs,
+these decoders remain powerful, but a pure Gaussian source
+is inefficient for closed-loop control because the robot al-
+ready has structured observations, proprioception, and recent
+actions.
+Recent policies therefore question whether actions must
+always be generated from random noise. Action-to-action
+flow matching initializes generation from previous proprio-
+ceptive action sequences rather than uninformed noise, show-
+ing that temporal continuity can shorten the transport path for
+policy generation [18]. This observation motivates history-
+aware motion priors, but history-only priors may propagate
+stale local plans, accumulated drift, or failed contacts. World-
+Bind builds on this insight with RAMP, an observation-
+conditioned prior that filters motion memory with Gaussian
+noise. It retains the short path of history-informed priors
+while preserving the ability to correct unreliable history.
+3. Method
+3.1. Overview
+WorldBind turns VLA semantics into physically grounded
+execution through the principle: Action = Intent + Conse-
+quence. As shown in Fig. 2, this principle is implemented
+by three aligned streams: Semantic Plan, Consequence, and
+Action. The Semantic Plan stream carries task intent from
+the VLM planner, the Consequence stream predicts future
+world latents, and the Action stream produces executable
+controls. Future observations supervise the Consequence
+stream; through shared BindFlow parameters and the joint
+objective, this supervision encourages Action to explain the
+world change it causes, rather than merely imitate demon-
+strated controls.
+Given an RGB observation Ot, language instruction ℓ,
+robot state qt, history world frames X<t, and previous ac-
+tions A<t, WorldBind predicts an action chunk At:t+H−1.
+The VLM planner extracts raw final-layer tokens as the Se-
+mantic Plan,
+S = Evlm(Ot, ℓ, qt).
+(1)
+
+
+Figure 2. Major pipeline of WorldBind. History world frames are encoded into world latent tokens, the current observation, instruction,
+and robot state are converted into Semantic Plan tokens by the VLM planner, and previous actions with noise initialize the Action stream
+through RAMP. BindFlow updates Consequence, Semantic Plan, and Action streams through masked joint attention and stream-specific
+experts.
+History world frames are encoded by a frozen world encoder,
+Zobs = Pw(Ew(X<t)),
+(2)
+where Ew is V-JEPA2.1 ViT-B/16 and Pw projects its tokens
+to the BindFlow hidden dimension. The Action stream is
+initialized by RAMP,
+A0 = Asrc.
+(3)
+BindFlow then updates the three streams
+[Consequence | Semantic Plan | Action],
+(4)
+where the top stream outputs world / Consequence latents,
+the middle stream carries Semantic Plan / Intent tokens, and
+the bottom stream outputs the generated Action chunk.
+3.2. Consequence/Future Stream
+The Consequence stream provides the physical grounding
+signal for Action: given history world states and an action
+hypothesis, the model should predict the future world states
+caused by the action. We supervise this prediction in the
+frozen V-JEPA2.1 latent space, where the projected world
+latent of observation Ok is
+zk = Pw(Ew(Ok)).
+(5)
+At time t, the source of the Consequence flow is the history
+latent sequence
+Zsrc = [zt−H+1, . . . , zt],
+(6)
+and the future target is
+Z⋆= [zt+1, . . . , zt+H].
+(7)
+Semantic and Action conditions are provided inside Bind-
+Flow through masked joint attention. Thus, the Consequence
+stream learns to transport history world latents toward future
+world latents under the aligned Action context. A valid ac-
+tion should therefore not only match the demonstration, but
+also explain how the observed world evolves into the future
+states it is supposed to cause.
+3.3. RAMP-Flow
+Gaussian initialization provides freedom but creates a long
+transport path to structured robot actions. Previous actions
+provide a closer source because robot motion is temporally
+continuous, yet pure history can carry drift, failed contact,
+or stale plans. Following the motivation of history-to-action
+transport [18], RAMP constructs the Action source:
+¯Amem = Fψ(A<t, S),
+ρψ = Rψ(A<t, S),
+(8)
+Asrc = ρψ ⊙¯Amem + (1 −ρψ) ⊙ϵ,
+ϵ ∼N(0, I). (9)
+Here ρψ ∈[0, 1]H×D, and Asrc is the initial state of the Ac-
+tion flow, not an additional stream. High reliability preserves
+motion memory, while low reliability releases stochastic
+freedom for correction.
+3.4. BindFlow Unit
+Each BindFlow unit receives three streams at flow time τ:
+U (l)
+τ
+= [Z(l)
+τ
+| S(l) | A(l)
+τ ],
+(10)
+
+
+Figure 3. Three-stream mask. Rows are queries and columns
+are key-value tokens; gray cells are masked and white cells are
+visible. Semantic Plan is closed and only attends to itself. Action
+and Consequence follow the same horizon-causal pattern: tokens at
+index i can attend to Semantic Plan and aligned world/action tokens
+up to i, while the upper-triangular future block > i is masked.
+where Z(l)
+τ , S(l), and A(l)
+τ
+denote Consequence, Semantic
+Plan, and Action tokens at layer l, respectively. The ordering
+follows Fig. 2 from top to bottom.
+A BindFlow unit has two residual sublayers. First, the
+three streams are normalized, modulated by the flow timestep
+through scale-and-shift, concatenated, and passed through
+masked joint attention. The outputs are split back and added
+through residual connections. Second, each stream is pro-
+cessed by its own normalization, scale-and-shift modulation,
+and stream-specific FFN. Joint attention exchanges informa-
+tion across streams, while the FFNs preserve stream-specific
+computation.
+3.5. Three-Stream Mask
+The mask defines the causal contract between Action and
+Consequence. If joint attention were fully open, Action
+could exploit future world/action tokens, and Consequence
+prediction would become a shortcut reconstruction problem
+rather than a test of whether the visible Action explains fu-
+ture world change. WorldBind therefore uses the structured
+mask in Fig. 3 to close the intent branch, align Action and
+Consequence by horizon index, and block future-position
+leakage.
+Let K(Q) denote the key-value tokens visible to query to-
+ken Q. Semantic Plan tokens are computed before BindFlow
+from the current observation, language, and robot state, so
+they serve only as task context:
+K(S) ⊆{S}.
+(11)
+This prevents Action or Consequence states from leaking
+back into the intent representation.
+For the i-th Action token, RAMP information is already
+contained in Aτ because Asrc initializes the Action flow.
+The token can only use the Semantic Plan and aligned
+world/action tokens up to index i, and the i-th Consequence
+token follows the same horizon-causal rule:
+K(Xi
+τ) ⊆{S, Z≤i,τ, A≤i,τ},
+X ∈{A, Z}.
+(12)
+Thus, each Consequence token predicts the world transition
+from the same visible context used to generate the aligned
+Action token. Its supervision pressures Action to carry phys-
+ically meaningful information: the action should explain the
+future world change caused by executing it.
+3.6. Objective and Inference
+WorldBind trains BindFlow with a dual-flow objective. The
+Action flow transports the RAMP source toward the demon-
+stration action chunk, while the Consequence flow transports
+the history world source toward the future world-latent tar-
+get. Both flows are predicted by the same masked BindFlow
+generator, so Action learns how to execute and Consequence
+checks whether the same visible context explains future
+world change.
+Let A⋆be the demonstration action chunk and Z⋆be the
+future world-latent target. For τ ∼U[0, 1] and X ∈{A, Z},
+the flow states and transport directions are
+Xτ = (1 −τ)Xsrc + τX⋆,
+∆X = X⋆−Xsrc. (13)
+For compact notation, define the masked visible context at
+horizon index i as
+Ci
+τ = (A≤i,τ, Z≤i,τ, S, τ; M).
+(14)
+The Action and Consequence fields (X ∈{A, Z}) pre-
+dict the transport directions toward the demonstration action
+and the future world latent, respectively:
+Lflow
+X
+= Eτ
+"PH
+i=1 wi
+vi
+X(Ci
+τ) −∆i
+X
+2
+2
+PH
+i=1 wi
+#
+.
+(15)
+The same horizon weights wi are used for both flows. Un-
+der the horizon-causal mask, early action and world tokens
+enter the visible context of a longer suffix of later predic-
+tions. Errors at early indices therefore have a larger causal
+footprint: they change the state on which later controls are
+generated and the world context from which later conse-
+quences are predicted. The front-loaded weights reflect this
+temporal credit structure.
+
+
+Endpoint losses supervise the integrated predictions:
+Lep
+X =
+PH
+i=1 wi∥ˆXi −X⋆
+i ∥2
+2
+PH
+i=1 wi
+,
+X ∈{A, Z}.
+(16)
+The flow losses supervise local vector-field directions, while
+the endpoint losses ensure that the integrated trajectories
+reach the action and world-latent targets.
+The boundary loss penalizes normalized actions outside
+the valid robot range [amin, amax]:
+Lbound = 1
+H
+PH
+i=1
+ ∥[ ˆAi −amax]+∥2
+2
++ ∥[amin −ˆAi]+∥2
+2
+
+.
+(17)
+The full objective is
+L = Lflow
+A
++ λZLflow
+Z
++ λAepLep
+A
++ λZepLep
+Z + λboundLbound.
+(18)
+At inference, WorldBind integrates the learned fields from
+A0 = Asrc and Z0 = Zsrc and executes the generated action
+chunk under the closed-loop protocol used in evaluation.
+4. Experiments
+4.1. Experimental Setup
+LIBERO.
+We evaluate WorldBind on the four standard
+LIBERO suites: Spatial, Object, Goal, and Long. Each suite
+contains 10 language-conditioned tasks, and we evaluate 50
+rollouts per task, resulting in 500 rollouts per suite. Table 1
+reports publicly available VLA results together with World-
+Bind for context. The controlled ablations in Tables 2–4 are
+run in our codebase; each variant is trained for 10 epochs
+under the same task list and evaluation protocol.
+UR5e real-robot drawing.
+We further evaluate physical-
+detail fidelity on a UR5e drawing setup with circle, square,
+and heart tasks. Each task has 10 task-specific demonstra-
+tions, giving 30 demonstrations in total. Every real-robot
+method in Table 5 is trained once on this same demonstra-
+tion set. At inference, each policy predicts a 10-step action
+chunk and executes 5 steps before replanning. Each action
+step contains planar pen-tip displacement (∆x, ∆y) and a
+discrete pen up/down state. The continuous flow objective is
+applied to the planar displacement; pen contact is predicted
+by a binary head and thresholded by the controller into pen-
+up or pen-down height. For each task and method, we report
+results over 10 rollouts.
+Model setup.
+We initialize the planner from SmolVLM-
+500M-Instruct and randomly initialize the WorldBind head.
+The Action and Consequence streams each predict a horizon
+of 10 future steps. BindFlow has 12 blocks, hidden size 512,
+Figure 4. UR5e real-robot drawing examples. Representative
+real-robot drawing rollouts visualized from third-view and first-
+view cameras. Additional videos are provided in the supplementary
+material.
+and 8 attention heads. We use a frozen V-JEPA2.1 ViT-B/16
+world encoder with 80M parameters and 384 × 384 input
+resolution. The WorldBind head is trained with learning
+rate 5 × 10−5; the VLM planner is frozen for the first 1000
+optimizer steps and is then unfrozen with a 0.1× learning-
+rate multiplier.
+Metrics.
+LIBERO performance is reported as task success
+rate. For UR5e drawing, success rate alone is not sufficient
+because a policy can move the pen while leaving the wrong
+trace. We therefore use two trajectory metrics. Given an
+executed planar trace P = {pi}T
+i=1 and a reference trace
+G = {gj}T
+j=1, N-DTW is
+N-DTW(P, G) =
+minπ
+P
+(i,j)∈π ∥pi −gj∥2
+|π| dbbox(G)
+,
+(19)
+where π is the DTW alignment path and dbbox(G) is the
+diagonal of the reference bounding box. N-DTW measures
+shape-level trajectory error while allowing small timing off-
+sets. Mean Drift measures average geometric deviation over
+normalized task progress,
+MeanDrift(P, G) = 1
+T
+T
+X
+t=1
+∥pt −gt∥2.
+(20)
+
+
+Lower values indicate better physical trace fidelity.
+4.2. Main Results on LIBERO
+Table 1 compares WorldBind with recent VLA policies on
+the four standard LIBERO suites. With a compact 0.5B-scale
+planner, WorldBind achieves 96.3 Avg, matching DD-VLA
+at 7B and remaining competitive with much larger 4B–9B
+models. It also outperforms several compact baselines by a
+large margin, including SmolVLA by 7.5 points, VLA-OS
+by 10.7 points, UniAct by 18.5 points, and Diffusion Policy
+by 23.9 points.
+The gains are especially clear on long-horizon tasks.
+WorldBind reaches 92.4 on Long, outperforming π0 by 7.2
+points, SmolVLA by 15.4 points, and π0-FAST by 32.2
+points. Together with 97.4 on Spatial and 98.8 on Object,
+these results indicate that WorldBind retains strong spatial
+and object grounding while improving long-horizon physical
+consistency under a small backbone budget.
+4.3. Ablation Studies
+All ablations are controlled variants of full WorldBind. We
+keep the planner, action horizon, task list, training schedule,
+and evaluation protocol fixed, and remove or replace only
+the component being tested.
+Consequence grounding.
+Table 2 tests whether the gain
+comes from future-world supervision or merely from a larger
+action head. Removing the Consequence stream gives 91.1
+Avg. Increasing the action head from 83M to 187.6M pa-
+rameters (hidden size 512 to 768) only improves Avg to
+91.5. In contrast, WorldBind reaches 96.3 with a 111M head,
+improving Goal and Long by 5.6 and 6.2 points over the
+wider action-only variant. This shows that the gain comes
+from coupling action generation with future world-latent
+prediction, not from head capacity.
+Three-stream mask.
+Table 3 removes only the structured
+stream/horizon mask while keeping the same BindFlow joint-
+attention architecture. Without the mask, future world/action
+positions become visible and the Semantic Plan is no longer
+a closed intent anchor. Performance drops to 90.5 Avg,
+with Long falling to 78.8. Restoring the mask improves
+Avg by 5.8 points and Long by 13.6 points, showing that
+joint attention needs explicit information boundaries to avoid
+shortcut dependencies in long-horizon execution.
+RAMP initialization.
+Table 4 compares different Action
+sources under the same BindFlow generator. A pure noise
+prior starts far from structured robot motion and reaches
+only 75.6 Avg. An action-memory prior improves to 86.3
+Avg, but can propagate stale history. RAMP achieves 96.3
+Avg, improving over noise and action memory by 20.7 and
+10.0 points, respectively. The largest gain appears on Long,
+Table 1. LIBERO comparison. Publicly reported success rates
+on four standard LIBERO suites and our result. The B column
+reports VLM backbone scale in billions. Results of π0, π0-FAST,
+and Diffusion Policy are from [20], GR00T-N1 from [44], UniAct
+from [33], and π0.5 from [37]. †Trained from scratch. ∗Zero-shot.
+Model
+B
+Spatial Object Goal Long Avg
+Large Models (≥4B)
+UniVLA [4]
+7
+96.5
+96.8
+95.6
+92.0 95.2
+FlowVLA [74]
+8.5
+93.2
+95.0
+91.6
+72.6 88.1
+UnifiedVLA [51]
+8.5
+95.4
+98.8
+93.6
+94.0 95.5
+OpenVLA [19]
+7
+84.7
+88.4
+79.2
+53.7 76.5
+OpenVLA-OFT [20]
+7
+97.6
+98.4
+97.9
+94.5 97.1
+DD-VLA [25]
+7
+97.2
+99.4
+96.8
+92.2 96.4
+MemoryVLA [42]
+7
+98.4
+98.4
+96.4
+93.4 96.7
+PD-VLA [46]
+7
+95.5
+96.7
+94.9
+91.7 94.7
+MolmoAct [22]
+7
+87.0
+95.4
+87.6
+77.2 86.6
+ThinkAct [16]
+7
+88.3
+91.4
+87.1
+70.9 84.4
+CoT-VLA [68]
+7
+87.5
+91.6
+87.6
+69.0 81.1
+WorldVLA [5]
+7
+87.6
+96.2
+83.4
+60.0 81.8
+TraceVLA [72]
+7
+84.6
+85.2
+75.1
+54.1 74.8
+FPC-VLA [57]
+7
+87.0
+92.0
+86.2
+82.2 86.9
+4D-VLA [63]
+4
+88.9
+95.2
+90.9
+79.1 88.6
+Small Models (<4B)
+SpatialVLA [38]
+3.5
+88.2
+89.9
+78.6
+55.5 78.1
+π0 [2]
+3
+96.8
+98.8
+95.8
+85.2 94.2
+π0-FAST [36]
+3
+96.4
+96.8
+88.6
+60.2 85.5
+π0.5 [1]
+3
+98.8
+98.2
+98.0
+92.4 96.9
+NORA-Long [17]
+3
+92.2
+95.4
+89.4
+74.6 87.9
+SmolVLA [43]
+2.2
+93.0
+94.0
+91.0
+77.0 88.8
+GR00T-N1 [35]
+2
+94.4
+97.6
+93.0
+90.6 93.9
+GraspVLA∗[9]
+1.8
+–
+94.1
+91.2
+82.0
+–
+FLOWER [39]
+1
+97.5
+99.1
+96.1
+94.9 96.9
+Tiny Models (<1B)
+X-VLA [71]
+0.9
+98.2
+98.6
+97.8
+97.6 98.1
+Seer† [50]
+0.3
+–
+–
+–
+78.7
+–
+VLA-OS [14]
+0.5
+87.0
+96.5
+92.7
+66.0 85.6
+UniAct [70]
+0.5
+77.0
+87.0
+77.0
+70.0 77.8
+Diffusion Policy† [8]
+–
+78.3
+92.5
+68.3
+50.5 72.4
+WorldBind
+0.5
+97.4
+98.8
+96.6
+92.4 96.3
+Table 2. Controlled ablation: Consequence grounding. Starting
+from full WorldBind, we remove the Consequence stream. The
+wide action-only variant controls for head capacity.
+Method
+Head
+Spatial Object Goal Long Avg
+WorldBind w/o Consequence
+83M
+93.2
+95.4 90.8
+84.8 91.1
+WorldBind w/o Consequence (wide) 187.6M
+93.2
+95.4 91.0
+86.2 91.5
+WorldBind
+111M
+97.4
+98.8 96.6
+92.4 96.3
+where RAMP improves over noise by 34.2 points and over
+action memory by 14.6 points, highlighting the importance
+of reliability-aware initialization for extended execution.
+4.4. Real-Robot Physical Trace Evaluation
+The UR5e drawing benchmark tests physical trace fidelity,
+not just pen motion. Fig. 4 shows representative third-view
+and first-view executions. Fig. 5 shows WorldBind’s board
+
+
+Table 3. Controlled ablation: Three-stream mask. Starting from
+full WorldBind, we remove only the structured stream/horizon
+mask. Both rows use RAMP and 6 generation steps; “w/o mask”
+keeps BindFlow joint attention.
+Method
+Spatial
+Object
+Goal
+Long
+Avg
+BindFlow w/o mask
+95.2
+96.4
+91.4
+78.8
+90.5
+BindFlow
+97.4
+98.8
+96.6
+92.4
+96.3
+Table 4. Controlled ablation: RAMP initialization. Starting from
+full WorldBind, we replace only the Action source. All rows use
+the same BindFlow generator and 6-step generation budget.
+Prior
+Spatial Object Goal Long
+Avg
+Noise prior
+82.8
+85.2
+76.2
+58.2
+75.6
+Action-memory prior
+89.4
+91.6
+86.4
+77.8
+86.3
+RAMP prior
+97.4
+98.8
+96.6
+92.4
+96.3
+Figure 5. WorldBind real-robot drawing examples. Represen-
+tative UR5e executions of WorldBind on the circle, square, and
+heart tasks. The board traces show the physical marks left by the
+executed policy.
+Figure 6. Representative real-robot trace overlays. One rollout
+per method is overlaid for each drawing task. The dashed curve
+denotes the reference trace. Quantitative results are averaged over
+10 rollouts per task and reported in Table 5.
+traces, and Fig. 6 overlays one rollout per method. Table 5
+reports averages over 10 rollouts per task.
+WorldBind achieves the lowest trace error, with 0.037 N-
+DTW and 0.85 cm Mean Drift. Compared with the strongest
+external baseline, SmolVLA-0.5B, WorldBind reduces N-
+DTW from 0.055 to 0.037 and Mean Drift from 1.15 cm
+to 0.85 cm, corresponding to 32.7% and 26.1% relative im-
+provements. ACT remains bounded but visibly deforms the
+target shapes, giving 0.141 N-DTW and 3.02 cm Mean Drift.
+Diffusion Policy and the π0 family often reach the workspace
+but fail to preserve trace geometry, producing higher errors
+Table 5. Real-robot physical trace metrics. Results are averaged
+over circle, square, and heart tasks with 10 rollouts per task. N-
+DTW and Mean Drift measure trace error; lower is better.
+Model
+Steps
+N-DTW ↓
+Mean Drift (cm) ↓
+ACT
+1
+0.141
+3.02
+Diffusion Policy
+8
+0.344
+6.83
+π0
+10
+0.334
+5.71
+π0-FAST
+10
+0.425
+9.14
+π0.5
+10
+0.298
+5.14
+SmolVLA-0.5B
+10
+0.055
+1.15
+WorldBind w/o Consequence
+6
+0.115
+2.27
+WorldBind w/o RAMP
+6
+0.049
+1.09
+WorldBind
+6
+0.037
+0.85
+of 0.298–0.425 N-DTW and 5.14–9.14 cm Mean Drift.
+The final rows isolate the two WorldBind components on
+the real robot. Removing the Consequence stream increases
+error to 0.115 N-DTW and 2.27 cm Mean Drift, showing that
+action prediction without future-world grounding does not
+sufficiently constrain the physical trace. Removing RAMP
+gives a smaller degradation to 0.049 N-DTW and 1.09 cm
+Mean Drift. Thus, consequence grounding provides the
+main physical supervision, while RAMP further improves
+few-demonstration control by initializing the action flow
+from reliability-filtered motion memory.
+5. Conclusion
+WorldBind makes VLA actions consequence-aware through
+a masked generator that learns from latent transition supervi-
+sion while the Action stream uses only legal context. Com-
+bined with RAMP, it turns few-step action generation into
+reliability-filtered refinement and improves both LIBERO
+execution and UR5e trace fidelity. These results show that
+future-world supervision can ground actions during training
+without becoming an inference-time shortcut. WorldBind
+provides a practical interface from semantic intent to physi-
+cally grounded action.
+Limitations.
+Our real-robot study covers planar draw-
+ing only; contact-rich manipulation such as grasping or
+drawer opening is evaluated only in simulation (LIBERO),
+and LIBERO-Plus, SimplerEnv, and CALVIN remain to be
+tested. Table 1 uses published numbers rather than re-runs,
+our results come from a single training seed, we do not report
+wall-clock latency, and we have not yet analyzed what the
+consequence latents and the reliability map ρψ learn.
+Acknowledgments and Disclosure of Funding
+We thank the College of Smart Agriculture (College of Ar-
+tificial Intelligence), Nanjing Agricultural University, for
+supporting this work. The authors declare no competing
+interests.
+
+
+References
+[1] Kevin Black, Noah Brown, James Darpinian, Karan Dhabalia,
+Danny Driess, Adnan Esmail, Michael Robert Equi, Chelsea
+Finn, Niccolo Fusai, Manuel Y. Galliker, et al. π0.5: a vision-
+language-action model with open-world generalization. In
+Conference on Robot Learning, 2025. 1, 3, 7
+[2] Kevin Black, Noah Brown, Danny Driess, Adnan Esmail,
+Michael Robert Equi, Chelsea Finn, Niccolo Fusai, Lachy
+Groom, Karol Hausman, Brian Ichter, et al. π0: A vision-
+language-action flow model for general robot control. In
+Robotics: Science and Systems, 2025. 7
+[3] Anthony Brohan, Noah Brown, Justice Carbajal, Yevgen
+Chebotar, Xi Chen, Krzysztof Choromanski, Tianli Ding,
+Danny Driess, Avinava Dubey, Chelsea Finn, et al. RT-2:
+Vision-language-action models transfer web knowledge to
+robotic control. In Conference on Robot Learning, 2023. 1, 3
+[4] Qingwen Bu, Yanting Yang, Jisong Cai, Shenyuan Gao,
+Guanghui Ren, Maoqing Yao, Ping Luo, and Hongyang Li.
+Learning to act anywhere with task-centric latent actions. In
+Robotics: Science and Systems, 2025. 7
+[5] Jun Cen, Chaohui Yu, Hangjie Yuan, Yuming Jiang, Siteng
+Huang, Jiayan Guo, Xin Li, Yibing Song, Hao Luo, Fan
+Wang, et al. WorldVLA: Towards autoregressive action world
+model, 2025. arXiv preprint arXiv:2506.21539. 2, 3, 7
+[6] Jun Cen, Siteng Huang, Yuqian Yuan, Kehan Li, Hangjie
+Yuan, Chaohui Yu, Bohan Hou, Yuming Jiang, Jiayan Guo,
+Xin Li, et al. WorldVLA: A unified vision-language-action
+and world model. In Advances in Neural Information Pro-
+cessing Systems, 2026. 2
+[7] Jialei Chen, Kai Wang, Kang Chen, Shuaihang Chen, Feng
+Gao, Wenhao Tang, Zhiyuan Li, Weilin Liu, Zhuyu Yao,
+Boxun Li, et al. LaWAM: Latent world action models for
+efficient dynamics-aware robot policies. In Conference on
+Robot Learning, 2026. 3
+[8] Cheng Chi, Siyuan Feng, Yilun Du, Zhenjia Xu, Eric
+Cousineau, Benjamin Burchfiel, and Shuran Song. Diffu-
+sion policy: Visuomotor policy learning via action diffusion.
+In Robotics: Science and Systems, 2023. 3, 7
+[9] Shengliang Deng, Mi Yan, Songlin Wei, Haixin Ma, Yuxin
+Yang, Jiayi Chen, Zhiqi Zhang, Taoyu Yang, Xuheng Zhang,
+Heming Cui, et al. GraspVLA: a grasping foundation model
+pre-trained on billion-scale synthetic action data. In Confer-
+ence on Robot Learning, pages 1004–1029, 2025. 7
+[10] Yilun Du, Sherry Yang, Bo Dai, Hanjun Dai, Ofir Nachum,
+Joshua Tenenbaum, Dale Schuurmans, and Pieter Abbeel.
+Learning universal policies via text-guided video generation.
+In Advances in Neural Information Processing Systems, 2023.
+1, 3
+[11] Haoquan Fang, Jiafei Duan, Donovan Clay, Sam Wang, Shuo
+Liu, Weikai Huang, Xiang Fan, Wei-Chuan Tsai, Shirui Chen,
+Yi Ru Wang, et al. MolmoAct2: Action reasoning models for
+real-world deployment. In Conference on Robot Learning,
+2026. 1, 3
+[12] Yixu Feng, Zinan Zhao, Yanxiang Ma, Chenghao Xia, Cheng-
+bin Du, Yunke Wang, and Chang Xu. See what matters:
+Differentiable grid sample pruning for generalizable vision-
+language-action model. In International Conference on Ma-
+chine Learning, 2026. 3
+[13] Pete Florence, Corey Lynch, Andy Zeng, Oscar Ramirez,
+Ayzaan Wahid, Laura Downs, Adrian Wong, Johnny Lee,
+Igor Mordatch, and Jonathan Tompson. Implicit behavioral
+cloning. In Conference on Robot Learning, 2021. 3
+[14] Chongkai Gao, Zixuan Liu, Zhenghao Chi, Junshan Huang,
+Xin Fei, Yiwen Hou, Yuxuan Zhang, Yudi Lin, Zhirui Fang,
+and Lin Shao. VLA-OS: Structuring and dissecting planning
+representations and paradigms in vision-language-action mod-
+els. In Advances in Neural Information Processing Systems,
+2025. 7
+[15] Jonathan Ho, Ajay Jain, and Pieter Abbeel. Denoising diffu-
+sion probabilistic models. In Advances in Neural Information
+Processing Systems, 2020. 2, 3
+[16] Chi-Pin Huang, Yueh-Hua Wu, Min-Hung Chen, Yu-
+Chiang Frank Wang, and Fu-En Yang. ThinkAct: Vision-
+language-action reasoning via reinforced visual latent plan-
+ning. In Advances in Neural Information Processing Systems,
+2025. 7
+[17] Chia-Yu Hung, Qi Sun, Pengfei Hong, Amir Zadeh, Chuan Li,
+U-Xuan Tan, Navonil Majumder, and Soujanya Poria. NORA:
+A small open-sourced generalist vision language action model
+for embodied tasks, 2025. arXiv preprint arXiv:2504.19854.
+7
+[18] Jindou Jia, Gen Li, Xiangyu Chen, Tuo An, Yuxuan Hu,
+Jingliang Li, Xinying Guo, and Jianfei Yang. Action-to-action
+flow matching. In Robotics: Science and Systems, 2026. 2, 3,
+4
+[19] Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, Ted Xiao,
+Ashwin Balakrishna, Suraj Nair, Rafael Rafailov, Ethan Fos-
+ter, Grace Lam, Pannag Sanketi, et al. OpenVLA: An open-
+source vision-language-action model. In Conference on Robot
+Learning, 2024. 1, 3, 7
+[20] Moo Jin Kim, Chelsea Finn, and Percy Liang. Fine-tuning
+vision-language-action models: Optimizing speed and suc-
+cess. In Robotics: Science and Systems, 2025. 1, 3, 7
+[21] Moo Jin Kim, Yihuai Gao, Tsung-Yi Lin, Yen-Chen Lin,
+Yunhao Ge, Grace Lam, Percy Liang, Shuran Song, Ming-Yu
+Liu, Chelsea Finn, et al. Cosmos Policy: Fine-tuning video
+models for visuomotor control and planning. In International
+Conference on Learning Representations, 2026. 1, 3
+[22] Jason Lee, Jiafei Duan, Haoquan Fang, Yuquan Deng, Shuo
+Liu, Boyang Li, Bohan Fang, Jieyu Zhang, Yi Ru Wang,
+Sangho Lee, et al. MolmoAct: Action reasoning models that
+can reason in space. In IEEE International Conference on
+Robotics and Automation, 2026. 7
+[23] Lin Li, Qihang Zhang, Yiming Luo, Shuai Yang, Ruilin Wang,
+Luyao Zhang, Mingrui Yu, Zelin Gao, Nan Xue, Boyu Zhou,
+et al. Causal world modeling for robot control. In Robotics:
+Science and Systems, 2026. 2, 3
+[24] Wei Li, Jizhihui Liu, Yixing Li, Junwen Tong, Rui Shao,
+and Liqiang Nie. ConsisVLA-4D: Advancing spatiotemporal
+consistency in efficient 3D-perception and 4D-reasoning for
+robotic manipulation. In Proceedings of the IEEE/CVF Con-
+ference on Computer Vision and Pattern Recognition, 2026.
+1, 3
+
+
+[25] Zhixuan Liang, Yizhuo Li, Tianshuo Yang, Chengyue Wu,
+Sitong Mao, Liuao Pei, Tian Nian, Shunbo Zhou, Xiaokang
+Yang, Jiangmiao Pang, et al. Discrete diffusion VLA: Bring-
+ing discrete diffusion to action decoding in vision-language-
+action policies. In International Conference on Machine
+Learning, 2026. 7
+[26] Juyi Lin, Amir Taherin, Arash Akbari, Arman Akbari, Lei
+Lu, Guangyu Chen, Taskin Padir, Xiaomeng Yang, Jayanth
+Srinivasa, Xue Lin, et al. Vision-language-action model opti-
+mization for real-time robotic manipulation. In International
+Conference on Artificial Neural Networks, 2026. 3
+[27] Yiran Ling, Qing Lian, Jinghang Li, Qing Jiang, Tian-
+ming Zhang, Xiaoke Jiang, Chuanxiu Liu, Jie Liu, and Lei
+Zhang. Guide, Think, Act: Interactive embodied reason-
+ing in vision-language-action models, 2026. arXiv preprint
+arXiv:2605.13632. 1, 3
+[28] Yaron Lipman, Ricky T. Q. Chen, Heli Ben-Hamu, Maximil-
+ian Nickel, and Matthew Le. Flow matching for generative
+modeling. In International Conference on Learning Repre-
+sentations, 2023. 2, 3
+[29] Xingchao Liu, Chengyue Gong, and Qiang Liu. Flow straight
+and fast: Learning to generate and transfer data with rectified
+flow. In International Conference on Learning Representa-
+tions, 2023. 2, 3
+[30] Yang Liu, Pengxiang Ding, Tengyue Jiang, Xudong Wang,
+Wenxuan Song, Minghui Lin, Han Zhao, Hongyin Zhang,
+Zifeng Zhuang, Wei Zhao, et al. MMaDA-VLA: Large diffu-
+sion vision-language-action model with unified multi-modal
+instruction and generation. In Proceedings of the 34th ACM
+International Conference on Multimedia, 2026. 2, 3
+[31] Cheng Lu, Yuhao Zhou, Fan Bao, Jianfei Chen, Chongxuan
+Li, and Jun Zhu. DPM-Solver: A fast ODE solver for dif-
+fusion probabilistic model sampling in around 10 steps. In
+Advances in Neural Information Processing Systems, 2022. 3
+[32] Hao Luo, Wanpeng Zhang, Yicheng Feng, Sipeng Zheng,
+Haiweng Xu, Chaoyi Xu, Ziheng Xi, Yuhui Fu, and Zongqing
+Lu. Being-H0.7: A latent world-action model from egocentric
+videos, 2026. arXiv preprint arXiv:2605.00078. 3
+[33] Yuankai Luo, Woping Chen, Tong Liang, Baiqiao Wang, and
+Zhenguo Li. SimVLA: A simple VLA baseline for robotic
+manipulation, 2026. arXiv preprint arXiv:2602.18224. 1, 3, 7
+[34] Teli Ma, Jia Zheng, Zifan Wang, Chunli Jiang, Andy Cui,
+Junwei Liang, and Shuo Yang. DiT4DiT: Jointly modeling
+video dynamics and actions for generalizable robot control,
+2026. arXiv preprint arXiv:2603.10448. 2, 3
+[35] NVIDIA, Johan Bjorck, Fernando Casta˜neda, Nikita Cherni-
+adev, Xingye Da, Runyu Ding, Linxi Fan, Yu Fang, Dieter
+Fox, Fengyuan Hu, et al. GR00T N1: An open foundation
+model for generalist humanoid robots, 2025. arXiv preprint
+arXiv:2503.14734. 1, 3, 7
+[36] Karl Pertsch, Kyle Stachowicz, Brian Ichter, Danny Driess,
+Suraj Nair, Quan Vuong, Oier Mees, Chelsea Finn, and
+Sergey Levine. FAST: Efficient action tokenization for vision-
+language-action models. In Robotics: Science and Systems,
+2025. 7
+[37] Physical Intelligence. openpi. https://github.com/
+Physical-Intelligence/openpi, 2025. 7
+[38] Delin Qu, Haoming Song, Qizhi Chen, Yuanqi Yao, Xinyi
+Ye, Jiayuan Gu, Zhigang Wang, Yan Ding, Bin Zhao, Dong
+Wang, et al. SpatialVLA: Exploring spatial representations
+for visual-language-action models. In Robotics: Science and
+Systems, 2025. 7
+[39] Moritz Reuss, Hongyi Zhou, Marcel R¨uhle, ¨Omer Erdinc¸
+Ya˘gmurlu, Fabian Otto, and Rudolf Lioutikov. FLOWER:
+Democratizing generalist robot policies with efficient vision-
+language-flow models. In Conference on Robot Learning,
+2025. 1, 3, 7
+[40] Tim Salimans and Jonathan Ho. Progressive distillation for
+fast sampling of diffusion models. In International Confer-
+ence on Learning Representations, 2022. 3
+[41] Hao Shi, Weiye Li, Bin Xie, Yulin Wang, Renping Zhou,
+Tiancai Wang, Xiangyu Zhang, Ping Luo, and Gao Huang.
+MemoryVLA++: Temporal modeling via memory and imagi-
+nation in vision-language-action models, 2026. arXiv preprint
+arXiv:2606.09827. 2, 3
+[42] Hao Shi, Bin Xie, Yingfei Liu, Lin Sun, Fengrong Liu, Tian-
+cai Wang, Erjin Zhou, Haoqiang Fan, Xiangyu Zhang, and
+Gao Huang. MemoryVLA: Perceptual-cognitive memory in
+vision-language-action models for robotic manipulation. In
+International Conference on Learning Representations, 2026.
+7
+[43] Mustafa Shukor, Dana Aubakirova, Francesco Capuano,
+Pepijn Kooijmans, Steven Palma, Adil Zouitine, Michel
+Aractingi, Caroline Pascal, Martino Russi, Andres Marafi-
+oti, et al. SmolVLA: A vision-language-action model for
+affordable and efficient robotics, 2025.
+arXiv preprint
+arXiv:2506.01844. 1, 3, 7
+[44] Haoming Song, Delin Qu, Yuanqi Yao, Qizhi Chen, Qi
+Lv, Yiwen Tang, Modi Shi, Guanghui Ren, Maoqing Yao,
+Bin Zhao, et al.
+Hume: Introducing system-2 thinking
+in visual-language-action model, 2025.
+arXiv preprint
+arXiv:2505.21432. 7
+[45] Jiaming Song, Chenlin Meng, and Stefano Ermon. Denoising
+diffusion implicit models. In International Conference on
+Learning Representations, 2021. 2, 3
+[46] Wenxuan Song, Jiayi Chen, Pengxiang Ding, Han Zhao, Wei
+Zhao, Zhide Zhong, Zongyuan Ge, Zhijun Li, Donglin Wang,
+Lujia Wang, et al. PD-VLA: Accelerating vision-language-
+action model integrated with action chunking via parallel
+decoding. In IEEE/RSJ International Conference on Intelli-
+gent Robots and Systems, pages 13162–13169, 2025. 7
+[47] Yang Song, Prafulla Dhariwal, Mark Chen, and Ilya Sutskever.
+Consistency models. In International Conference on Machine
+Learning, 2023. 3
+[48] Guoheng Sun, Tingting Du, Kaixi Feng, Chenxiang Luo,
+Xingguo Ding, Zheyu Shen, Ziyao Wang, Yexiao He, and Ang
+Li. ROCKET: Residual-oriented multi-layer alignment for
+spatially-aware vision-language-action models. In Advances
+in Neural Information Processing Systems, 2026. 1, 3
+[49] Jingwen Sun, Wenyao Zhang, Zekun Qi, Shaojie Ren, Zezhi
+Liu, Hanxin Zhu, Guangzhong Sun, Xin Jin, and Zhibo Chen.
+VLA-JEPA: Enhancing vision-language-action model with
+latent world model. In European Conference on Computer
+Vision, 2026. 2, 3
+
+
+[50] Yang Tian, Sizhe Yang, Jia Zeng, Ping Wang, Dahua Lin,
+Hao Dong, and Jiangmiao Pang. Predictive inverse dynamics
+models are scalable learners for robotic manipulation. In
+International Conference on Learning Representations, 2025.
+7
+[51] Yuqi Wang, Xinghang Li, Wenxuan Wang, Junbo Zhang,
+Yingyan Li, Yuntao Chen, Xinlong Wang, and Zhaoxiang
+Zhang. Unified vision-language-action model. In Interna-
+tional Conference on Learning Representations, 2026. 7
+[52] Xiao-Ming Wu, Bin Fan, Kang Liao, Jian-Jian Jiang, Runze
+Yang, Yihang Luo, Zhonghua Wu, Wei-Shi Zheng, and
+Chen Change Loy. VLANeXt: Recipes for building strong
+VLA models. In International Conference on Machine Learn-
+ing, 2026. 3
+[53] Junjin Xiao, Dongyang Li, Yandan Yang, Shuang Zeng, Tong
+Lin, Xinyuan Chang, Feng Xiong, Mu Xu, Xing Wei, Zhi-
+heng Ma, et al. Learning action manifold with multi-view
+latent priors for robotic manipulation, 2026. arXiv preprint
+arXiv:2605.11832. 3
+[54] Siyu Xu, Yunke Wang, Chenghao Xia, Dihao Zhu, Tao Huang,
+and Chang Xu. VLA-Cache: Efficient vision-language-action
+manipulation via adaptive token caching. In Advances in
+Neural Information Processing Systems, 2025. 1, 3
+[55] Fuxiang Yang, Donglin Di, Lulu Tang, Xuancheng Zhang, Lei
+Fan, Hao Li, Wei Chen, Tonghua Su, and Baorui Ma. Chain of
+world: World model thinking in latent motion. In Proceedings
+of the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, 2026. 3
+[56] Pei Yang, Hai Ci, Yanzhe Chen, Qi Lv, Han Cai, and
+Mike Zheng Shou. ActionMap: Robot policy learning via
+voxel action heatmap, 2026. arXiv preprint arXiv:2606.06904.
+1, 3
+[57] Yifan Yang, Zhixiang Duan, Tianshi Xie, Fuyu Cao, Pinxi
+Shen, Peili Song, Chenyang Zhao, Piaopiao Jin, Guokang
+Sun, Shaoqing Xu, et al.
+FPC-VLA: A vision-language-
+action framework with a supervisor for failure prediction and
+correction, 2025. arXiv preprint arXiv:2509.04018. 7
+[58] Yi Yang, Xueqi Li, Yiyang Chen, Jin Song, Yihan Wang,
+Zipeng Xiao, Jiadi Su, You Qiaoben, Pengfei Liu, and
+Zhijie Deng.
+Mantis: A versatile vision-language-action
+model with disentangled visual foresight. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, 2026. 1, 3
+[59] Jinhui Ye, Ning Gao, Senqiao Yang, Jinliang Zheng, Zix-
+uan Wang, Yuxin Chen, Pengguang Chen, Yilun Chen, Shu
+Liu, and Jiaya Jia. Less is more: Reducing complexity in
+vision-language-action systems. In European Conference on
+Computer Vision, 2026. 3
+[60] Cheng Yin, Yankai Lin, Wang Xu, Sikyuen Tam, Xiangrui
+Zeng, Zhiyuan Liu, and Zhouping Yin. DeepThinkVLA:
+Enhancing reasoning capability of vision-language-action
+models, 2025. arXiv preprint arXiv:2511.15669. 1, 3
+[61] Qize Yu, Jiadi You, Yuran Wang, Jiaqi Liang, Bowen Ping,
+Yang Tian, Yue Chen, Minghong Cai, Zeying Gong, Ruihai
+Wu, et al. AffordanceVLA: A vision-language-action model
+empowering action generation through affordance-aware un-
+derstanding, 2026. arXiv preprint arXiv:2606.06155. 1, 3
+[62] Tianyuan Yuan, Zibin Dong, Yicheng Liu, and Hang Zhao.
+Fast-WAM: Do world action models need test-time future
+imagination?, 2026. arXiv preprint arXiv:2603.16666. 2, 3
+[63] Jiahui Zhang, Yurui Chen, Yueming Xu, Ze Huang, Yanpeng
+Zhou, Yu-Jie Yuan, Xinyue Cai, Guowei Huang, Xingyue
+Quan, Hang Xu, et al.
+4D-VLA: Spatiotemporal vision-
+language-action pretraining with cross-scene calibration. In
+Advances in Neural Information Processing Systems, 2025. 7
+[64] Jingxuan Zhang, Yunta Hsieh, Zhongwei Wan, Haokun
+Lin, Xin Wang, Ziqi Wang, Yingtie Lei, and Mi Zhang.
+QuantVLA: Scale-calibrated post-training quantization for
+vision-language-action models.
+In Proceedings of the
+IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, 2026. 1, 3
+[65] Kaidong Zhang, Jian Zhang, Rongtao Xu, Yu Sun, Shuoshuo
+Xue, Youpeng Wen, Xiaoyu Guo, Minghao Guo, Weijia Li-
+ufu, Zihou Liu, et al. A1: A fully transparent open-source,
+adaptive and efficient truncated vision-language-action model,
+2026. arXiv preprint arXiv:2604.05672. 1, 3
+[66] Wenyao Zhang, Hongsi Liu, Zekun Qi, Yunnan Wang, Xin-
+qiang Yu, Jiazhao Zhang, Runpei Dong, Jiawei He, He Wang,
+Zhizheng Zhang, et al. DreamVLA: A vision-language-action
+model dreamed with comprehensive world knowledge. In
+Advances in Neural Information Processing Systems, 2025. 1,
+3
+[67] Zijian Zhang, Yuqing Jiang, Qian Cheng, Xiaofan Li, Si Liu,
+Ding Zhao, Ping Luo, Weitao Zhou, and Haibao Yu. Gaus-
+sianDream: A feed-forward 3D Gaussian world model for
+robotic manipulation, 2026. arXiv preprint arXiv:2605.20752.
+2, 3
+[68] Qingqing Zhao, Yao Lu, Moo Jin Kim, Zipeng Fu, Zhuoyang
+Zhang, Yecheng Wu, Zhaoshuo Li, Qianli Ma, Song Han,
+Chelsea Finn, et al. CoT-VLA: Visual chain-of-thought rea-
+soning for vision-language-action models. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 1702–1713, 2025. 7
+[69] Tony Z. Zhao, Vikash Kumar, Sergey Levine, and Chelsea
+Finn. Learning fine-grained bimanual manipulation with low-
+cost hardware. In Robotics: Science and Systems, 2023. 3
+[70] Jinliang Zheng, Jianxiong Li, Dongxiu Liu, Yinan Zheng,
+Zhihao Wang, Zhonghong Ou, Yu Liu, Jingjing Liu, Ya-
+Qin Zhang, and Xianyuan Zhan. Universal actions for en-
+hanced embodied foundation models.
+In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 22508–22519, 2025. 7
+[71] Jinliang Zheng, Jianxiong Li, Zhihao Wang, Dongxiu Liu,
+Xirui Kang, Yuchun Feng, Yinan Zheng, Jiayin Zou, Yilun
+Chen, Jia Zeng, et al. X-VLA: Soft-prompted transformer as
+scalable cross-embodiment vision-language-action model. In
+International Conference on Learning Representations, 2026.
+7
+[72] Ruijie Zheng, Yongyuan Liang, Shuaiyi Huang, Jianfeng
+Gao, Hal Daum´e III, Andrey Kolobov, Furong Huang, and
+Jianwei Yang. TraceVLA: Visual trace prompting enhances
+spatial-temporal awareness for generalist robotic policies. In
+International Conference on Learning Representations, 2025.
+7
+
+
+[73] Linqing Zhong, Yi Liu, Yifei Wei, Ziyu Xiong, Si Liu,
+and Guanghui Ren. ACoT-VLA: Action chain-of-thought
+for vision-language-action models. In Proceedings of the
+IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, 2026. 1, 3
+[74] Zhide Zhong, Haodong Yan, Junfeng Li, Xiangchen Liu, Xin
+Gong, Tianran Zhang, Wenxuan Song, Jiayi Chen, Xinhu
+Zheng, Hesheng Wang, et al. FlowVLA: Visual chain of
+thought-based motion reasoning for vision-language-action
+models, 2025. arXiv preprint arXiv:2508.18269. 7
+[75] Siyuan Zhou, Yilun Du, Jiaben Chen, Yandong Li, Dit-Yan
+Yeung, and Chuang Gan. RoboDreamer: Learning composi-
+tional world models for robot imagination. In International
+Conference on Machine Learning, 2024. 1, 3

@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-11</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-12</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 19 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-11 19:08:45 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-12 19:31:25 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日精选19篇论文，其中7篇精读、12篇速读，重点聚焦LLM循环精炼与机器人多模态智能体。最值得看的是LoopBit的低比特循环LLM（9.0分）与Unified-RUA将多模态推理和连续轨迹生成统一到机器人智能体（9.0分）；速读里SpecMotion、SHARP、Sight-RLT三篇8.0分论文则围绕机器人运动控制与视觉-语言-动作模型展开。普通读者可先读两篇精读文章了解核心思路，再按兴趣跟进机器人控制方向的速读文章。</p>
+<p>今日筛选 19 篇 VLA 论文，精读 7 篇、速读 12 篇，重点关注视觉-语言-动作模型在高效化与终身学习方面的突破。最值得看的是 AM-TEC 的“动作相关多模态令牌路由”与 GrowMoE 的“终身强化学习专家增长”两个方向，它们都涉及 8.0 分。普通读者可先看这两篇的精读笔记，再按兴趣补读速读中的灵巧手迁移与触觉融合工作。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -81,7 +81,7 @@
     <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="LoopBit: Low-Bit Looped LLMs Whose Loops Learn to Refine">LoopBit: Low-Bit Looped LLMs Whose Loops Learn to Refine</span></li><li><span class="dpr-home-dashboard-paper-title" title="Unified-RUA: Unifying Multimodal Reasoning and Continuous Trajectory Generation in a Robot-Use Agent">Unified-RUA: Unifying Multimodal Reasoning and Continuous Trajectory Generation in a Robot-Use Agent</span></li><li><span class="dpr-home-dashboard-paper-title" title="GeoRefiner: Geometry-Conditioned Plug-and-Play Action Refinement for Vision-Language-Action Models">GeoRefiner: Geometry-Conditioned Plug-and-Play Action Refinement for Vision-Language-Action Models</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="AM-TEC: Action-Relevant Multimodal Token Routing via Expert Choice in Vision-Language-Action Models">AM-TEC: Action-Relevant Multimodal Token Routing via Expert Choice in Vision-Language-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="GrowMoE: A Growing Mixture of Experts for Lifelong Reinforcement Learning of Vision-Language-Action Policies">GrowMoE: A Growing Mixture of Experts for Lifelong Reinforcement Learning of Vision-Language-Action Policies</span></li><li><span class="dpr-home-dashboard-paper-title" title="RoVLA: Hierarchical Ground-and-Align Post-Training for Video-Pretrained VLAs">RoVLA: Hierarchical Ground-and-Align Post-Training for Video-Pretrained VLAs</span></li></ul>
   </div>
   <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>4</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>3</strong></span></div>
 </section>
@@ -94,9 +94,9 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="SpecMotion: Toward Open-Ended Robot Motion Control">SpecMotion: Toward Open-Ended Robot Motion Control</span></li><li><span class="dpr-home-dashboard-paper-title" title="SHARP: Surgical Hybrid Asymmetric Residual Policy with Visuomotor Reinforcement Learning">SHARP: Surgical Hybrid Asymmetric Residual Policy with Visuomotor Reinforcement Learning</span></li><li><span class="dpr-home-dashboard-paper-title" title="Sight-RLT: Control-Oriented RL Tokens from Vision-Language-Action Models">Sight-RLT: Control-Oriented RL Tokens from Vision-Language-Action Models</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="SG2Dex: Transferring Gripper VLAs to Dexterous Hands via Selective Adaptation">SG2Dex: Transferring Gripper VLAs to Dexterous Hands via Selective Adaptation</span></li><li><span class="dpr-home-dashboard-paper-title" title="KIWI: An Adaptive Robot Policy with Key-Interval World Imagination">KIWI: An Adaptive Robot Policy with Key-Interval World Imagination</span></li><li><span class="dpr-home-dashboard-paper-title" title="EvoTac-VLA: Unifying Interaction Foresight and Contact Dynamics Awareness for Visuotactile Manipulation">EvoTac-VLA: Unifying Interaction Foresight and Contact Dynamics Awareness for Visuotactile Manipulation</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>11</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>12</strong></span></div>
 </section>
 </div>
 

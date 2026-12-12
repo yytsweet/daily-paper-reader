@@ -1,0 +1,2298 @@
+RoboMOPD: Interaction-Efficient Multi-Teacher
+On-Policy Distillation
+for Flow-Based Vision-Language-Action Models
+Xinyu Zhou1,*,†, Jie Peng2,*, Yifan Li1,*, Bo Yan3, Song Wang3, Yu Kong1, Xiaobo Tan1, Tianlong Chen4
+1Michigan State University
+2Foci Labs
+3University of Central Florida
+4University of North Carolina at Chapel Hill
+Abstract—Task-specific post-training yields specialized vision-
+language-action (VLA) models whose capabilities remain frag-
+mented across separate checkpoints. We formulate consolidating
+them into one shared policy as multi-teacher on-policy distil-
+lation (MOPD) under a tight, shared environment interaction
+budget, querying specialists along closed-loop student rollouts
+while jointly targeting average success and worst-case specialist
+shortfalls. However, costly robot rollouts limit trajectories—and
+thus supervision—per round, while uneven task progress leaves
+lagging groups behind under uniform budgets. We propose Robo-
+MOPD, an interaction-efficient framework for flow-based VLAs
+that pairs task-routed analytic-KL flow distillation with two
+complementary mechanisms. Exploiting the decoupling between
+environment interaction and conditional flow generation, rollout
+reuse performs multiple student updates per round on retained
+observations while refreshing flow states and teacher targets.
+Rollout allocation calibrates progress against each specialist,
+redirecting rollout quotas and synchronized training query shares
+toward lagging groups at a fixed budget. On RoboTwin 2.0 and
+LIBERO—consolidating π0.5 SFT and GR00T RL specialists—
+at matched trajectory budgets, RoboMOPD improves interval-
+averaged success over standard MOPD by 15.8 and 6.2 percent-
+age points, respectively, while reducing the average maximum
+teacher-student gap by roughly 40%, with component analy-
+ses isolating each mechanism’s role. Project page: https://
+zh-xinyu.github.io/robomopd-page
+I. INTRODUCTION
+Vision-language-action (VLA) models provide a common
+policy architecture for diverse robotic manipulation tasks [1–
+4]. Achieving high task reliability, however, typically requires
+task-specific post-training via supervised fine-tuning (SFT) or
+reinforcement learning (RL), leaving specialized capabilities
+fragmented across separate checkpoints [1, 5]. Deploying
+these capabilities across tasks requires maintaining multiple
+models and selecting the appropriate specialist at test time.
+We therefore study how to consolidate these independently
+post-trained specialists into a single shared VLA policy over
+their target tasks (Fig. 1).
+Policy distillation offers a natural way to transfer specialist
+behaviors into a shared student [6, 7]. In closed-loop robot
+control, however, the student’s actions govern its subsequent
+observations, creating a state-distribution mismatch relative to
+* These authors contributed equally.
+† Corresponding author: Xinyu Zhou (zhouxi63@msu.edu).
+Multiple specialists → one shared VLA
+Multi-teacher on-policy distillation (MOPD)
+Task group 1
+Specialist 1
+Task group 2
+Specialist 2
+Task group K
+Specialist K
+…
+Task-routed supervision
+Shared VLA
+student
+Actions
+Observations
+Multi-task robot environments
+…
+Learn across tasks with limited interaction
+Costly robot rollouts
+Repeated inference and execution
+Limited rollout budget
+Shared across task groups
+Fig. 1. Multi-task specialist consolidation with limited robot
+interaction. Separately post-trained specialists provide supervision
+for one shared VLA across their task groups; only the student
+is deployed. Robot rollouts require repeated policy inference and
+environment execution, and task groups share a limited rollout budget.
+The illustrated operations are schematic examples.
+teacher trajectories [8]. On-policy distillation (OPD) resolves
+this mismatch by querying teacher supervision directly on
+student-visited observations [9]. Yet collecting closed-loop
+robot rollouts is expensive because it repeatedly interleaves
+VLA inference with environment execution and physical or
+simulator resets [5, 10], forcing multi-task learning to operate
+under a tight, shared interaction budget. To our knowledge,
+we are the first to formulate multi-task VLA specialist consol-
+idation as multi-teacher on-policy distillation (MOPD) under
+a limited, shared environment interaction budget: the shared
+student executes tasks across all groups while each group’s
+1
+arXiv:2612.09185v1  [cs.RO]  5 Dec 2026
+
+
+frozen specialist supplies task-routed supervision, aiming to
+improve overall success while reducing the largest remaining
+shortfalls from the specialists.
+Tackling this MOPD formulation in robotics raises two
+challenges. First, costly rollouts limit the number of tra-
+jectories collected per round, constraining how much can
+be learned from collected experience. Second, task groups
+vary in difficulty and learning progress [11], so dividing a
+scarce budget uniformly leaves lagging groups far behind their
+specialists. Addressing the first challenge exploits a structural
+property of flow-based VLAs [2–4]: environment interaction,
+which transitions observations across steps, is decoupled from
+conditional action generation, which integrates a velocity field
+from noise into an action chunk given a fixed observation.
+Once an observation is collected, an updated student can
+therefore regenerate fresh conditional flow trajectories and re-
+ceive updated teacher supervision without another environment
+rollout.
+We introduce RoboMOPD, an interaction-efficient MOPD
+framework for flow-based VLAs (Fig. 2). RoboMOPD realizes
+task-routed on-policy distillation across coupled environment
+interaction and conditional flow generation: the student exe-
+cutes actions in a closed loop to collect observations, while
+states sampled along its conditional flow trajectories are routed
+to the corresponding frozen specialist to minimize an analytic
+KL loss between auxiliary Gaussian transitions. To improve
+interaction efficiency, RoboMOPD integrates two complemen-
+tary mechanisms. First, to extract more learning from each
+collected trajectory, rollout reuse decouples observation col-
+lection from flow supervision: it retains collected observations
+across multiple student updates per round while regenerating
+conditional flow states and refreshing teacher targets under the
+evolving student. Second, to keep lagging task groups from
+stalling, rollout allocation uses each frozen specialist’s success
+rate as a calibrated reference to measure relative teacher–
+student gaps rather than raw student scores. Groups with larger
+gaps receive higher rollout quotas and matching training query
+shares, directing both collection and gradient updates toward
+unacquired capabilities while keeping total rollouts per round
+and supervision per update fixed.
+We instantiate and evaluate this consolidation setting
+on RoboTwin 2.0 with task-specific π0.5 SFT specialists
+and LIBERO with suite-specific GR00T RL specialists. At
+matched trajectory budgets, RoboMOPD improves interval-
+averaged success over standard MOPD by 15.8 and 6.2
+percentage points and achieves 40.4% and 40.1% relative
+reductions in the average maximum teacher–student gap on
+RoboTwin 2.0 and LIBERO, respectively. Component anal-
+yses further isolate how rollout reuse accelerates multi-task
+progress across groups while gap-guided allocation helps
+lagging groups catch up to their specialists.
+Our contributions are:
+• We present, to our knowledge, the first formulation of
+multi-task VLA specialist consolidation as MOPD under
+a limited, shared environment interaction budget, jointly
+targeting average success and worst-case teacher–student
+shortfalls.
+• We propose RoboMOPD, a framework for flow-based VLAs
+that combines task-routed analytic-KL flow distillation with
+rollout reuse and rollout allocation to make better use of
+collected experience and prioritize task groups that lag
+behind their specialists.
+• We establish and evaluate this consolidation setting on
+RoboTwin 2.0 and LIBERO, covering task-specific SFT
+and suite-specific RL specialists, and validate RoboMOPD
+through comparisons with standard MOPD and component
+analyses.
+II. RELATED WORK
+a) Policy distillation for robot learning.: Consolidating
+specialized controllers or policies into a shared robot policy
+has a long history, from guided policy search and divide-
+and-conquer RL [12–14] to recent specialist-to-generalist ma-
+nipulation frameworks [7, 15]. A central challenge in this
+transfer is closed-loop deployment: deviations in the student’s
+actions can lead it to observations not covered by teacher
+demonstrations [16]. Interactive imitation learning addresses
+this mismatch by obtaining expert supervision during learner
+execution, as in DAgger and its human-guided variants [8, 17].
+When learning from trained policy teachers rather than sparse
+task rewards alone [6, 18, 19], dense teacher supervision along
+student trajectories similarly helps align closed-loop behavior.
+Extending such trajectory-level supervision to multiple inde-
+pendently post-trained VLA specialists introduces a shared
+rollout bottleneck, motivating budget-aware multi-teacher on-
+policy distillation.
+b) On-policy and multi-teacher distillation.: In language
+model post-training, on-policy distillation (OPD) queries
+teacher feedback on student-generated sequences so training
+follows the student’s own distribution [20–23], and multi-
+teacher extensions integrate distinct capabilities into one
+shared model [24]. For continuous generative models, Flow-
+OPD [25] and DiffusionOPD [26] apply on-policy velocity
+or transition matching along student-generated flow and dif-
+fusion trajectories. In closed-loop robotics, student genera-
+tion governs both environment observations and conditional
+actions: VLA-OPD and UA-OPD bring single-teacher super-
+vision to VLA rollouts [9, 27], FastOPD distills VLAs into
+lightweight few-step students [28], and concurrent work by
+Ni et al. [29] consolidates flow-based VLA specialists across
+LIBERO, Meta-World, and CALVIN. We focus specifically on
+interaction-efficient consolidation under a tight, shared rollout
+budget—spanning both task-specific SFT and suite-specific RL
+specialists—to improve overall progress while reducing worst-
+case specialist shortfalls.
+c) Interaction-efficient robot learning.: Making effective
+use of costly environment interaction is a longstanding concern
+in robotic learning [30]. One line of work extracts more
+learning from collected experience by replaying stored tran-
+sitions [10, 31–33] and studying higher update-to-data ratios,
+regularization, and data sampling [34–37]. A complementary
+2
+
+
+Execute actions
+“Put both moka pots
+on the stove.”
+Task groups
+1
+i
+… K
+Policy condition ot
+Multi-view images
+Language
+Robot state
+ot
+Shared student πθ · action generation
+Conditional flow (ODE) · τ: 1
+0
+Noise
+Flow state
+Sampled state xτ
+Action chunk Aₜ
+Store (ot, i)
+Observation pool
+b Rollout reuse
+(see Fig. 4b)
+(ot, i)
+(ot, xτ, τ, i)
+Multi-group batch
+Group 1
+Group i
+Group K
+One query shown
+(ot, xτ, τ, i)
+Shared student policy πθ
+Recompute with gradients
+Frozen teacher bank
+Specialist 1
+πφ1
+Specialist i
+πφi
+Specialist K
+πφK
+Route by group i
+vθ
+vφi
+Analytic KL loss
+(1/m) DKL(qθ ∥ qφi)
+Update student θ
+a Rollout allocation (see Fig. 4a)
+Fig. 2. Robotic MOPD: student interaction and routed supervision. Top: the student generates action chunks through a conditional ODE
+and executes an action prefix to collect observations. Bottom: each query (ot, xτ, τ, i) is routed to specialist i; the analytic KL loss compares
+auxiliary Gaussian transitions defined by their velocity predictions. Markers (a) and (b) link to allocation and reuse in Fig. 4. The scene is
+a LIBERO-Long demonstration observation; query counts and action sequences are schematic.
+line decides which experience to collect next via competence-
+and learning-progress curricula [11, 38, 39] or adaptive start-
+state and goal generation [40, 41]. In flow-based robotic
+MOPD, RoboMOPD adapts both ideas to student-visited super-
+vision: rollout reuse exploits decoupled observation collection
+and conditional flow generation to perform multiple updates on
+retained observations while refreshing flow states and teacher
+targets, and rollout allocation uses each frozen specialist as a
+calibrated reference to direct rollout quotas and synchronized
+query shares toward lagging task groups.
+III. PROBLEM FORMULATION
+We consider K manipulation task groups {Gi}K
+i=1, each
+with an independently post-trained specialist πϕi (Fig. 1).
+A group can be a single task or a task suite; all groups
+share a robot embodiment and compatible action space, while
+specialists may arise from different post-training recipes (e.g.,
+SFT or RL) and achieve different competence levels. Starting
+from an initial multi-task policy πθ0, we seek a single shared
+flow-based VLA πθ that acquires these specialists’ capabilities
+across their target tasks. The specialists remain frozen during
+learning, and only the student is deployed at test time, avoiding
+multi-model maintenance and test-time specialist selection.
+To address closed-loop state-distribution mismatch without
+relying solely on static offline data, we formulate consolidation
+as multi-teacher on-policy distillation (MOPD) under a tight,
+shared environment interaction budget. Learning proceeds over
+rollout rounds r = 1, 2, . . ., with a fixed total budget of T stu-
+dent trajectories per round divided across the K groups; after
+r rounds, the student has consumed rT trajectories. In each
+round, πθ interacts with the environments in a closed loop,
+and student-visited observations from group Gi are routed to
+its frozen specialist πϕi to supply on-policy supervision for
+updating the shared student.
+Let Seval
+i
+(r) and ST,eval
+i
+denote the independent evaluation
+success rates of the student after round r and its corresponding
+specialist, respectively, averaging tasks equally within group i.
+Because aggregate averages alone can conceal stalled learning
+on harder groups, we jointly track average success and the
+maximum teacher–student success-rate gap:
+¯S(r) = 1
+K
+K
+X
+i=1
+Seval
+i
+(r),
+Gmax(r) = max
+i
+
+ST,eval
+i
+−Seval
+i
+(r)
+
++,
+(1)
+where [z]+ = max(z, 0). We seek higher ¯S(r) and smaller
+Gmax(r) at matched interaction budgets rT throughout learn-
+ing. Because specialists need not be equally successful or
+optimal, balanced progress means closing shortfalls relative
+to each group’s own specialist rather than equalizing absolute
+success across groups. Advancing both objectives under a
+limited per-round budget T requires extracting more learning
+from collected trajectories and directing scarce rollouts and
+supervision toward lagging groups, motivating RoboMOPD in
+Sec. IV.
+IV. ROBOMOPD
+RoboMOPD connects student interaction across task groups
+with supervision from the corresponding specialists (Fig. 2).
+Rollout allocation determines each group’s share of collection
+3
+
+
+and supervision; rollout reuse determines how many student
+updates use the collected observations.
+A. Multi-Teacher On-Policy Distillation
+At environment step t, the condition ot contains images,
+proprioception, and a language instruction for a task in group i.
+Holding this condition fixed, the student integrates its velocity
+field vθ(xτ, τ | ot) from Gaussian noise at flow time τ = 1 to
+an action chunk At = x0 at τ = 0, following flow-based action
+generation [2, 42]. Here t indexes environment interaction,
+while τ indexes conditional action generation. Executing an
+action prefix changes the environment and yields the next
+observation, closing the loop.
+A distillation query (ot, xτ, τ, i) combines an observation
+with a state sampled along the student’s conditional flow,
+its flow time, and the task group. Group i routes the query
+to frozen specialist πϕi. The student and specialist predict
+velocities at the same (ot, xτ, τ), using compatible action co-
+ordinates and flow time. The analytic KL loss below compares
+these predictions, and a batch spanning task groups updates
+the shared student.
+Each collection round contains T student trajectories and
+supports R updates, each using B queries. Standard MOPD
+assigns equal rollout and query shares to all groups and uses
+R = 1, collecting fresh student experience after each update.
+B. Analytic KL Loss
+For each query in Fig. 2, we compare the local transitions
+specified by the student and teacher velocities. Following the
+Gaussian transition construction in Flow-OPD [25], we define
+auxiliary kernels for ψ ∈{θ, ϕi}:
+qτ
+ψ(· | xτ, o) = N(µτ
+ψ, σ2
+τI),
+µτ
+ψ = hτ(xτ) + cτvψ(xτ, τ | o).
+(2)
+The base term hτ(xτ), velocity coefficient cτ, and standard
+deviation στ > 0 follow a shared, fixed schedule. The common
+term hτ(xτ) cancels, and equal covariances give the closed-
+form KL:
+DKL(qτ
+θ ∥qτ
+ϕi) =
+∥µτ
+θ −µτ
+ϕi∥2
+2
+2σ2τ
+= c2
+τ∥vθ −vϕi∥2
+2
+2σ2τ
+.
+(3)
+For an action chunk with m elements, our analytic KL loss
+normalizes this divergence per element:
+ℓi = 1
+mDKL(qτ
+θ ∥qτ
+ϕi) = w(τ) MSE(vθ, sg[vϕi]) ,
+(4)
+where w(τ) = c2
+τ/(2σ2
+τ), MSE averages over the action chunk,
+and sg denotes stop-gradient. Queries and teacher targets are
+held fixed during each update, so gradients pass only through
+the student velocity [26]. Let Di denote the distribution of
+observations and flow states supplying group i’s queries for
+an update. Standard MOPD gives each group equal weight:
+Lbase(θ) = 1
+K
+K
+X
+i=1
+E(o,xτ ,τ)∼Di[ℓi(o, xτ, τ; θ)].
+(5)
+1
+20
+40
+0.01
+0.02
+0.05
+0.1
+0.2
+Analytic KL loss (log) ↓
+Dump bin
+1
+20
+40
+0.02
+0.05
+0.1
+0.2
+Open laptop
+Student updates
+T = 4
+T = 8
+T = 16
+Fig. 3. Rollout budget affects optimization. Single-teacher OPD on
+two RoboTwin tasks with B = 256 and R = 1: T ∈{4, 8, 16}
+trajectories per round. Thin lines show raw analytic KL loss over
+updates 1–40; thick lines use Gaussian smoothing (σ = 2 updates).
+One run per task–budget configuration. Appendix C includes all four
+budgets and full loss curves.
+Equal query counts implement this objective; allocation
+changes the counts while retaining the same per-query loss.
+Both rollout trajectories and distillation queries use ODE
+integration from random initial noise, without intermediate
+SDE noise. The Gaussian kernels define a local supervision
+loss, not the sampler or a KL between complete policies;
+schedule and sampling details appear in Appendix A.
+a) Sensitivity to rollout budget.: Even with a fixed dis-
+tillation batch size (B = 256) and R = 1, a single-teacher
+training-loss diagnostic shows that OPD optimization remains
+sensitive to the per-round rollout budget T (Fig. 3): larger
+T lowers the analytic KL loss over much of the displayed
+interval, but consumes proportionally more environment tra-
+jectories per update. When a tight total budget T is shared
+across K task groups, scaling rollouts freely is prohibitive,
+and uniform division leaves each group with an even smaller
+quota. This bottleneck motivates improving rollout efficiency
+along two complementary axes (Fig. 4): reallocating the fixed
+budget T toward lagging groups (Sec. IV-C), and extracting
+more updates from each collected observation pool without
+additional environment rollouts (Sec. IV-D).
+C. Rollout Allocation
+Allocation directs interaction and learning toward groups
+where the student lags behind its specialist (Fig. 4a). Let ST
+i be
+a fixed teacher success reference and bS(r)
+i
+the student’s recent
+training-rollout success before round r, both averaged equally
+over tasks in group i. After initial uniform collection, positive
+gaps measure these shortfalls, and squaring them emphasizes
+groups with larger gaps:
+d(r)
+i
+= [ST
+i −bS(r)
+i
+]+,
+p(r)
+i
+=
+(d(r)
+i )2
+PK
+j=1(d(r)
+j )2 .
+(6)
+Comparing each group with its own specialist distinguishes a
+student shortfall from difficulty shared by both policies. The
+priorities guide rollout quotas q(r)
+i
+with P
+i q(r)
+i
+= T and
+minimum group coverage; all-zero gaps give uniform priorities.
+4
+
+
+a  Rollout allocation
+Task groups
+1
+2
+…
+K
+Teacher–student
+gap dᵢ
+Gap-guided allocation
+Rollout share qᵢ / T
+Match query shares
+Query share bᵢ / B
+bᵢ / B ≈ qᵢ / T       Fixed T and B
+b  Rollout reuse
+Rollout round r
+Shared observation pool
+Rollout round r + 1
+Regenerate flow trajectories
+(o, xτ, τ, i)
+(o, xτ, τ, i)
+(o, xτ, τ, i)
+⋯
+Collected queries
+Refreshed queries
+Update 1
+Update 2
+Update R
+…
+1 rollout round → R student updates
+Fig. 4. Interaction-efficient MOPD. (a) Rollout allocation: teacher–
+student success gaps determine rollout quotas qi; query counts bi
+follow the realized shares qi/T, with T and B fixed. Bars illustrate
+normalized gaps and realized shares; grey denotes omitted groups.
+(b) Rollout reuse: update 1 uses collected queries. Before updates
+2, . . . , R, we resample retained observations, regenerate flow states
+under the updated student, and query the routed teachers. The next
+collection round replaces the observation pool.
+Success estimation, decision intervals, and constrained integer
+allocation are detailed in Appendix B.
+More rollouts expand a group’s observation pool, but equal
+query counts would leave its share of gradient queries in each
+update unchanged. We therefore synchronize query counts b(r)
+i
+with realized rollout quotas:
+X
+i
+b(r)
+i
+= B,
+b(r)
+i
+B ≈q(r)
+i
+T .
+(7)
+For student update u in round r, we draw b(r)
+i
+queries from
+group i using observations sampled uniformly from its pool.
+Let bL(r,u)
+i
+(θ) be the mean analytic KL loss of these queries.
+The batch mean is
+bL(r,u)(θ) =
+K
+X
+i=1
+b(r)
+i
+B
+bL(r,u)
+i
+(θ).
+(8)
+Its coefficient b(r)
+i /B follows from batch composition, with
+no additional group loss multiplier.
+Algorithm 1 RoboMOPD training
+Input: Student θ0, teachers {ϕi}, references {ST
+i };
+rollout budget T, query batch B, reuse factor R
+1: θ ←θ0; initialize uniform rollout quotas
+2: for each rollout round r do
+3:
+Update qi when scheduled; set query counts bi using Eqs. (6)
+and (7)
+4:
+Collect T student trajectories; retain observations Or and
+collected flow samples
+5:
+for updates u = 1, . . . , R do
+6:
+Sample B collected queries if u = 1; otherwise refresh
+queries under θ (Eq. (9)), using counts bi
+7:
+Update θ with routed teacher supervision (Eq. (8))
+8:
+end for
+9:
+Record per-task rollout outcomes for future allocation
+10: end for
+D. Rollout Reuse
+Because conditional flow integration depends only on a
+fixed observation o and the current student velocity field,
+collected observations can support further flow supervision
+without additional environment rollouts. Rollout reuse lever-
+ages this decoupling to perform R updates from one collected
+observation pool, regenerating conditional flow trajectories be-
+tween updates so flow states and routed teacher targets remain
+aligned with the updated student (Fig. 4b). At round r, policy
+πθr,0 collects the allocated trajectories into an observation pool
+Or, with group pools Or,i. The first update uses queries from
+the collected flow trajectories. For later updates, we resample
+observations from the full retained pool according to the group
+query counts. Let θr,u denote the student after u updates.
+Before update u + 1, we sample o ∼Unif(Or,i) and new
+noise x1 ∼N(0, I), then integrate under the current student:
+xτk+1 = xτk −∆vθr,u(xτk, τk | o).
+(9)
+Here L is the number of ODE steps, τk = 1−k/L, ∆= 1/L,
+and u = 1, . . . , R−1. The routed teacher supplies new targets
+at sampled states along this trajectory, and Eq. (8) updates
+the student. After R updates, the updated policy collects new
+trajectories and replaces the pool (Algorithm 1). Flow states
+follow the updated student, while observations still come from
+the policy that collected them. With R fixed per run, each
+round supports RB supervised queries from T trajectories,
+adding flow generation and optimization at the same trajectory
+budget.
+V. EXPERIMENTS
+We evaluate RoboMOPD on RoboTwin 2.0 and LIBERO,
+instantiating specialist consolidation at the level of individual
+tasks and multi-task suites.
+A. Experimental Setup
+On RoboTwin 2.0 [43], we consider four complex bimanual
+manipulation tasks: Open laptop, Handover mic, Dump bin,
+and Stack two bowls. Each task forms one group in our
+problem formulation and has its own π0.5 specialist [3, 44],
+trained through task-specific supervised fine-tuning (SFT). We
+5
+
+
+TABLE I. Main results. Checkpoint columns show group success and its mean; learning columns average success and maximum gap
+over the indicated rounds (normalized AUC). For online methods, group columns show two-seed means; the three summary columns show
+mean ± sample SD. Bold marks the better mean between Standard MOPD and RoboMOPD, excluding specialist references. Each ∆row
+reports RoboMOPD minus Standard MOPD in pp (with relative reduction in parentheses for the average maximum gap). Initial students and
+specialists use single reference evaluations. RoboTwin uses 100 episodes/task. LIBERO checkpoint scores use 50, while its specialists and
+learning curves use 20. Standard MOPD uses uniform allocation and R = 1; RoboMOPD uses adaptive allocation and R = 2.
+(a) RoboTwin 2.0
+Checkpoint performance
+Round 40; success (%) ↑
+Learning progress
+Rounds 15–40
+Method
+Open
+laptop
+Handover
+mic
+Dump bin
+Stack two
+bowls
+Mean
+(%) ↑
+Avg. success
+(%) ↑
+Avg. max gap
+(pp) ↓
+Routed specialists
+88.0
+99.0
+90.0
+95.0
+93.00
+—
+—
+Initial student
+59.0
+41.0
+35.0
+79.0
+53.50
+—
+—
+Standard MOPD
+76.5
+79.0
+40.0
+80.5
+69.00 ± 2.83
+56.99 ± 4.79
+65.60 ± 7.92
+RoboMOPD
+72.0
+84.0
+64.0
+86.5
+76.63 ± 6.54
+72.79 ± 2.88
+39.10 ± 0.57
+∆vs. Standard
+−4.5
++5.0
++24.0
++6.0
++7.63
++15.80
+−26.50 (−40.4%)
+(b) LIBERO
+Checkpoint performance
+Round 80; success (%) ↑
+Learning progress
+Rounds 20–80
+Method
+Spatial
+Object
+Goal
+Long
+Mean
+(%) ↑
+Avg. success
+(%) ↑
+Avg. max gap
+(pp) ↓
+Routed specialists
+92.5
+96.5
+82.5
+90.0
+90.38
+—
+—
+Initial student
+71.2
+76.8
+52.8
+60.4
+65.30
+—
+—
+Standard MOPD
+79.9
+91.4
+62.5
+69.3
+75.78 ± 0.25
+68.89 ± 0.08
+34.94 ± 1.74
+RoboMOPD
+81.9
+90.9
+71.3
+75.2
+79.83 ± 0.11
+75.06 ± 2.21
+20.94 ± 2.80
+∆vs. Standard
++2.0
+−0.5
++8.8
++5.9
++4.05
++6.17
+−14.00 (−40.1%)
+consolidate these four frozen specialists into a shared π0.5
+student initialized by joint SFT on demonstrations from all
+four tasks.
+On LIBERO [45], each of the Spatial, Object, Goal, and
+Long suites forms one task group containing ten manipulation
+tasks. We use four suite-specific GR00T N1.5 specialists [4],
+trained with proximal policy optimization (PPO) [46] and
+released by RLinf [5]; checkpoint sources are listed in Ap-
+pendix B. The GR00T N1.5 student is initialized with offline
+distillation. This setting consolidates four multi-task special-
+ists into one policy covering all 40 tasks, testing the same
+framework with capabilities defined over task suites. Within
+each benchmark, all online methods share the same initialized
+student, frozen specialists, query batch size, and two training
+seeds (training and evaluation protocols in Appendix B).
+B. Main Results
+We compare RoboMOPD with standard MOPD using av-
+erage success and the maximum teacher–student success-rate
+gap defined in Eq. (1). Success rates are reported in %, and
+all gaps and changes in percentage points (pp). Learning-
+progress summaries average these metrics after the initial
+uniform warmup and first allocation decision—rounds 15–
+40 on RoboTwin 2.0 and rounds 20–80 on LIBERO—using
+normalized trapezoidal AUC (Appendix C).
+Question: Does RoboMOPD improve multi-task learning over
+standard MOPD under the same rollout budget?
+a) RoboTwin 2.0.: With the same 32 trajectories per
+round, RoboMOPD improves interval-averaged success by
+15.80 pp and reduces the average maximum gap by 26.50 pp
+(a 40.4% relative reduction, from 65.60 to 39.10 pp) relative
+to standard MOPD (Tab. I and Fig. 5). Interval-averaged
+success rises on all four tasks, led by Handover mic and Dump
+bin. At the round-40 checkpoint, RoboMOPD reaches 76.63%
+mean success versus 69.00% for standard MOPD (+7.63 pp),
+advancing from the 53.50% initialization while still trailing
+the 93.00% routed specialists; process and endpoint gains also
+differ, as Open laptop finishes below standard MOPD (72.0%
+vs. 76.5%) despite its positive interval-averaged gain.
+b) LIBERO.: With 64 trajectories per round, RoboMOPD
+improves interval-averaged success by 6.17 pp and reduces
+the average maximum gap by 14.00 pp (a 40.1% relative
+reduction, from 34.94 to 20.94 pp; Tab. I and Fig. 6). The
+strongest interval-averaged gains are on Goal and Long, while
+Object declines relative to standard MOPD, revealing a trade-
+off across suites. At round 80, RoboMOPD reaches 79.83%
+mean success versus 75.78% for standard MOPD (+4.05 pp;
+routed specialists at 90.38%), with all four suites improving
+over the 65.30% initialization.
+Averaging over the full displayed intervals gives the same
+direction of improvement on both aggregate metrics (Ap-
+pendix C).
+6
+
+
+40
+60
+80
+Open laptop
+0
+40
+80
+Handover mic
+0
+20
+40
+0
+40
+80
+Dump bin
+0
+20
+40
+60
+75
+90
+Stack two bowls
+0
+10
+20
+30
+40
+Rollout rounds
+40
+60
+80
+Success (%) ↑
+0
+10
+20
+30
+40
+Rollout rounds
+20
+40
+60
+80
+100
+Max. gap (pp) ↓
+Success (%) ↑
+Rollout rounds
+(a) Task success
+(b) Average success
+(c) Maximum gap
+Standard MOPD
+RoboMOPD
+Routed specialist
+Fig. 5. Main results on RoboTwin 2.0. Each round collects 32 trajectories; evaluation uses 100 episodes/task. Curves show two-seed means;
+bands in (b,c) show sample SDs. Maximum success-rate gaps are computed across tasks per seed before averaging. Horizontal dotted lines
+denote specialists; vertical dashed lines mark the ten-round allocation warmup boundary.
+40
+60
+80
+Spatial
+60
+75
+90
+Object
+0
+40
+80
+25
+50
+75
+Goal
+0
+40
+80
+40
+60
+80
+Long
+0
+20
+40
+60
+80
+Rollout rounds
+40
+50
+60
+70
+80
+90
+Success (%) ↑
+0
+20
+40
+60
+80
+Rollout rounds
+20
+40
+60
+Max. gap (pp) ↓
+Success (%) ↑
+Rollout rounds
+(a) Suite success
+(b) Average success
+(c) Maximum gap
+Standard MOPD
+RoboMOPD
+Routed specialist
+Fig. 6. Main results on LIBERO. Each round collects 64 trajectories; evaluation uses 20 episodes/task in four ten-task suites. Curves show
+two-seed means; bands in (b,c) show sample SDs. Maximum success-rate gaps are computed across suite means per seed before averaging.
+Horizontal dotted lines denote specialists; vertical dashed lines mark the ten-round allocation warmup boundary.
+Takeaway. At matched trajectory budgets, RoboMOPD improves
+average success and reduces the largest specialist shortfalls during
+learning on both benchmarks, relative to standard MOPD.
+C. Component Analysis
+Table II and Fig. 7 compare RoboMOPD with two ablations:
+removing rollout reuse (R = 2 →1), or removing adaptive
+allocation (uniform rollout quotas and query shares at R =
+2). Both comparisons retain the same initialization, teachers,
+per-round trajectory budget, and per-update training settings.
+Adaptive runs follow the same allocation rule, with quotas
+responding to each student’s outcomes.
+Question: Can further updates on collected observations improve
+learning without more rollouts?
+a) Rollout reuse.: At the same trajectory budget, a sec-
+ond update per collection round (R = 2) improves interval-
+averaged success by 9.79 pp on RoboTwin and 7.48 pp on
+LIBERO, while reducing the average maximum gap by 19.10
+and 10.52 pp, respectively (Tab. II and Fig. 7). Interval-
+averaged success improves in every task group, with the largest
+gains on Dump bin and Goal, respectively. The comparison
+under uniform allocation also favors reuse (Appendix C). This
+gain trades inexpensive flow refresh and gradient updates for
+scarce environment trajectories; varying R ∈{1, 2, 4} (Ap-
+pendix D) further raises interval-averaged success on LIBERO
+(75.06% to 80.72%) but saturates on RoboTwin (72.91% vs.
+72.79%), making R = 2 a balanced default.
+Takeaway. Collected observations support further useful updates
+across task groups without additional robot trajectories.
+Question: Does adaptive allocation help lagging task groups catch
+up to their specialists?
+b) Rollout allocation.: With reuse fixed at R = 2,
+allocation reduces the average maximum gap on RoboTwin
+by 7.55 pp, with a small +0.45 pp change in average success
+(Tab. II and Fig. 7(a,c)). Dump bin determines the maximum
+7
+
+
+TABLE II. Component ablations. Interval averages (two-seed mean ± SD). Reuse selects R = 2 versus R = 1; allocation selects adaptive
+versus uniform rollout and query shares. Both ∆rows report RoboMOPD minus the corresponding ablation in pp.
+Rollout components
+RoboTwin (15–40 rounds)
+LIBERO (20–80 rounds)
+Configuration
+Reuse
+Allocation
+Success (%) ↑
+Max. gap (pp) ↓
+Success (%) ↑
+Max. gap (pp) ↓
+w/o rollout reuse
+—
+✓
+63.00 ± 3.25
+58.20 ± 12.87
+67.58 ± 2.46
+31.46 ± 3.71
+w/o adaptive allocation
+✓
+—
+72.34 ± 2.35
+46.65 ± 1.34
+76.95 ± 0.25
+22.54 ± 1.30
+RoboMOPD
+✓
+✓
+72.79 ± 2.88
+39.10 ± 0.57
+75.06 ± 2.21
+20.94 ± 2.80
+Effect of reuse (∆, pp)
++9.79
+−19.10
++7.48
+−10.52
+Effect of allocation (∆, pp)
++0.45
+−7.55
+−1.89
+−1.60
+0
+10
+20
+30
+40
+25
+50
+75
+(a)
+0
+20
+40
+60
+80
+45
+60
+75
+90
+(b)
+0
+10
+20
+30
+40
+40
+80
+(c)
+0
+20
+40
+60
+80
+20
+40
+60
+(d)
+Average success
+Higher is better
+Success rate (%)
+Maximum gap
+Lower is better
+Teacher–student
+success-rate gap (pp)
+Metric
+RoboTwin
+LIBERO
+Rollout rounds
+w/o rollout reuse
+w/o adaptive allocation
+RoboMOPD
+Fig. 7. Component analysis. RoboMOPD and both ablations from Tab. II: (a,b) average success; (c,d) maximum success-rate gap. Grey
+regions in (c,d) mark rounds 0–15 and 0–20 before the respective averaging intervals. Lines and bands show two-seed means and sample
+SDs; gaps are computed per seed.
+gap throughout the reported interval under uniform allocation
+in both seeds, and adaptive allocation improves its interval-
+averaged success in both. Changes on other tasks partly offset
+the gain in mean success, so the average alone would obscure
+the benefit for the lagging capability.
+On LIBERO, allocation yields a smaller 1.60 pp reduction
+in average maximum gap accompanied by a 1.89 pp decrease
+in average success (Fig. 7(b,d)). Goal improves in both seeds,
+while Spatial and Object decline. Goal and Long account
+for the largest gaps under uniform allocation and receive
+most of the post-warmup budget under adaptive allocation
+(Appendix C); however, while Goal catches up steadily, the
+longer-horizon Long suite closes its gap more slowly and still
+accounts for most of the largest gaps, so shifting rollouts away
+from Spatial and Object creates a trade-off in mean success.
+The full four-configuration comparison appears in Appendix C.
+Takeaway.
+Allocation
+most
+clearly
+improves
+lagging-task
+progress on RoboTwin; LIBERO shows a smaller maximum-gap
+benefit and a trade-off in average success.
+VI. CONCLUSION
+We studied the consolidation of independently post-trained
+VLA specialists into one shared multi-task policy under a
+limited environment interaction budget. RoboMOPD addresses
+this formulation through task-routed flow distillation, inte-
+grating rollout reuse and rollout allocation to govern how
+robot interaction supports learning. Across RoboTwin 2.0 and
+LIBERO, reuse improves average success during learning at
+matched trajectory budgets under both uniform and adaptive
+allocation. Allocation reduces the maximum teacher–student
+gap averaged over the reported intervals, helping lagging
+task groups catch up with benchmark-dependent trade-offs
+in average success. Together, the two mechanisms achieve
+higher success and a smaller maximum gap, averaged over the
+reported intervals, than standard MOPD on both benchmarks.
+a) Limitations and future work.: First, physical-robot
+deployment and generalization beyond the specialists’ target
+tasks remain untested; these require evaluation under real-
+world variation and on new tasks. Second, RoboMOPD does
+not detect unreliable teacher targets at student-visited states,
+motivating methods that assess whether teacher supervision
+should be trusted before applying it. Third, we do not adapt
+the reuse factor to policy changes or estimate the learning
+gains from additional rollouts when allocating them: a larger
+success gap does not necessarily imply a larger benefit from
+more data.
+8
+
+
+LLM USAGE STATEMENT
+Large language models were used to assist with research
+discussions, coding, preliminary analysis, literature searches,
+and manuscript preparation, including table formatting and
+plotting scripts. The authors are responsible for the experimen-
+tal design and for independently verifying all empirical results,
+scientific claims, and citations, and take full responsibility for
+the integrity and accuracy of this work.
+REFERENCES
+[1] M. J. Kim, K. Pertsch, S. Karamcheti, T. Xiao, A. Balakrishna,
+S. Nair, R. Rafailov, E. P. Foster, P. R. Sanketi, Q. Vuong, T. Kol-
+lar, B. Burchfiel, R. Tedrake, D. Sadigh, S. Levine, P. Liang, and
+C. Finn, “OpenVLA: An open-source vision-language-action
+model,” in Proc. Conf. Robot Learn. (CoRL), ser. Proceedings
+of Machine Learning Research, vol. 270.
+PMLR, 2025, pp.
+2679–2713.
+[2] K. Black, N. Brown, D. Driess, A. Esmail, M. R. Equi, C. Finn,
+N. Fusai, L. Groom, K. Hausman, B. Ichter, S. Jakubczak,
+T. Jones, L. Ke, S. Levine, A. Li-Bell, M. Mothukuri, S. Nair,
+K. Pertsch, L. X. Shi, L. Smith, J. Tanner, Q. Vuong, A. Walling,
+H. Wang, and U. Zhilinsky, “π0: A vision-language-action flow
+model for general robot control,” in Proc. Robot.: Sci. Syst.
+(RSS), 2025.
+[3] K. Black, N. Brown, J. Darpinian, K. Dhabalia, D. Driess, A. Es-
+mail, M. R. Equi, C. Finn, N. Fusai, M. Y. Galliker, D. Ghosh,
+L. Groom, K. Hausman, B. Ichter, S. Jakubczak, T. Jones, L. Ke,
+D. LeBlanc, S. Levine, A. Li-Bell, M. Mothukuri, S. Nair,
+K. Pertsch, A. Z. Ren, L. X. Shi, L. Smith, J. T. Springenberg,
+K. Stachowicz, J. Tanner, Q. Vuong, H. Walke, A. Walling,
+H. Wang, L. Yu, and U. Zhilinsky, “π0.5: A vision-language-
+action model with open-world generalization,” in Proc. Conf.
+Robot Learn. (CoRL), vol. 305, 2025, pp. 17–40.
+[4] NVIDIA, J. Bjorck, F. Castañeda, N. Cherniadev, X. Da,
+R. Ding, L. J. Fan, Y. Fang, D. Fox, F. Hu, S. Huang, J. Jang,
+Z. Jiang, J. Kautz, K. Kundalia, L. Lao, Z. Li, Z. Lin, K. Lin,
+G. Liu, E. Llontop, L. Magne, A. Mandlekar, A. Narayan,
+S. Nasiriany, S. Reed, Y. L. Tan, G. Wang, Z. Wang, J. Wang,
+Q. Wang, J. Xiang, Y. Xie, Y. Xu, Z. Xu, S. Ye, Z. Yu, A. Zhang,
+H. Zhang, Y. Zhao, R. Zheng, and Y. Zhu, “GR00T N1: An
+open foundation model for generalist humanoid robots,” arXiv
+preprint arXiv:2503.14734, 2025.
+[5] H. Zang, M. Wei, S. Xu, Y. Wu, Z. Guo, Y. Wang, H. Lin,
+P. Wang, H. Yuan, Y. Zhang, L. Shi, Y. Xie, Z. Xu, Z. Liu,
+K. Chen, W. Tang, Q. Zhang, W. Zhang, C. Yu, and Y. Wang,
+“RLinf-VLA: A unified and efficient framework for reinforce-
+ment learning of vision-language-action models,” in Proc.
+Robot.: Sci. Syst. (RSS), 2026.
+[6] A. A. Rusu, S. Gomez Colmenarejo, Ç. Gülçehre, G. Desjardins,
+J. Kirkpatrick, R. Pascanu, V. Mnih, K. Kavukcuoglu, and
+R. Hadsell, “Policy distillation,” in Proc. Int. Conf. Learn.
+Represent. (ICLR), 2016.
+[7] C. Xu, Q. Li, J. Luo, and S. Levine, “RLDG: Robotic generalist
+policy distillation via reinforcement learning,” in Proc. Robot.:
+Sci. Syst. (RSS), 2025.
+[8] S. Ross, G. Gordon, and D. Bagnell, “A reduction of imitation
+learning and structured prediction to no-regret online learning,”
+in Proc. Int. Conf. Artif. Intell. Statist. (AISTATS), vol. 15.
+PMLR, 2011, pp. 627–635.
+[9] Z. Zhong, H. Yan, J. Li, J. He, T. Zhang, and H. Li, “VLA-
+OPD: Bridging offline SFT and online RL for vision-language-
+action
+models
+via
+on-policy
+distillation,”
+arXiv
+preprint
+arXiv:2603.26666, 2026.
+[10] J. Luo, Z. Hu, C. Xu, Y. L. Tan, J. Berg, A. Sharma, S. Schaal,
+C. Finn, A. Gupta, and S. Levine, “SERL: A software suite for
+sample-efficient robotic reinforcement learning,” in Proc. IEEE
+Int. Conf. Robot. Autom. (ICRA), 2024, pp. 16 961–16 969.
+[11] R. Portelas, C. Colas, K. Hofmann, and P.-Y. Oudeyer, “Teacher
+algorithms for curriculum learning of deep RL in continu-
+ously parameterized environments,” in Proc. Conf. Robot Learn.
+(CoRL), ser. Proceedings of Machine Learning Research, vol.
+100.
+PMLR, 2020, pp. 835–853.
+[12] S. Levine and V. Koltun, “Guided policy search,” in Proc.
+Int. Conf. Mach. Learn. (ICML), ser. Proceedings of Machine
+Learning Research, vol. 28.
+PMLR, 2013, pp. 1–9.
+[13] S. Levine, C. Finn, T. Darrell, and P. Abbeel, “End-to-end
+training of deep visuomotor policies,” J. Mach. Learn. Res.,
+vol. 17, no. 39, pp. 1–40, 2016.
+[14] D. Ghosh, A. Singh, A. Rajeswaran, V. Kumar, and S. Levine,
+“Divide-and-conquer reinforcement learning,” in Proc. Int. Conf.
+Learn. Represent. (ICLR), 2018.
+[15] B. Tang, I. Akinola, J. Xu, B. Wen, A. Handa, K. Van Wyk,
+D. Fox, G. S. Sukhatme, F. Ramos, and Y. Narang, “AutoMate:
+Specialist and generalist assembly policies over diverse geome-
+tries,” in Proc. Robot.: Sci. Syst. (RSS), 2024.
+[16] M. Laskey, J. Lee, R. Fox, A. Dragan, and K. Goldberg, “DART:
+Noise injection for robust imitation learning,” in Proc. Conf.
+Robot Learn. (CoRL), ser. Proceedings of Machine Learning
+Research, vol. 78.
+PMLR, 2017, pp. 143–156.
+[17] M. Kelly, C. Sidrane, K. Driggs-Campbell, and M. J. Kochen-
+derfer, “HG-DAgger: Interactive imitation learning with human
+experts,” in Proc. IEEE Int. Conf. Robot. Autom. (ICRA), 2019,
+pp. 8077–8083.
+[18] S. Schmitt, J. J. Hudson, A. Zidek, S. Osindero, C. Doersch,
+W. M. Czarnecki, J. Z. Leibo, H. Kuttler, A. Zisserman, K. Si-
+monyan, and S. M. A. Eslami, “Kickstarting deep reinforcement
+learning,” arXiv preprint arXiv:1803.03835, 2018.
+[19] W. M. Czarnecki, R. Pascanu, S. Osindero, S. Jayakumar,
+G. Swirszcz, and M. Jaderberg, “Distilling policy distillation,” in
+Proc. Int. Conf. Artif. Intell. Statist. (AISTATS), ser. Proceedings
+of Machine Learning Research, vol. 89.
+PMLR, 2019, pp.
+1331–1340.
+[20] A. Lin, J. Wohlwend, H. Chen, and T. Lei, “Autoregressive
+knowledge distillation through imitation learning,” in Proc.
+Conf. Empir. Methods Nat. Lang. Process. (EMNLP).
+Asso-
+ciation for Computational Linguistics, 2020, pp. 6121–6133.
+[21] R. Agarwal, N. Vieillard, Y. Zhou, P. Stanczyk, S. Ramos Garea,
+M. Geist, and O. Bachem, “On-policy distillation of language
+models: Learning from self-generated mistakes,” in Proc. Int.
+Conf. Learn. Represent. (ICLR), 2024, pp. 21 246–21 263.
+[22] Y. Gu, L. Dong, F. Wei, and M. Huang, “MiniLLM: Knowledge
+distillation of large language models,” in Proc. Int. Conf. Learn.
+Represent. (ICLR), 2024, pp. 32 694–32 717.
+[23] T. Ye, L. Dong, X. Wu, S. Huang, and F. Wei, “On-
+policy context distillation for language models,” arXiv preprint
+arXiv:2602.12275, 2026.
+[24] W. Ma, J. Wei, L. Zhao, H. Zhang, B. Xiao, L. Li, Q. Yang,
+B. Gao, Y. Wang, R. Li, J. Dong, Z. Sui, and F. Luo, “MOPD:
+Multi-teacher on-policy distillation for capability integration in
+LLM post-training,” arXiv preprint arXiv:2606.30406, 2026.
+[25] Z. Fang, W. Huang, Y. Zeng, Y. Zhao, S. Chen, K. Feng,
+Y. Lin, L. Chen, Z. Chen, S. Cao, and F. Zhao, “Flow-OPD:
+On-policy distillation for flow matching models,” arXiv preprint
+arXiv:2605.08063, 2026.
+[26] Q. Li, J. Yu, K. Jiang, Y. Wei, Z. Xing, P. Li, R. Chu, S. Zhang,
+Y. Liu, and Z. Wu, “DiffusionOPD: A unified perspective
+of on-policy distillation in diffusion models,” arXiv preprint
+arXiv:2605.15055, 2026.
+[27] H. Ren, Y. Sheng, Z. Zhang, R. Xu, B. Lu, H. Lin, and
+Y. Yu, “When to trust your teacher: Uncertainty-aware on-
+policy distillation for embodied policies,” in RSS Workshop on
+Diffusion for Robot Learning, 2026.
+9
+
+
+[28] Y. Oh, J. Kim, Y. Seo, J. Park, S. Jin, S. Park, Y. Kim,
+Y. Jun, K. Choi, and J. C. Ye, “FastOPD: On-policy dis-
+tillation for lightweight VLA deployment,” arXiv preprint
+arXiv:2610.02832, 2026.
+[29] L. Ni, Y. Liu, P. Li, and G. Fang, “Multi-teacher on-policy dis-
+tillation for flow-based vision-language-action models,” arXiv
+preprint arXiv:2610.21522, 2026.
+[30] J. Kober, J. A. Bagnell, and J. Peters, “Reinforcement learning
+in robotics: A survey,” Int. J. Robot. Res., vol. 32, no. 11, pp.
+1238–1274, 2013.
+[31] D. Kalashnikov, A. Irpan, P. Pastor, J. Ibarz, A. Herzog, E. Jang,
+D. Quillen, E. Holly, M. Kalakrishnan, V. Vanhoucke, and
+S. Levine, “Scalable deep reinforcement learning for vision-
+based robotic manipulation,” in Proc. Conf. Robot Learn.
+(CoRL), ser. Proceedings of Machine Learning Research, vol. 87.
+PMLR, 2018, pp. 651–673.
+[32] D. Yarats, R. Fergus, A. Lazaric, and L. Pinto, “Mastering visual
+continuous control: Improved data-augmented reinforcement
+learning,” in Proc. Int. Conf. Learn. Represent. (ICLR), 2022.
+[33] J. Luo, C. Xu, J. Wu, and S. Levine, “Precise and dexterous
+robotic manipulation via human-in-the-loop reinforcement learn-
+ing,” Sci. Robot., vol. 10, no. 105, p. eads5033, 2025.
+[34] X. Chen, C. Wang, Z. Zhou, and K. Ross, “Randomized
+ensembled double Q-learning: Learning fast without a model,”
+in Proc. Int. Conf. Learn. Represent. (ICLR), 2021.
+[35] T. Hiraoka, T. Imagawa, T. Hashimoto, T. Onishi, and Y. Tsu-
+ruoka, “Dropout Q-functions for doubly efficient reinforcement
+learning,” in Proc. Int. Conf. Learn. Represent. (ICLR), 2022.
+[36] E. Nikishin, M. Schwarzer, P. D’Oro, P.-L. Bacon, and
+A. Courville, “The primacy bias in deep reinforcement learning,”
+in Proc. Int. Conf. Mach. Learn. (ICML), ser. Proceedings
+of Machine Learning Research, vol. 162.
+PMLR, 2022, pp.
+16 828–16 847.
+[37] P. J. Ball, L. Smith, I. Kostrikov, and S. Levine, “Efficient online
+reinforcement learning with offline data,” in Proc. Int. Conf.
+Mach. Learn. (ICML), ser. Proceedings of Machine Learning
+Research, vol. 202.
+PMLR, 2023, pp. 1577–1594.
+[38] A. Baranes and P.-Y. Oudeyer, “Active learning of inverse
+models with intrinsically motivated goal exploration in robots,”
+Robot. Auton. Syst., vol. 61, no. 1, pp. 49–73, 2013.
+[39] P. Klink, C. D’Eramo, J. R. Peters, and J. Pajarinen, “Self-paced
+deep reinforcement learning,” in Proc. Adv. Neural Inf. Process.
+Syst. (NeurIPS), vol. 33.
+Curran Associates, Inc., 2020, pp.
+9216–9227.
+[40] C. Florensa, D. Held, M. Wulfmeier, M. Zhang, and P. Abbeel,
+“Reverse curriculum generation for reinforcement learning,” in
+Proc. Conf. Robot Learn. (CoRL), ser. Proceedings of Machine
+Learning Research, vol. 78.
+PMLR, 2017, pp. 482–495.
+[41] C. Florensa, D. Held, X. Geng, and P. Abbeel, “Automatic goal
+generation for reinforcement learning agents,” in Proc. Int. Conf.
+Mach. Learn. (ICML), ser. Proceedings of Machine Learning
+Research, vol. 80.
+PMLR, 2018, pp. 1515–1528.
+[42] Y. Lipman, R. T. Q. Chen, H. Ben-Hamu, M. Nickel, and M. Le,
+“Flow matching for generative modeling,” in Proc. Int. Conf.
+Learn. Represent. (ICLR), 2023.
+[43] T. Chen, Z. Chen, B. Chen, Z. Cai, Y. Liu, Z. Li, Q. Liang,
+X. Lin, Y. Ge, Z. Gu, W. Deng, Y. Guo, T. Nian, X. Xie,
+Q. Chen, K. Su, T. Xu, G. Liu, M. Hu, H.-A. Gao, K. Wang,
+Z. Liang, Y. Qin, X. Yang, P. Luo, and Y. Mu, “RoboTwin 2.0:
+A scalable data generator and benchmark with strong domain
+randomization for robust bimanual robotic manipulation,” in
+Proc. Int. Conf. Mach. Learn. (ICML), ser. Proceedings of
+Machine Learning Research, vol. 306.
+PMLR, 2026, pp.
+13 673–13 699.
+[44] J. Nie, J. Li, C. Liu, J. Lao, J. Zhang, T. Zhang, and S. Huang,
+“PACE: Phase-aware chunk execution for robot policies with
+action chunking,” arXiv preprint arXiv:2606.00537, 2026.
+[45] B. Liu, Y. Zhu, C. Gao, Y. Feng, Q. Liu, Y. Zhu, and P. Stone,
+“LIBERO: Benchmarking knowledge transfer for lifelong robot
+learning,” in Proc. Adv. Neural Inf. Process. Syst. (NeurIPS),
+vol. 36.
+Curran Associates, Inc., 2023, pp. 44 776–44 791.
+[46] J. Schulman, F. Wolski, P. Dhariwal, A. Radford, and O. Klimov,
+“Proximal policy optimization algorithms,” arXiv preprint
+arXiv:1707.06347, 2017.
+[47] C. Yu, Y. Wang, Z. Guo, H. Lin, S. Xu, H. Zang, Q. Zhang,
+Y. Wu, C. Zhu, J. Hu, Z. Huang, M. Wei, Y. Xie, K. Yang,
+B. Dai, Z. Xu, J. Du, X. Wang, X. Fu, L. Shi, Z. Liu, K. Chen,
+W. Liu, G. Liu, B. Li, J. Yang, Z. Yang, G. Dai, and Y. Wang,
+“RLinf: Flexible and efficient large-scale reinforcement learn-
+ing via macro-to-micro flow transformation,” arXiv preprint
+arXiv:2509.15965, 2025.
+10
+
+
+Appendix
+APPENDIX A
+ADDITIONAL METHOD DETAILS
+This section specifies the Gaussian transitions used to define
+the loss, derives the resulting timestep weights, and explains
+their use with ODE sampling.
+A. Gaussian Transition Construction
+We follow Sec. IV: θ denotes the student parameters, ϕi
+denotes the frozen specialist parameters for group i, and o
+is the observation condition, with the environment index t
+omitted. We write the loss over m supervised action elements,
+with xτ ∈Rm denoting the corresponding flow state; x0 is the
+action endpoint and x1 is the Gaussian-noise endpoint. We use
+L ≥2 Euler steps, with τk = 1 −k/L for k = 0, . . . , L and
+step size ∆= 1/L. Supervision uses k = 0, . . . , L−1, exclud-
+ing the terminal action state. For a fixed query (o, xτk, τk, i),
+write vψ = vψ(xτk, τk | o) for ψ ∈{θ, ϕi}, omitting shared
+conditioning below.
+At the current state, the linear flow parameterization gives
+local estimates of the action and noise endpoints:
+bx0,ψ = xτk −τkvψ,
+bx1,ψ = xτk + (1 −τk)vψ.
+(S1)
+Following the Gaussian transition construction used in Flow-
+OPD [25], we choose a positive auxiliary diffusion scale η
+and define the time-dependent diffusion scale gk > 0 by
+g2
+k = η2
+τk
+1 −eτk
+,
+eτk =
+(
+τ1,
+k = 0,
+τk,
+k > 0.
+(S2)
+Replacing the denominator’s τ0 = 1 by τ1 keeps this expres-
+sion finite at the first step. With I denoting the m×m identity
+matrix and αk, βk the endpoint coefficients, the transition used
+to define the loss is
+qτk
+ψ = N(µτk
+ψ , σ2
+τkI),
+σ2
+τk = ∆g2
+k,
+µτk
+ψ = αkbx0,ψ + βkbx1,ψ,
+αk = 1 −τk + ∆,
+βk = τk −∆−g2
+k∆
+2τk
+.
+(S3)
+This schedule is shared by student and teacher. Substituting
+Eq. (S1) separates the common state term from the predicted
+velocity:
+µτk
+ψ = hτk(xτk) + cτkvψ,
+hτk(x) =
+
+1 −g2
+k∆
+2τk
+
+x,
+cτk = −∆
+
+1 + (1 −τk)g2
+k
+2τk
+
+.
+(S4)
+These coefficients instantiate Eq. (2) for the chosen transition
+schedule.
+B. KL Derivation and Timestep Weights
+At the same query, hτk(xτk) cancels, so µτk
+θ
+−µτk
+ϕi =
+cτk(vθ −vϕi). Because the two Gaussians have equal covari-
+ance, their normalizing constants also cancel. For an auxiliary
+next state x′ ∼qτk
+θ ,
+DKL(qτk
+θ ∥qτk
+ϕi) = Ex′
+"
+∥x′ −µτk
+ϕi∥2
+2 −∥x′ −µτk
+θ ∥2
+2
+2σ2τk
+#
+=
+∥µτk
+θ −µτk
+ϕi∥2
+2
+2σ2τk
+= c2
+τk
+2σ2τk
+∥vθ −vϕi∥2
+2.
+(S5)
+The second equality uses E[x′ −µτk
+θ ] = 0. Dividing by the
+number of action elements m gives the training loss, where
+MSE averages squared velocity errors over these elements and
+sg denotes stop-gradient:
+ℓi = 1
+mDKL(qτk
+θ ∥qτk
+ϕi) = w(τk) MSE(vθ, sg[vϕi]),
+(S6)
+The timestep weight is
+w(τk) = c2
+τk
+2σ2τk
+= ∆
+2g2
+k
+
+1 + (1 −τk)g2
+k
+2τk
+2
+.
+(S7)
+For k > 0, substituting g2
+k = η2τk/(1 −τk) makes the time
+dependence explicit. At k = 0, the denominator substitution
+in Eq. (S2) gives g2
+0 = η2/∆. Consequently,
+w(τk) =
+
+
+
+
+
+
+
+∆2
+2η2 ,
+k = 0,
+∆(1 + η2/2)2
+2η2
+1 −τk
+τk
+,
+1 ≤k ≤L −1.
+(S8)
+For k > 0, the weights are proportional to (1 −τk)/τk, em-
+phasizing velocity agreement closer to the action endpoint. We
+sample flow indices uniformly and apply these weights without
+renormalizing them across timesteps. They are separate from
+the task-group coefficients bi/B in Eq. (8), which arise from
+query counts.
+The loss is evaluated analytically at fixed queries, with
+gradients only through the student velocity prediction. The
+resulting KL compares the transitions defined above at the
+sampled states, not the complete policies.
+C. Use with ODE Sampling
+Rollout and flow refresh use ODE sampling from Gaussian
+noise. Let F k
+ψ(x, o) denote one Euler step from state x at time
+τk:
+F k
+ψ(x, o) = x −∆vψ(x, τk | o).
+(S9)
+At x = xτk and the same observation o, the student and teacher
+updates differ by
+∥F k
+θ (x, o) −F k
+ϕi(x, o)∥2
+2 = ∆2∥vθ −vϕi∥2
+2.
+(S10)
+11
+
+
+Thus the loss also matches ODE updates at the sampled
+states [26]. The Gaussian variance defines the loss without
+adding noise to these updates.
+D. Action Normalization and Flow Time
+Student and teacher velocities must use the same action
+coordinates. The π0.5 checkpoints on RoboTwin 2.0 share
+task-conditioned normalization; GR00T N1.5 checkpoints on
+LIBERO can have different statistics, requiring conversion
+before computing the loss.
+The decreasing time τ matches π0.5; GR00T N1.5 uses
+increasing time s = 1 −τ, with vτ(x, τ) = −vs(x, 1 −τ).
+Let zτ and yτ denote flow states in teacher and student
+coordinates, respectively. At the action endpoint, their nor-
+malization statistics give y0
+= Az0 + b, where A is a
+diagonal matrix with positive entries and b is a shift vector.
+We interpolate this conversion from the identity at the noise
+endpoint:
+Mτ = τI + (1 −τ)A,
+yτ = Mτzτ + (1 −τ)b.
+(S11)
+This choice preserves common noise coordinates at τ = 1 and
+recovers the action conversion at τ = 0. Differentiating gives
+the corresponding velocity conversion:
+dyτ
+dτ = Mτ
+dzτ
+dτ + (I −A)zτ −b.
+(S12)
+Given a student state yτ, we query the teacher at zτ
+=
+M −1
+τ
+(yτ −(1 −τ)b) and transform its predicted velocity
+using Eq. (S12). After this velocity conversion, we define both
+auxiliary Gaussian transitions in student coordinates with the
+shared covariance above.
+APPENDIX B
+EXPERIMENTAL SETUP AND IMPLEMENTATION DETAILS
+Our implementation builds on RLinf [5, 47].
+A. Models and Initialization
+a) RoboTwin 2.0 + π0.5.: The four groups are Open
+laptop, Handover mic, Dump bin, and Stack two bowls,
+each with a task-specific SFT specialist. We use the released
+specialists from PACE [44] (niejunnan25/pi05-robotwin). The
+shared student is initialized by 400 joint SFT updates on 45
+demonstrations per task (180 total). Online distillation updates
+the full π0.5 policy, including the vision-language backbone
+and action expert.
+b) LIBERO + GR00T N1.5.: Spatial, Object, Goal, and
+Long each form one group of ten tasks. The four suite-specific
+PPO specialists are released by RLinf [5]: Spatial (step 400),
+Object (step 400), Goal (step 500), and Long (step 300). The
+student starts from the public few-shot joint SFT checkpoint
+RLobot-jun/gr00t-n1.5-libero-fewshot-combined-1k, followed
+by 50 offline distillation updates with these specialists and
+the analytic KL loss. The fixed observation pool contains 196
+successful teacher trajectories from 277 collection attempts;
+flow queries are regenerated under the student during offline
+training. This preparation uses global batch 512, learning rate
+TABLE S1. Training settings. Prediction and execution lengths count
+action steps; the loss dimensions are action steps × coordinates.
+LIBERO execution prefixes follow the suite order Spatial, Object,
+Goal, Long.
+Setting
+RoboTwin 2.0
++ π0.5
+LIBERO
++ GR00T N1.5
+Trajectories per round T
+32
+64
+Queries per update B
+256
+512
+Learning rate
+10−5
+3 × 10−5
+Weight decay
+10−5
+0
+Optimizer warmup (updates)
+4
+4
+Save interval (rounds)
+5
+10
+ODE steps L
+10
+4
+Auxiliary scale η
+0.5
+0.3
+Prediction horizon
+50
+16
+Action chunk in loss
+50 × 32
+10 × 7
+Executed action prefix
+25
+5 / 5 / 5 / 10
+3 × 10−5, and ten warmup updates. The vision and language
+backbones remain frozen during online training; differences
+in checkpoint normalization are handled as described in Ap-
+pendix A.
+All compared online methods within a benchmark start from
+the same initialized student with fresh optimizer states and
+the same frozen specialists. Initialization costs are separate
+from the online interaction budget and shared across these
+comparisons.
+B. Training Configuration
+Table S1 lists the settings used for the main comparisons.
+We cross uniform versus adaptive allocation with R ∈{1, 2},
+using two training seeds per method. The trajectory budget
+T per round and query batch size B per student update stay
+fixed. Thus R = 2 uses twice as many student updates and
+supervised queries as R = 1 at the same collected-trajectory
+budget. Environment-step counts can differ because tasks have
+different durations.
+The learning rate is constant after warmup, which is
+counted in student updates. Both configurations use optimizer
+coefficients (β1, β2) = (0.9, 0.95), numerical epsilon 10−8,
+and gradient clipping at norm 1. Within each configuration,
+optimizer settings, trainable parameters, and the ODE sampler
+remain fixed across methods.
+a) Allocation settings.: Adaptive runs begin with uni-
+form collection and then estimate each group’s success from a
+moving window of training rollouts. Let n(r)
+z
+and s(r)
+z
+denote
+the episode and success counts for task z in the window
+preceding round r. Group success averages tasks equally:
+bS(r)
+i
+=
+1
+|Gi|
+X
+z∈Gi
+s(r)
+z
+n(r)
+z
+.
+(S13)
+These estimates enter the squared positive-gap rule in Eq. (6).
+All-zero gaps give uniform priorities. Table S2 lists the cov-
+erage and quota constraints; these settings are identical across
+reuse factors. If any task lacks the required window episodes,
+the previous quotas remain in use until a valid scheduled
+decision.
+12
+
+
+TABLE S2. Adaptive allocation settings. Episode thresholds apply to
+each task in the success-estimation window; quota limits apply to
+each group.
+Setting
+RoboTwin 2.0
++ π0.5
+LIBERO
++ GR00T N1.5
+Uniform warmup (rounds)
+10
+10
+Success window (rounds)
+10
+10
+Decision interval (rounds)
+5
+5
+Minimum window episodes/task
+40
+1
+Minimum trajectories/group
+4
+4
+Teacher reference episodes/task
+20
+20
+Fixed teacher references are estimated before training, aver-
+aging tasks equally within each group. For RoboTwin 2.0, this
+calibration is separate from the held-out specialist evaluation
+reported in the paper. For LIBERO, the standalone teacher eval-
+uations also supply the reported specialist references. Student
+checkpoint evaluations never enter the allocator.
+b) Integer quotas and query sampling.: We convert the
+desired shares pi into integer rollout quotas within per-group
+lower and upper bounds, while preserving P
+i qi = T. Each
+group receives at least four trajectories per round to maintain
+coverage; the remaining budget is assigned to approximate the
+desired shares within these bounds. Query counts follow the
+realized shares qi/T and are rounded to integers with P
+i bi =
+B. The resulting batch composition determines each group’s
+loss coefficient, as in Eq. (8).
+Within each group, observations are sampled uniformly
+from the retained pool, with replacement when needed. Longer
+episodes can contribute more observations; equal-task averag-
+ing applies to success estimation, not to individual training
+queries. Quotas and query counts stay fixed during a round’s R
+updates, while observation batches are resampled from the full
+pool. Flow refresh follows Sec. IV-D, and the next collection
+round replaces the pool.
+C. Independent Evaluation
+All main results use independent evaluations of saved
+checkpoints, rather than training-rollout success. Metrics are
+computed within each training seed before averaging; curve
+bands report sample standard deviations across the two seeds.
+a) RoboTwin 2.0 + π0.5.: Each checkpoint is evaluated
+on the same fixed pool of 100 scenes and instructions per
+task, with episode-specific random seeds. The horizons for
+Open laptop, Handover mic, Dump bin, and Stack two bowls
+are 700, 600, 600, and 900 control steps, respectively. The
+evaluator uses the same action normalization, ODE steps,
+and execution prefix as training. Reported curves include
+initialization and checkpoints every five rounds through round
+40; the endpoint table uses round 40. The initialized student
+and routed specialists use the same independent evaluation
+protocol.
+b) LIBERO + GR00T N1.5.: Spatial, Object, Goal, and
+Long use horizons of 240, 240, 320, and 480 control steps,
+respectively. Evaluation uses the execution prefixes listed in
+Tab. S1. Learning curves use 20 episodes per task at rounds
+0, 10, 20, 30, 40, 60, and 80; endpoint tables use 50 episodes
+per task at round 80. The initialized student has a shared 50-
+episode-per-task reference for the endpoint table.
+13
+
+
+APPENDIX C
+ADDITIONAL EXPERIMENTAL RESULTS
+We examine which task groups benefit and how allocation responds during learning. In the figure legends, Uniform and
+Adaptive denote the allocation strategy; R is the number of student updates per rollout round. Standard MOPD uses uniform
+allocation with R = 1, while RoboMOPD uses adaptive allocation with R = 2. Adaptive allocation adjusts both rollout quotas
+and query shares.
+A. Additional Loss Curves
+1
+10
+20
+30
+40
+Student updates
+10−2
+10−1
+Analytic KL loss ↓
+Dump bin
+1
+10
+20
+30
+40
+Student updates
+10−1
+Analytic KL loss ↓
+Open laptop
+T = 2
+T = 4
+T = 8
+T = 16
+Fig. S1. Additional loss curves for Fig. 3. All four trajectory budgets (T = 2, 4, 8, 16) over the same update interval (1–40) as the main
+figure. The loss axes are logarithmic. Thin lines show raw losses; thick lines use Gaussian smoothing (σ = 2 updates), computed only within
+the displayed interval. Each task–budget setting has one training run.
+The runs use π0.5 with one frozen specialist per task, B = 256, R = 1, and learning rate 10−5 after four warmup updates;
+only T varies. Loss is measured on each run’s student-visited observations and flow states, with its ordering across budgets
+varying by task and update. With R = 1, each update follows one rollout round.
+B. Learning-Curve Metrics
+Interval averages use trapezoidal integration over the stated rollout rounds, divided by the interval length. We integrate
+unsmoothed checkpoint metrics within each seed before averaging; this accounts for unequal evaluation spacing and retains
+the original metric units.
+14
+
+
+C. Complete Learning Curves and Task-Group Results
+0
+10
+20
+30
+40
+40
+60
+80
+Success rate (%) ↑
+Uniform
+warmup
+Average: rounds 15–40
+(a) Average success
+0
+10
+20
+30
+40
+25
+50
+75
+100
+Success-rate gap (pp) ↓
+Uniform
+warmup
+Average: rounds 15–40
+(b) Maximum success-rate gap
+0
+20
+40
+25
+50
+75
+Success rate (%) ↑
+(c) Open laptop
+0
+20
+40
+0
+50
+100
+(d) Handover mic
+0
+20
+40
+0
+50
+(e) Dump bin
+0
+20
+40
+60
+80
+100
+(f) Stack two bowls
+Rollout rounds
+Uniform, R = 1
+Adaptive, R = 1
+Uniform, R = 2
+Adaptive, R = 2
+Specialist
+Fig. S2. RoboTwin 2.0: complete component comparison. (a,b) Average success and maximum success-rate gap; (c–f) success by task.
+Lines show unsmoothed two-seed means; bands show sample SD. Horizontal dotted lines in (c–f) denote specialist success rates. Grey
+shading marks uniform warmup; brackets mark the main averaging interval.
+0
+20
+40
+60
+80
+40
+60
+80
+Success rate (%) ↑
+Uniform
+warmup
+Average: rounds 20–80
+(a) Average success
+0
+20
+40
+60
+80
+20
+40
+60
+Success-rate gap (pp) ↓
+Uniform
+warmup
+Average: rounds 20–80
+(b) Maximum success-rate gap
+0
+40
+80
+40
+60
+80
+Success rate (%) ↑
+(c) Spatial
+0
+40
+80
+60
+80
+100
+(d) Object
+0
+40
+80
+25
+50
+75
+(e) Goal
+0
+40
+80
+50
+75
+(f) Long
+Rollout rounds
+Uniform, R = 1
+Adaptive, R = 1
+Uniform, R = 2
+Adaptive, R = 2
+Specialist
+Fig. S3. LIBERO: complete component comparison. (a,b) Average success and maximum success-rate gap; (c–f) success by suite, averaging
+its ten tasks. Lines, bands, and annotations follow Fig. S2. Both figures use the evaluation protocol in Appendix B.
+At R = 2, adaptive allocation improves interval-averaged success on Dump bin, the limiting task under uniform allocation
+on RoboTwin in both seeds. On LIBERO, Goal improves while Spatial and Object decline; Long accounts for most of the
+largest suite gaps. Including round 0 in both benchmarks preserves RoboMOPD’s advantage over Standard MOPD in average
+success and average maximum gap.
+15
+
+
+D. Allocation during Learning
+For RoboMOPD (R = 2), we compare rollout shares with gaps estimated from training rollouts and gaps measured by
+independent evaluation. Both RoboTwin seeds are shown separately; LIBERO seed 1 provides a single-run case study. Training
+feedback averages recent rollout outcomes, whereas independent evaluation measures a saved checkpoint.
+0
+25
+50
+75
+100
+Rollout share (%)
+Seed 0: rollout share
+0
+25
+50
+75
+100
+Seed 1: rollout share
+0
+25
+50
+75
+100
+Success-rate gap (pp) ↓
+Training feedback
+0
+25
+50
+75
+100
+Training feedback
+0
+10
+20
+30
+40
+Completed rollout rounds
+0
+25
+50
+75
+100
+Success-rate gap (pp) ↓
+Independent evaluation
+0
+10
+20
+30
+40
+Completed rollout rounds
+0
+25
+50
+75
+100
+Independent evaluation
+Open laptop
+Handover mic
+Dump bin
+Stack two bowls
+Fig. S4. Allocation dynamics on RoboTwin 2.0. Each column is one run. Top: each task’s share of 32 trajectories per round. Middle: positive
+teacher–student gaps estimated from the preceding ten training rounds, at allocation decisions. Bottom: gaps from independent evaluation.
+The vertical dotted line marks the end of uniform warmup. Feedback at completed round r controls collection for round r + 1. Training
+gaps use calibration references and evaluation gaps use held-out specialist scores (Appendix B). Traces are unsmoothed individual runs.
+a) RoboTwin 2.0.: Both seeds first assign Handover mic 14 of 32 trajectories in response to its largest training gap,
+then shift toward Dump bin as the former improves (Fig. S4). Across rounds 11–40, Dump bin receives 48.4% and 46.4% of
+trajectories in the two seeds, compared with 25% under uniform allocation. Over rounds 15–40, independent evaluations show
+average success gains of 8.1 and 7.0 pp over uniform allocation with R = 2 on this task. The quotas remain responsive: seed
+1 temporarily shifts budget back to Handover mic when its relative gap grows.
+16
+
+
+0
+20
+40
+60
+80
+Rollout rounds
+0
+25
+50
+75
+100
+Rollout share (%)
+Rollout share
+0
+20
+40
+60
+80
+Rollout rounds
+0
+20
+40
+60
+Success-rate gap (pp) ↓
+Training feedback
+0
+20
+40
+60
+80
+Rollout rounds
+0
+20
+40
+60
+Success-rate gap (pp) ↓
+Independent evaluation
+Spatial
+Object
+Goal
+Long
+Fig. S5. Allocation dynamics on LIBERO, seed 1. Left: suite shares of 64 trajectories per round. Middle: training feedback gaps. Right:
+suite gaps from independent evaluation. Definitions follow Fig. S4; training and evaluation use the same teacher references.
+b) LIBERO.: Goal and Long receive 35.7% and 35.9% of post-warmup trajectories, while Object receives 9.0% as its
+training gap becomes small (Fig. S5). Spatial regains budget when its estimated gap increases late in training. Goal and Long
+improve in independent evaluations, but Long retains the largest final suite gap. Thus the allocator responds to lagging groups
+without ensuring that they catch up equally quickly.
+APPENDIX D
+SENSITIVITY TO ROLLOUT REUSE
+We vary R ∈{1, 2, 4} while keeping adaptive allocation enabled. Within each benchmark, the trajectory budget per round,
+query batch per update, and learning-rate schedule remain fixed. Larger R therefore increases updates at the same collected-
+trajectory budget.
+0
+10
+20
+30
+40
+Rollout rounds
+40
+60
+80
+Average success (%) ↑
+RoboTwin 2.0
+0
+20
+40
+60
+80
+Rollout rounds
+40
+50
+60
+70
+80
+90
+Average success (%) ↑
+LIBERO
+R = 1
+R = 2
+R = 4
+Fig. S6. Sensitivity to the reuse factor in RoboMOPD. Average success with adaptive allocation on RoboTwin 2.0 and LIBERO. Lines
+are unsmoothed two-seed means; bands show sample SD. Each round collects 32 and 64 trajectories, respectively; evaluation uses 100 and
+20 episodes/task. LIBERO R = 4 uses a fresh evaluation of the same initializer at round 0, shared across its two runs.
+Increasing R from 1 to 2 improves interval-averaged success on both benchmarks, but further reuse has different effects
+(Fig. S6). On RoboTwin, R = 4 reaches higher success earlier without sustaining an advantage: over rounds 15–40, R = 4
+and R = 2 average 72.91% and 72.79%. On LIBERO, R = 4 raises interval-averaged success from 75.06% to 80.72% over
+rounds 20–80. We use R = 2 as the common default.
+17
+
+
+APPENDIX E
+QUALITATIVE CASE STUDIES
+We examine capability coverage, changes in execution, and remaining gaps through matched scenes and instructions. Within
+each benchmark, every example uses one fixed RoboMOPD checkpoint without querying teachers at inference: seed 1 at round
+50 for RoboTwin 2.0 and seed 1 at round 80 for LIBERO. Success labels follow each benchmark’s task criteria.
+A. Capabilities across Task Groups
+RoboTwin 2.0 + π0.5
+Initial student
+Specialist
+RoboMOPD
+Open laptop
+Timeout
+Success
+Success
+Handover microphone
+Timeout
+Success
+Success
+Dump bin
+Timeout
+Success
+Success
+Stack two bowls
+Success
+Success
+Success
+LIBERO + GR00T N1.5
+Initial student
+Specialist
+RoboMOPD
+Spatial: bowl onto plate
+Timeout
+Success
+Success
+Object: tomato sauce into basket
+Timeout
+Success
+Success
+Goal: bowl onto cabinet
+Timeout
+Success
+Success
+Long: bowl into drawer; close it
+Success
+Success
+Success
+Fig. S7. Four specialist groups represented in one student per benchmark. Each task row shows matched terminal observations from the
+initializer, its corresponding specialist, and the same RoboMOPD student. The first three rows in each benchmark illustrate new successes;
+the bottom row illustrates a retained success. Red boxes highlight where the bin contents land, the microphone handover region, and where
+objects end up in the Spatial, Object, and Goal tasks. Handover uses a fixed external observer view; LIBERO includes wrist-camera insets,
+and Dump bin uses the external camera described in Fig. S8.
+a) The student acquires task-specific skills while retaining existing capabilities.: Across both benchmarks, the examples
+illustrate how skills from different specialists are incorporated into a single policy (Fig. S7). Newly successful executions
+complement retained successes in bowl stacking and the drawer sequence. The failure cases below reveal where consolidation
+remains incomplete.
+18
+
+
+B. Changes in Task Execution
+small bin
+0
+25
+75
+125
+600 (end, detail)
+0
+25
+75
+125
+143 (end, detail)
+0
+25
+75
+125
+134 (end, detail)
+tomato
+sauce
+0
+20
+40
+80
+240 (end, detail)
+0
+20
+40
+50
+61 (end, detail)
+0
+20
+40
+50
+61 (end, detail)
+(a) RoboTwin: transport before emptying
+Pour the small bin into the large bin.
+Initial
+student
+Timeout
+Specialist
+Success
+RoboMOPD
+Success
+(b) LIBERO: pickup and transport
+Place the tomato sauce in the basket.
+Initial
+student
+Timeout
+Specialist
+Success
+RoboMOPD
+Success
+Fig. S8. Successful acquisition on two benchmarks. Red boxes mark the regions to compare across policies. (a) RoboTwin Dump bin,
+episode 2. Compare the small bin with the receiving rim at step 125, then look where the contents landed. (b) LIBERO Object task 15,
+initial state 0. Compare the gripper and sauce can at step 40. The final column enlarges the same region across policies at their respective
+termination steps. Dump bin uses an external camera. LIBERO includes wrist views before termination.
+a) A useful motion must occur in the right task state.: The initialization already tips the bin in Fig. S8(a), but spills
+its contents on the table. RoboMOPD first transports it over the receptacle, then empties it. The gain concerns the order and
+location of manipulation, rather than merely producing a tipping motion.
+b) Object outcomes distinguish progress from arm motion.: In Fig. S8(b), the initializer leaves the target outside the
+basket, while RoboMOPD carries it inside. Both cases connect success-rate gains to completing the requested change in object
+arrangement. Reaching the target region or producing part of the motion is insufficient; the student must carry the manipulation
+through to its goal.
+19
+
+
+C. Remaining Failure Cases
+wine bottle
+0
+40
+80
+160
+320 (end, detail)
+0
+10
+20
+40
+43 (end, detail)
+0
+40
+80
+160
+320 (end, detail)
+0
+50
+150 (right wrist)
+200
+213 (end)
+0
+50
+150 (right wrist)
+200
+212 (end)
+0
+50
+150 (right wrist)
+225
+600 (end)
+(a) LIBERO: placement remains unsuccessful
+Place the wine bottle on top of the cabinet.
+Initial
+student
+Timeout
+Specialist
+Success
+RoboMOPD
+Timeout
+(b) RoboTwin: a previously successful handover
+Pass the microphone from one hand to the other.
+Initial
+student
+Success
+Specialist
+Success
+RoboMOPD
+Timeout
+Fig. S9. Two distinct failure patterns. (a) LIBERO Goal task 22, state 0. Red boxes highlight the bottle relative to the cabinet edge at step
+40 and at termination. (b) RoboTwin Handover microphone, episode 11. At step 150, the boxes mark the microphone handle in all three
+right-wrist views, and at step 225, a box highlights the microphone below both grippers in the RoboMOPD rollout. The final column shows
+matched terminal crops in (a) and matched terminal views in (b). LIBERO views follow Fig. S8.
+a) Group coverage can hide task-specific gaps.: RoboMOPD succeeds at Goal-suite bowl placement in Fig. S7, yet fails
+at the wine-bottle placement in Fig. S9(a), which the specialist completes. Moving the bottle is insufficient for the terminal goal.
+Thus a suite can contain both successful executions and unresolved failures; its average success cannot locate the remaining
+gaps.
+b) Acquisition and retention are separate outcomes.: The handover case in Fig. S9(b) differs: the initializer succeeds,
+but RoboMOPD fails on the same scene. RoboMOPD succeeds on another handover scene in Fig. S7, so this is scene-specific
+regression rather than complete loss of the task. These cases distinguish incomplete skill acquisition from failures to retain
+previously successful behavior.
+20
