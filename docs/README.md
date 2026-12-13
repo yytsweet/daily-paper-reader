@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-12</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-13</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 19 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-12 19:31:25 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-13 19:11:47 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,9 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日筛选 19 篇 VLA 论文，精读 7 篇、速读 12 篇，重点关注视觉-语言-动作模型在高效化与终身学习方面的突破。最值得看的是 AM-TEC 的“动作相关多模态令牌路由”与 GrowMoE 的“终身强化学习专家增长”两个方向，它们都涉及 8.0 分。普通读者可先看这两篇的精读笔记，再按兴趣补读速读中的灵巧手迁移与触觉融合工作。</p>
+<p>今日共筛出 19 篇机器人学习论文，精读 7 篇、速读 12 篇，重点聚焦双臂灵巧操作与长时序任务协调。</p>
+<p>最值得关注的是《HanToken》的紧凑视觉运动策略，以及《Observation-Guided Coordination》用观测引导几何与局部 VLA 策略协同完成长时序操作；速读中 ViTacDex 的视触觉灵巧手内重定向也值得一看。</p>
+<p>普通读者可先读这两篇精读，理解“紧凑策略与分层协调”的思路，再按兴趣挑一篇速读，重点关注数据采集或触觉融合方向。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -81,9 +83,9 @@
     <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="AM-TEC: Action-Relevant Multimodal Token Routing via Expert Choice in Vision-Language-Action Models">AM-TEC: Action-Relevant Multimodal Token Routing via Expert Choice in Vision-Language-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="GrowMoE: A Growing Mixture of Experts for Lifelong Reinforcement Learning of Vision-Language-Action Policies">GrowMoE: A Growing Mixture of Experts for Lifelong Reinforcement Learning of Vision-Language-Action Policies</span></li><li><span class="dpr-home-dashboard-paper-title" title="RoVLA: Hierarchical Ground-and-Align Post-Training for Video-Pretrained VLAs">RoVLA: Hierarchical Ground-and-Align Post-Training for Video-Pretrained VLAs</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="HanToken: Compact Visuomotor Policies for Bimanual Dexterous Imitation">HanToken: Compact Visuomotor Policies for Bimanual Dexterous Imitation</span></li><li><span class="dpr-home-dashboard-paper-title" title="Observation-Guided Coordination of Geometry and Local VLA Policies for Long-Horizon Manipulation">Observation-Guided Coordination of Geometry and Local VLA Policies for Long-Horizon Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="DuoWAM: Dual-Level Predictive Representation Learning for Robot Manipulation">DuoWAM: Dual-Level Predictive Representation Learning for Robot Manipulation</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>4</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>3</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">quantization <strong>4</strong></span><span class="dpr-home-dashboard-tag">vla-control <strong>3</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,7 +96,7 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="SG2Dex: Transferring Gripper VLAs to Dexterous Hands via Selective Adaptation">SG2Dex: Transferring Gripper VLAs to Dexterous Hands via Selective Adaptation</span></li><li><span class="dpr-home-dashboard-paper-title" title="KIWI: An Adaptive Robot Policy with Key-Interval World Imagination">KIWI: An Adaptive Robot Policy with Key-Interval World Imagination</span></li><li><span class="dpr-home-dashboard-paper-title" title="EvoTac-VLA: Unifying Interaction Foresight and Contact Dynamics Awareness for Visuotactile Manipulation">EvoTac-VLA: Unifying Interaction Foresight and Contact Dynamics Awareness for Visuotactile Manipulation</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="RAEM: Retrieval-Aware Episodic Memory with Hindsight Credit Assignment for Long-Horizon Robotic Manipulation">RAEM: Retrieval-Aware Episodic Memory with Hindsight Credit Assignment for Long-Horizon Robotic Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="A Portable Data Collection System with Human Gaze toward Coarse-to-Fine Imitation Learning">A Portable Data Collection System with Human Gaze toward Coarse-to-Fine Imitation Learning</span></li><li><span class="dpr-home-dashboard-paper-title" title="ViTacDex: Visuo-Tactile Policy Learning for Dexterous In-hand Object Reorientation">ViTacDex: Visuo-Tactile Policy Learning for Dexterous In-hand Object Reorientation</span></li></ul>
   </div>
   <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>12</strong></span></div>
 </section>
