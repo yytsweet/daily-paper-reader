@@ -1,0 +1,640 @@
+Title: Accelerating Learned Sparse Attention via Low-bit Indexing with Grouped Execution and Refinement
+
+URL Source: https://arxiv.org/pdf/2612.17562v1
+
+Published Time: Mon, 14 Dec 2026 01:11:19 GMT
+
+Number of Pages: 12
+
+Markdown Content:
+## Accelerating Learned Sparse Attention via Low-bit Indexing with Grouped Execution and Refinement 
+
+Jiayang Shi, Zhichao Sun, Tao Ji †, Tao Gui †, Qi Zhang †, Xuanjing Huang 
+
+Fudan University  
+
+> jyshi26@m.fudan.edu.cn {taoji, tgui, qz}@fudan.edu.cn
+
+Abstract 
+
+Sparse attention limits attention computation to selected tokens, but its indexer can still re-quire an expensive search over the full prefix. We present LIGER, an indexer that targets the distinct bottlenecks of prefill and decode. Dur-ing prefill, low-bit scoring with query and head grouping makes expanded candidate pools af-fordable; per-query refinement then uses na-tive indexer scores. During decode, low-bit score bins accelerate selection while retaining native FP8 scoring. Operand reuse, shared can-didate storage, and kernel fusion reduce mem-ory traffic. On DeepSeek-V3.2 at 128K con-text, LIGER achieves 6.74 × prefill-selector speedup with 98 .34% retrieval recall and up to 1.67 × end-to-end speedup. Evaluations on DeepSeek-V3.2 and GLM-5.2 show broadly preserved downstream quality, with most met-rics dropping by under one percentage point. 1
+
+1 Introduction 
+
+Long-context LLMs repeatedly retrieve informa-tion from growing token histories (now reaching up to millions of tokens, Liu et al., 2025b). Ef-ficient attention has become a major research di-rection for LLMs. FlashAttention uses I/O-aware tiling to reduce GPU memory traffic for exact atten-tion (Dao et al., 2022). FlashAttention-2 improves work partitioning, while FlashAttention-3 exploits asynchronous execution and low-precision arith-metic (Dao, 2024; Shah et al., 2024). Flash Linear Attention uses chunkwise parallelism to run linear attention efficiently on GPUs (Yang et al., 2024), and sparse attention methods such as DeepSeek Sparse Attention (DSA) restrict each query to a subset of historical tokens (DeepSeek-AI, 2025). Several LLMs use DSA or its variants, including the GLM-5 series (2026), Hy4 series (2026a), Kimi K3.1 (2026), and Mistral Large 4 (2026).  
+
+> †Corresponding authors.
+> 1Our code is available at https://github.com/ sjyouuuuug/Liger-DSA .
+
+(a) DSA data flow 
+
+(b) Selector execution 
+
+Figure 1: DSA and its native selector in DeepSeek-V3.2 at 128K context. 
+
+In DSA, a dedicated indexer scores each causally visible key using a weighted sum of inner products across query heads and passes the top-k token in-dices to the sparse attention operator. For a prefill of L tokens, this reduces attention to O(Lk ) work and leaves a full-prefix search (i.e., O(L2) scoring work). Our profiling of DeepSeek-V3.2 (Figure 1) shows that top-k selection accounts for 28.56% and 84.29% of the selector’s GPU work during prefill and decoding, respectively. Prior studies have also identified the DSA indexer as a bottleneck (Bai et al., 2026; Xu et al., 2026). With the per-query token-index interface fixed, the central challenge is 1arXiv:2612.17562v1 [cs.CL] 10 Dec 2026 to accelerate the selector while maintaining high retrieval recall .IndexCache (2026) and IndexShare (2026) reuse token selections across layers, while HISA (2026), MISA (2026), and PIVOT (2026b) reduce search work through block filtering, head routing, and shared scans, respectively. These methods support both prefill and decoding and can change the na-tive top-k set. DoSA (2026) preserves exact top-k
+
+in both phases through certified pruning. Phase-specific methods include AttentionIndex (2026) for approximate prefill search and GVR (2026) for ex-act decoding selection. RaBitQ (2024) and Extended RaBitQ (2025) motivate our use of compact key codes for ap-proximate scoring. TurboQuant (2026) uses low-bit quantization to compress the KV cache, and SageAttention2 (2025b) accelerates attention with INT4 matrix multiplication. We present LIGER (Low-bit Indexing with Grouped Execution and Re-finement). In prefill, packed keys reduce memory traffic, and low-bit scoring with query and head grouping makes larger shared candidate pools af-fordable. Each query then reranks its candidates using native indexer scores. In decoding, LIGER fuses histogram construction with native FP8 scor-ing and uses the resulting score bins for top-k se-lection. Our contributions are: • We combine low-bit scoring, query grouping, and learned head grouping to build larger shared candidate pools for per-query refinement. • We build a score histogram during native FP8 scoring and use it to locate the top-k cutoff bin. • On DeepSeek-V3.2 at 128K, LIGER delivers up to 1.67 × end-to-end and 1.71 × TTFT speedups. At an extrapolated context length of 256K, it deliv-ers a 10 .46 × prefill selector speedup with 95 .64% 
+
+recall. 
+
+2 Background and Problem Definition 
+
+DSA. Prefill processes prompt queries in paral-lel, whereas decode processes one new query per request against its growing history. DSA uses a learned indexer to select token positions before the attention operator retrieves their key-value en-tries (DeepSeek-AI, 2025). For one layer, let Vt
+
+denote the token positions visible to query t after causal masking. With H indexer heads of dimen-sion d, the score for token s is 
+
+It,s =
+
+> H
+
+∑︂ 
+
+> h=1
+
+wt,h ReLU( qT
+
+> t,h
+
+ks), s ∈ V t, (1) where qt,h and wt,h are the query vector and weight of head h, and ks is the indexer key shared across heads. These representations are distinct from the key-value entries used by attention. Given pro-jected inputs, scoring Q queries against at most 
+
+L keys costs O(QLHd ) before Top-K selection: 
+
+O(L2Hd ) for full prefill and O(LHd ) per decode step and request. 
+
+Retrieval recall. As in approximate nearest-neighbor search, we measure retrieval quality by the overlap between the returned identifiers and a reference Top-K set (Aguerrebere et al., 2023; Johnson et al., 2021). Here, the reference is defined by the DSA score rather than Euclidean distance or cosine similarity. Let kt = min( k, |V t|) and let 
+
+Snat  
+
+> t
+
+be the set of kt token positions returned by the native indexer. An alternative selector must return a set ˆ︁ St ⊆ V t of size kt. We define 
+
+Recall@ k(t) = |ˆ︁ St ∩ S nat  
+
+> t
+
+|
+
+kt
+
+. (2) A recall of one means that all reference identifiers are recovered, irrespective of their order. The ref-erence uses the native implementation’s numerical precision. 
+
+Optimization objective. Given the same indexer inputs and token budget, the goal is to reduce se-lector latency while maintaining high Recall@ k
+
+relative to the native indexer. Latency includes all work needed to return the selected token indices and is compared under matched execution settings. At the request level, we measure time to first to-ken (TTFT), time per output token after the first (TPOT), and end-to-end latency through the final token. We evaluate downstream task quality sepa-rately. 
+
+3 LIGER Design 
+
+3.1 Overview 
+
+LIGER optimizes prefill and decode according to their distinct computational bottlenecks. Figure 2 summarizes both paths. During prefill, it combines low-bit scoring with query and head grouping to generate expanded, shared candidate pools. Each query refines its candidates using the native indexer 2Figure 2: LIGER overview. (a) Prefill uses low-bit scoring with query and head grouping to expand a shared candidate pool, followed by per-query refinement with native scores. (b) Decode retains native FP8 scoring and uses low-bit score bins for histogram-based token selection. 
+
+scores. During decode, it retains native FP8 scoring and uses low-bit score bins for histogram-based selection. 
+
+3.2 Low-Bit Candidate Generation with Query Grouping Extended RaBitQ quantization. The idea is to replace each native key with a compact direction and a scalar correction, so queries can estimate inner products cheaply. We describe Extended Ra-BitQ (Gao et al., 2025) using the DSA key ks and query head qt,h . For a random orthogonal matrix 
+
+P , let k′ 
+
+> s
+
+= P Tks and q′ 
+
+> t,h
+
+= P Tqt,h . This shared rotation preserves inner products while randomiz-ing the vectors’ orientation relative to the quantiza-tion grid. With b bits, each coordinate has only 2b
+
+possible values: 
+
+Gb ={︃ j − 2b − 12 : j = 0 , . . . , 2b − 1}︃ 
+
+> d
+
+. (3) Among these grid vectors, we select the direction closest to the key. Since the key norm is fixed, maximizing cosine similarity gives 
+
+cs = arg max 
+
+> c∈G b
+
+⟨c, k′
+
+> s
+
+⟩∥c∥2
+
+. (4) The quantized code preserves the key’s direction approximately, but its inner product with the query requires a scale correction. We correct it as follows: ˆ︂ 
+
+qT
+
+> t,h
+
+ks = ∥ks∥22
+
+⟨cs, q′
+
+> t,h
+
+⟩⟨cs, k′
+
+> s
+
+⟩ . (5) Intuitively, the correction restores the code’s com-ponent along the original key. It is stored once per key and reused across queries and heads. Thus each estimate needs only a compact-code dot product and a scalar rescaling, rather than reconstructing a native key. 0.0 0.5 1.0    
+
+> Relative layer depth
+> 0.0 0.5 1.0
+> Mean cosine
+> (a) Key similarity
+> 164 128
+> Components
+> 050 100
+> Variance (%)  90%
+> (b) Centered PCA
+> DeepSeek-V3.2 GLM-5.2
+
+Figure 3: (a) Mean cosine similarity between token keys. (b) Cumulative variance explained by PCA on centered keys from DeepSeek-V3.2 and GLM-5.2. 
+
+Adapting quantization to DSA. DSA ranks to-kens by combining head scores after ReLU. Fig-ure 3 shows that keys share a common compo-nent and vary more in some directions than others. This can make token rankings sensitive to quanti-zation. We now use the transformed coordinates 
+
+k′ 
+
+> s
+
+= A(ks − μ) and q′ 
+
+> t,h
+
+= A−Tqt,h , where A is fitted offline and μ is estimated from the current prefix. These paired transforms preserve centered inner products before quantization. The matrix A
+
+makes the variation in centered keys more balanced across directions. We obtain the key code cs using the same rule as in Equation 4 and denote the INT4-quantized query by ˆ︁ q′
+
+> t,h
+
+. The corrected estimate becomes ˆ︂ 
+
+qT
+
+> t,h
+
+ks = ∥k′
+
+> s
+
+∥22
+
+⟨cs,ˆ︁ q′
+
+> t,h
+
+⟩⟨cs, k′
+
+> s
+
+⟩ + qT
+
+> t,h
+
+μ. (6) The mean-offset term qT
+
+> t,h
+
+μ restores the contribu-tion removed by centering and must be added be-fore ReLU. At a context length of 128K tokens, 3adaptation raises GLM-5.2 recall from 82 .65% to 
+
+95 .05% at the same candidate budget. 
+
+Shared expansion and refinement. Nearby queries tend to have overlapping top-k token sets, motivating shared candidate generation across tiles of B queries. Each tile T uses r approximately uniformly spaced representatives RT . Each rep-resentative a selects up to C > k visible keys using low-bit scores, forming Ca. Queries share their union and refine visible candidates with na-tive scores: 
+
+CT =⋃︂ 
+
+> a∈R T
+
+Ca,ˆ︁ 
+
+St = TopK kt {Inat  
+
+> t,s
+
+: s ∈ C T ∩ V t}.
+
+(7) 
+
+Vt contains the keys visible to query t, and kt is its final selection budget. Here, TopK kt returns the kt
+
+token positions with the highest native scores. Candidate expansion connects low-bit scoring with query grouping. A larger budget can retain to-kens whose ranks are perturbed by quantization, while multiple representatives capture different queries’ relevance patterns. Low-bit scans and shared candidate construction make this additional coverage affordable. Refining a union of U ≤ rC 
+
+candidates costs O(BU Hd ) per tile, compared with O(BLHd ) for native scoring over a prefix of length L.
+
+3.3 Head Grouping 
+
+Heads with similar query directions tend to favor similar keys, allowing their contributions to be ap-proximated jointly with fewer head-wise query– key inner products during coarse selection. We reduce this work by partitioning heads into G bal-anced groups Hg and forming weighted query sums within each group. We merge positive and negative weights separately to avoid cancellation between opposite-sign contributions before ReLU: 
+
+v± 
+
+> t,g
+
+=∑︂ 
+
+> h∈H g
+
+max( ±wt,h , 0) qt,h ,˜︁ 
+
+It,s =
+
+> G
+
+∑︂ 
+
+> g=1
+
+∑︂ σ∈{ +1 ,−1}
+
+σ ReLU (︂ ˆ︂ (vσt,g )Tks)︂ .
+
+(8) Here v± 
+
+> t,g
+
+are group g’s merged query vectors for positive and negative head weights, with σ select-ing the sign branch. The coarse score ˜︁ It,s estimates the relevance of key s to query t. Each representa-tive query uses at most 2G merged vectors, scored with Equation 6. We fit the groups offline to favor vectors in simi-lar directions. Starting from individual heads, we greedily pair equal-size groups with a small av-erage norm deficit, ∑︁ σ(∥vσa ∥2 + ∥vσb ∥2 − ∥ vσa +
+
+vσb ∥2), after per-query normalization. Each round merges pairs in ascending deficit order, using each group once, halving the number of groups per round until G balanced groups remain. 
+
+3.4 Low-Bit Decode Selection 
+
+Scoring dominates native prefill-selector work, whereas top-k selection and mapping dominate decode-selector work. We therefore retain native FP8 scoring for decode and quantize its output scores for histogram-based selection. Scores are rounded to FP16 and mapped to M
+
+ordered bins using the leading bits of their order-preserving FP16 representation. Higher bins cor-respond to larger scores. Let ht,j count the visible tokens in bin j. For a query with at least k visible tokens, a suffix sum locates the boundary bin: 
+
+Nt(j) =  
+
+> M−1
+
+∑︂ 
+
+> b=j
+
+ht,b , j∗ 
+
+> t
+
+= max {j : Nt(j) ≥ k}.
+
+(9) Here Nt(M ) = 0 . We first retain all Nt(j∗ 
+
+> t
+
++ 1) 
+
+tokens in bins with indices greater than j∗ 
+
+> t
+
+. To reach 
+
+k tokens, we then collect k − Nt(j∗ 
+
+> t
+
++ 1) tokens from the boundary bin j∗ 
+
+> t
+
+in a fixed collection order, without re-ranking by their original scores. Prefix sums of local token counts assign disjoint output ranges for collection. Approximation is confined to token choices within the boundary bin. 
+
+4 GPU Implementation 
+
+The GPU implementation organizes computation around operand reuse, contiguous candidate stor-age, and fused reduction and index mapping (Fig-ure 4). The main challenge is to preserve regular tiled computation even though candidate member-ship varies across query tiles. 
+
+Tiled scoring and operand reuse (S1). The transform A and head-group assignments are fitted offline and kept in GPU memory. Prefix center-ing, encoding, and query preparation run once per selector call. A thread block scores several repre-sentatives against the same key tile, reusing shared-memory keys across queries and query operands across keys. Packed keys are unpacked into Tensor Core operands as tiles are staged in shared mem-ory, while prepared query operands remain in reg-4(a) Logical execution dependencies 
+
+> (b) Data flow and memory organization
+> Figure 4: Prefill kernel design in LIGER. (a) Execution dependencies. (b) Memory reuse across logical stages.
+
+isters during the scan. This organization amortizes key loading and unpacking across the representa-tives without expanding the entire encoded prefix in HBM. Integer Tensor Cores perform the dot products; the scoring epilogue fuses score correc-tion, ReLU, and head reduction with compact score encoding and histogram construction. 
+
+Shared candidate storage (S2). Candidate se-lection consumes the coarse histograms and emits token IDs. An HBM bitmap deduplicates these IDs, and compaction produces a unique candidate list. A gather kernel copies the corresponding native FP8 keys and scales into a contiguous buffer shared by the query tile. Gathering each unique candidate once avoids duplicating per-query buffers. The buffer converts scattered accesses to the native key cache into a regular sequence of key tiles for refine-ment. The accompanying index map preserves the correspondence between pool positions and origi-nal token IDs for final selection. 
+
+Refinement and final selection (S3–S4). The native FP8 scoring kernel combines dot products, ReLU, and weighted head reduction, writing only aggregate candidate scores to HBM. Intermediate per-head scores stay on chip, avoiding writeback and rereading of a separate per-head score tensor. Radix-based top-k selection consumes these ag-gregate scores and maps selected pool positions directly to token IDs during collection. Using the pool’s index map in the collection kernel avoids a separate mapping pass over the selected positions. 
+
+Decode. We implement the selection procedure in Section 3.4 as three GPU stages: fused scoring and histogram construction, cutoff and offset com-putation, and token collection. The scoring kernel writes FP32 scores for later collection while ac-cumulating the histogram, eliminating a separate histogram pass over those scores. The cutoff ker-nel produces the boundary bin and output offsets, which the collection kernel uses to write token IDs into disjoint output ranges. Figure 16 evaluates a batched selector against sequential per-request execution. 55 Experimental Evaluation 
+
+Setup We evaluate DeepSeek-V3.2 and GLM-5.2 on NVIDIA H200 GPUs. Software versions, model dimensions, and default selector settings are listed in Appendix A. 
+
+5.1 Selector Performance & Retrieval Quality 
+
+Figures 5 and 6 show increasing selector speedup with context length in both execution modes. Graph prefill reaches 10 .46 × on DeepSeek-V3.2 at ex-trapolated 256K and 8.28 × on GLM-5.2 at 256K. The growing benefit is consistent with reducing the work of scanning long prefixes. LIGER maintains high prefill recall across the tested context lengths while keeping the candidate budget fixed. In the measured DeepSeek configurations, LIGER pro-vides both higher prefill speedup and higher recall than HISA. At 256K, Graph decode reaches 5.90 ×
+
+speedup with 97 .96% recall on DeepSeek-V3.2 and 6.27 × with 97 .35% recall on GLM-5.2. 64 96 128 256*    
+
+> Length (K)
+> 0246810 12
+> Speedup ( ×)(a) Prefill
+> 64 96 128 256*
+> Length (K)
+> 0123456
+> (b) Decode
+> 50 75 100
+> 80 90 100
+> Recall (%)
+> LIGER HISA Eager Graph Recall
+
+Figure 5: DeepSeek-V3.2 selector speedup and recall across lengths. 64 96 128 256     
+
+> Length (K)
+> 0246810 12
+> Speedup ( ×)(a) Prefill
+> 64 96 128 256
+> Length (K)
+> 02468
+> (b) Decode
+> 80 90 100
+> 80 90 100
+> Recall (%)
+> LIGER Eager Graph Recall
+
+Figure 6: GLM-5.2 selector speedup and recall across lengths. 
+
+Across the tested layers and six document do-mains, LIGER maintains consistent acceleration and high domain-averaged recall; Appendix B.1 provides the detailed results. 
+
+5.2 End-to-End Performance & Task Quality 
+
+Figure 7 compares prefill-only, decode-only, and combined deployments with piecewise graph prefill and graph decode. Combined deployment provides the largest end-to-end gains, reaching 2.49 × on DeepSeek-V3.2 and 1.48 × on GLM-5.2 at approx-imately 256K with 128 output tokens. With 1,024 output tokens at the same context length, combined deployment retains 2.28 × and 1.40 × end-to-end speedups on DeepSeek-V3.2 and GLM-5.2, respec-tively. The single-output-token length sweep reaches 
+
+2.53 × TTFT speedup on DeepSeek-V3.2 near 256K (Appendix B.2). 
+
+Downstream quality. Table 1 shows that most downstream metrics decrease by less than one per-centage point (1 pp) relative to Native. DeepSeek-V3.2 shows a 1.37 pp decrease on RULER (Hsieh et al., 2024). Both models retain accuracy close to Native on LongBench v2 (Bai et al., 2025). On HELMET (Yen et al., 2025), EM, substring EM, and F1 all show similarly small changes, provid-ing a consistent picture across the reported quality metrics. Together with the retrieval measurements, these results show that the observed acceleration is accompanied by broadly preserved task quality on the evaluated benchmarks. 
+
+5.3 Memory Costs 
+
+Table 2: Peak allocation and retained increase (LIGER minus Native). Ranges span 128 and 1,024 output to-kens.                                    
+
+> Model Input Native LIGER Saved Retained ∆
+> (tokens) GiB DeepSeek-V3.2 64,512 94.46 94 .47 –94 .50 −0.04 to −0.01 +0.49 DeepSeek-V3.2 129,984 98.47 94 .50 –94 .53 3.94 –3.97 +0 .59 to +0 .60
+> DeepSeek-V3.2 261,056 108.96 104.21 4.75 +0.66 GLM-5.2 64,512 106.27 106 .22 –106 .25 0.02 –0.05 +0.42 GLM-5.2 129,984 110.28 106 .25 –106 .28 4.00 –4.03 +0 .54 to +0 .55
+> GLM-5.2 261,056 123.11 118 .55 –118 .56 4.56 +0.59
+
+Table 2 shows peak-memory savings of about 4 GiB per GPU near 128K, with larger absolute savings near 256K. Peak allocation stays close to Native at shorter inputs. The lower peak is consistent with reduced temporary score storage: LIGER stores compact coarse scores for represen-tative queries and restricts full-score refinement to the candidate pool, rather than materializing full-prefix scores for every query. Candidate keys are also gathered into one shared buffer per query tile, avoiding duplicate per-query buffers. These results show that long-context acceleration is accompanied by lower execution peaks, with a modest increase in retained allocation. Cumulative prefix re-encoding contributes only a small fraction of inference time, and complete-selector timing includes this online cost (Ap-pendix B.3). 6012                                     
+
+> Speedup (×)
+> 1.70× 1.37× 1.67× ≈128K ≈128K ≈128K 2.53× 1.67× 2.49× ≈256K* ≈256K* ≈256K*
+> TTFT TPOT End-to-end
+> (a) DeepSeek-V3.2 · 128 output tokens
+> 1.70× 1.36× 1.55× ≈128K ≈128K ≈128K 2.52× 1.67× 2.28× ≈256K* ≈256K* ≈256K*
+> TTFT TPOT End-to-end
+> (b) DeepSeek-V3.2 · 1,024 output tokens
+> 012
+> Speedup (×)
+> 1.22× 1.13× 1.21× ≈128K ≈128K ≈128K 1.50× 1.23× 1.48× ≈256K ≈256K ≈256K
+> TTFT TPOT End-to-end
+> (c) GLM-5.2 · 128 output tokens
+> 1.22× 1.13× 1.17× ≈128K ≈128K ≈128K 1.50× 1.23× 1.40× ≈256K ≈256K ≈256K
+> TTFT TPOT End-to-end
+> (d) GLM-5.2 · 1,024 output tokens Prefill-only Decode-only Prefill+Decode
+
+Figure 7: End-to-end speedups by model, phase configuration, and output length. Table 1: Downstream quality. Differences are in percentage points. ↑ indicates higher is better. 
+
+Model Evaluation Questions Mean input tokens Metric Native Ours ∆ (pp) DeepSeek-V3.2 RULER 650 129,916 Task macro ↑ 90.82 89.45 -1.37 DeepSeek-V3.2 LongBench v2 503 85,434 Accuracy ↑ 48.91 48.11 -0.80 DeepSeek-V3.2 HELMET 400 119,395 EM ↑ 57.00 56.50 -0.50 DeepSeek-V3.2 HELMET 400 119,395 Substring EM ↑ 70.75 70.25 -0.50 DeepSeek-V3.2 HELMET 400 119,395 F1 ↑ 69.07 68.71 -0.36 GLM-5.2 RULER 1300 129,916 Task macro ↑ 95.48 94.85 -0.63 GLM-5.2 LongBench v2 503 85,434 Accuracy ↑ 51.29 50.50 -0.80 GLM-5.2 HELMET 3103 121,717 EM ↑ 61.03 60.70 -0.33 GLM-5.2 HELMET 3103 121,717 Substring EM ↑ 73.55 73.20 -0.36 GLM-5.2 HELMET 3103 121,717 F1 ↑ 73.00 72.78 -0.22 
+
+5.4 Ablation and Sensitivity Analysis Component contributions. Table 3 shows that adding head grouping to quantized query group-ing raises mean document speedup from 5.22 × to 
+
+6.49 × while maintaining recall above 98% . This supports combining query reuse with reduced head-wise coarse scoring to improve complete-selector efficiency. Nominal candidate budgets match; the measured gains include both coarse scoring and refinement over the resulting candidate unions. 
+
+Table 3: Component ablation at exact 128K. 
+
+Configuration Time (ms) Speedup Recall (%) Native 25.33 1.00 × 100.00 Quantized query grouping 4.86 5.22 × 98.50 + Head grouping (LIGER) 3.91 6.49 × 98.26 
+
+Additional ablations of head grouping, distribu-tion adaptation, and key/query encoding precision appear in Appendices B.4 and B.5. 
+
+Tile size and candidate budget. Figure 8 demon-strates how tile size and candidate budget control the speed–recall balance at 128K. Larger tiles share candidate-generation work across more queries, whereas smaller tiles favor query-specific candi-date coverage. Increasing the candidate budget improves recall through broader coverage, with corresponding selection and refinement work. The dashed line connects the Pareto-optimal measured configurations. The selected tile size of 512 and candidate budget of 8192 lie on this frontier, achiev-ing 98 .26% recall and 6.60 × speedup. This illus-trates how shared low-bit scoring supports candi-date expansion at an affordable cost. 93 94 95 96 97 98 99 Recall@2048 (%) 246810 Selector speedup (x)     
+
+> 4096 5120 6144 7168 8192 4096 5120 6144 7168 8192 4096 5120 6144 7168 4096 5120 6144 7168 8192 Tile = 128 Tile = 256 Tile = 512 Tile = 1024 Pareto frontier
+> Recall = 98.26% Speedup = 6.60x
+
+Figure 8: DeepSeek-V3.2 sensitivity to query-tile size and candidate budget at 128K. The dashed line connects measured Pareto-optimal points; connecting segments are visual guides. 
+
+5.5 Runtime Breakdown 
+
+Figure 9 shows that the two phases benefit from dif-ferent optimizations. Prefill reduces scoring work, leaving FP8 refinement as its largest remaining component. Decode replaces the expensive native 7top-k path with histogram cutoff and collection; scoring and cutoff then account for most of its re-maining work. 0 5 10 15 20 25         
+
+> Stage GPU work (ms)
+> Native LIGER
+> 25.25 3.83
+> Prefill | 6.74 ×graph speedup
+> 010 20 30 40 50 60
+> Stage GPU work ( μs)
+> Native LIGER
+> 54.83 16.49
+> Decode | 3.07 ×graph speedup
+> FP8 scoring / refinement Top-K Low-bit scan Candidate processing Histogram cutoff Preparation / encoding Copies / other
+
+Figure 9: Stage GPU work on DeepSeek-V3.2 at 128K. 
+
+Appendix B.6 reports decode latency, speedup, and retrieval recall across batch sizes. 
+
+5.6 Cross-Hardware Evaluation 
+
+Figure 10 compares DeepSeek-V3.2 selector speedups and retrieval recall on H200 and GB200 under Graph execution, using the same budget and setting. Each speedup is relative to Native on the corresponding GPU. On GB200, prefill and de-code speedups increase with context length, reach-ing 8.52 × and 4.56 × at extrapolated 256K, re-spectively. The corresponding H200 speedups are 
+
+10 .46 × and 5.90 ×. Retrieval recall remains com-parable across the two platforms. Although Native runs approximately twice as fast on GB200 as on H200, LIGER still provides consistent speedups in both prefill and decode. 
+
+6 Related Work 
+
+Sparse-attention indexing. HISA (2026) filters blocks before token-level scoring. MISA (2026) routes each query to selected indexer heads. LIGER merges heads for coarse scoring. PIVOT (2026b) shares candidates from one proxy query per group. LIGER pools candidates from multiple low-bit representative queries and refines them per query with native scores. DoSA (2026) uses certified pruning to preserve exact top-k.LIGER uses approximate selection and measures recall against the native top-k. Cross-layer reuse in IndexCache (2026) and IndexShare (2026) can complement LIGER by reducing how often the selector runs. 64 96 128 256* 0.0 2.5 5.0 7.5 10.0 12.5              
+
+> Speedup ( ×)
+> 3.66 5.35 6.74 10.46 2.91 3.98 4.88 8.52
+> (a) Prefill
+> 64 96 128 256*
+> Length (K)
+> 0246
+> Speedup ( ×)
+> 2.58 3.28 3.92 5.90 1.94 2.35 2.85 4.56
+> (b) Decode
+> 90 95 100
+> Recall (%)
+> 98.83 98.75 98.34 95.64
+> 90 95 100
+> Recall (%) 98.00 98.34 97.97 97.94
+> H200 GB200 Recall (GB200)
+
+Figure 10: DeepSeek-V3.2 selector performance under Graph execution: speedup over each GPU’s Native base-line and GB200 recall. 
+
+Retrieval-based attention. SparQ (2024) fetches KV entries using approximate attention scores, and Quest (2024) selects KV pages us-ing query-dependent statistics. PQCache (2025a) uses product-quantized keys, and RetrievalAt-tention (2025a) builds vector indexes adapted to attention queries. These methods retrieve KV entries for attention computation. 
+
+Low-bit representations. Compressed vector indexes balance search cost and retrieval qual-ity (Aguerrebere et al., 2023; Johnson et al., 2021). RaBitQ (2024) and Extended RaBitQ (2025) es-timate inner products from compact codes, mo-tivating LIGER’s key encoding. SageAtten-tion2 (2025b) accelerates attention with INT4 ma-trix products. 
+
+7 Conclusion 
+
+LIGER accelerates learned sparse attention in both prefill and decoding. In prefill, low-bit scor-ing and grouping across queries and heads reduce candidate-generation costs, enabling larger shared candidate pools. Each query then reranks its can-didates using native indexer scores. In decoding, score binning accelerates top-k selection while re-taining native FP8 scoring. Operand reuse, shared candidate storage, and kernel fusion further reduce memory traffic. On both evaluated models, LIGER speeds up the selector and end-to-end inference while maintaining high retrieval recall and broadly preserving downstream quality. 8Limitations 
+
+Serving settings. The benefits of decode acceler-ation depend on the serving workload, with smaller relative gains at larger batch sizes in our evaluation. Further optimization and evaluation under more diverse serving conditions remain directions for future work. 
+
+Architecture coverage. This study focuses on two DSA-based models. Extending the approach to other widely used attention architectures and model scales requires further adaptation and evaluation, which we leave to future work. 
+
+References 
+
+Cecilia Aguerrebere, Ishwar Singh Bhati, Mark Hilde-brand, Mariano Tepper, and Theodore Willke. 2023. Similarity Search in the Blink of an Eye with Com-pressed Indices. Proceedings of the VLDB Endow-ment , 16(11):3433–3446. Yushi Bai, Qian Dong, Ting Jiang, Xin Lv, Zhengxiao Du, Aohan Zeng, Jie Tang, and Juanzi Li. 2026. In-dexCache: Accelerating Sparse Attention via Cross-Layer Index Reuse. In Proceedings of the Third Conference on Language Modeling .Yushi Bai, Shangqing Tu, Jiajie Zhang, Hao Peng, Xi-aozhi Wang, Xin Lv, Shulin Cao, Jiazheng Xu, Lei Hou, Yuxiao Dong, Jie Tang, and Juanzi Li. 2025. LongBench v2: Towards deeper understanding and reasoning on realistic long-context multitasks. In 
+
+Proceedings of the 63rd Annual Meeting of the As-sociation for Computational Linguistics (Volume 1: Long Papers) , pages 3639–3664, Vienna, Austria. Association for Computational Linguistics. Long Cheng, Ritchie Zhao, Timmy Liu, Mindy Li, Xi-anjie Qiao, Kefeng Duan, Yu-Jung Chen, Xiaoming Chen, Bita Darvish Rouhani, and June Yang. 2026. Guess-Verify-Refine: Data-Aware Top-K for Sparse-Attention Decoding on Blackwell via Temporal Cor-relation. Preprint , arXiv:2604.22312. Tri Dao. 2024. FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning. In Inter-national Conference on Learning Representations ,volume 2024, pages 35549–35562. Tri Dao, Daniel Y. Fu, Stefano Ermon, Atri Rudra, and Christopher Ré. 2022. FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness. In Advances in Neural Information Pro-cessing Systems , volume 35. DeepSeek-AI. 2025. DeepSeek-V3.2: Pushing the Frontier of Open Large Language Models. Preprint ,arXiv:2512.02556. Jianyang Gao, Yutong Gou, Yuexuan Xu, Yongyi Yang, Cheng Long, and Raymond Chi-Wing Wong. 2025. Practical and Asymptotically Optimal Quantization of High-Dimensional Vectors in Euclidean Space for Approximate Nearest Neighbor Search. Proceedings of the ACM on Management of Data , 3(3):1–26. Jianyang Gao and Cheng Long. 2024. RaBitQ: Quan-tizing High-Dimensional Vectors with a Theoreti-cal Error Bound for Approximate Nearest Neighbor Search. Proceedings of the ACM on Management of Data , 2(3):1–27. GLM-5 Team. 2026. GLM-5: from Vibe Coding to Agentic Engineering. Preprint , arXiv:2602.15763. Cheng-Ping Hsieh, Simeng Sun, Samuel Kriman, Shan-tanu Acharya, Dima Rekesh, Fei Jia, Yang Zhang, and Boris Ginsburg. 2024. RULER: What’s the Real Context Size of Your Long-Context Language Mod-els? In First Conference on Language Modeling .Jeff Johnson, Matthijs Douze, and Herve Jegou. 2021. Billion-Scale Similarity Search with GPUs. IEEE Transactions on Big Data , 7(3):535–547. Di Liu, Meng Chen, Baotong Lu, Huiqiang Jiang, Zhen-hua Han, Qianxi Zhang, Qi Chen, Chengruidong Zhang, Bailu Ding, Kai Zhang, Chen Chen, Fan Yang, Yuqing Yang, and Lili Qiu. 2025a. RetrievalAtten-tion: Accelerating Long-Context LLM Inference via Vector Retrieval. In Advances in Neural Information Processing Systems , volume 38, pages 54358–54385. Curran Associates, Inc. Hong Liu, Rui Cen, Junhan Shi, Lin Niu, Runzhi Fan, Zhaojing Zhou, Haodi Lei, Jiebin Zhang, Saiyong Yang, Junqiang Zheng, Zhenghai Xue, Guanghua Yu, and Jianchen Zhu. 2026a. DFly2: Turbocharging Long-Context Speculative Decoding by Sharing the Target’s Sparsity. Preprint , arXiv:2611.34776. Hong Liu, Yuan Cheng, Lin Niu, Yi Su, Yufei Xue, Anmin Liu, Guanghua Yu, and Jianchen Zhu. 2026b. PIVOT: Efficient Query-Group Indexing for Token-Level Sparse Attention. Preprint , arXiv:2607.24593. Xiaoran Liu, Ruixiao Li, Mianqiu Huang, Zhigeng Liu, Yuerong Song, Qipeng Guo, Siyang He, Qiqi Wang, Linlin Li, Qun Liu, Ziwei He, Yaqian Zhou, Xuan-jing Huang, and Xipeng Qiu. 2025b. Thus Spake Long-Context Large Language Model. Preprint ,arXiv:2502.17129. Fanxu Meng and Taosong Fang. 2026. DoSA: Dots Sparse Attention. Preprint , arXiv:2610.13990. Mistral AI. 2026. Mistral Large 4. Technical report, Mistral AI. Moonshot AI. 2026. Kimi K3.1 Pro Model Card. Ac-cessed December 10, 2026. Jeongmin Brian Park and Wen-mei Hwu. 2026. At-tentionIndex: Accelerating Learned Sparse Atten-tion with a Causal Inverted-File Index. Preprint ,arXiv:2611.02508. 
+
+9Luka Ribar, Ivan Chelombiev, Luke Hudlass-Galley, Charlie Blake, Carlo Luschi, and Douglas Orr. 2024. SparQ Attention: Bandwidth-Efficient LLM Infer-ence. In Proceedings of the 41st International Conference on Machine Learning , volume 235 of 
+
+Proceedings of Machine Learning Research , pages 42558–42583. PMLR. Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, and Tri Dao. 2024. FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision. In Advances in Neural Information Processing Systems , volume 37, pages 68658–68685. Curran Associates, Inc. Jiaming Tang, Yilong Zhao, Kan Zhu, Guangxuan Xiao, Baris Kasikci, and Song Han. 2024. Quest: Query-Aware Sparsity for Efficient Long-Context LLM In-ference. In Proceedings of the 41st International Conference on Machine Learning , volume 235 of 
+
+Proceedings of Machine Learning Research , pages 47901–47911. PMLR. Yufei Xu, Fanxu Meng, Fan Jiang, Yuxuan Wang, Ruijie Zhou, Zhaohui Wang, Jiexi Wu, Zhixin Pan, Xiao-juan Tang, Wenjie Pei, Tongxuan Liu, Di Yin, Xing Sun, and Muhan Zhang. 2026. HISA: Efficient Hier-archical Indexing for Fine-Grained Sparse Attention. In Proceedings of the Third Conference on Language Modeling .Songlin Yang, Bailin Wang, Yikang Shen, Rameswar Panda, and Yoon Kim. 2024. Gated Linear Attention Transformers with Hardware-Efficient Training. In 
+
+Proceedings of the 41st International Conference on Machine Learning , volume 235 of Proceedings of Machine Learning Research , pages 56501–56523. PMLR. Zihao Ye, Lequn Chen, Ruihang Lai, Wuwei Lin, Yi-neng Zhang, Stephanie Wang, Tianqi Chen, Baris Kasikci, Vinod Grover, Arvind Krishnamurthy, and Luis Ceze. 2025. FlashInfer: Efficient and Customiz-able Attention Engine for LLM Inference Serving. In Proceedings of Machine Learning and Systems ,volume 7. MLSys. Howard Yen, Tianyu Gao, Minmin Hou, Ke Ding, Daniel Fleischer, Peter Izsak, Moshe Wasserblat, and Danqi Chen. 2025. Helmet: How to evaluate long-context models effectively and thoroughly. In Inter-national Conference on Learning Representations ,volume 2025, pages 98914–98965. Z.ai. 2026. GLM-5.2 Model Card. Accessed November 14, 2026. Amir Zandieh, Majid Daliri, Majid Hadian, and Va-hab Mirrokni. 2026. TurboQuant: Online Vector Quantization with Near-optimal Distortion Rate. In 
+
+International Conference on Learning Representa-tions .Hailin Zhang, Xiaodong Ji, Yilin Chen, Fangcheng Fu, Xupeng Miao, Xiaonan Nie, Weipeng Chen, and Bin Cui. 2025a. PQCache: Product Quantization-based KVCache for Long Context LLM Inference. 
+
+Proceedings of the ACM on Management of Data ,3(3):1–30. Jintao Zhang, Haofeng Huang, Pengle Zhang, Jia Wei, Jun Zhu, and Jianfei Chen. 2025b. SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization. In Proceedings of the 42nd International Conference on Machine Learning , volume 267 of Proceedings of Machine Learning Research , pages 75097–75119. PMLR. Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang, Cody Hao Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E. Gonzalez, Clark Barrett, and Ying Sheng. 2024. SGLang: Efficient Execution of Structured Language Model Programs. In Advances in Neural Information Processing Sys-tems , volume 37, pages 62557–62583. Curran Asso-ciates, Inc. Ruijie Zhou, Fanxu Meng, Yufei Xu, Tongxuan Liu, Guangming Lu, Muhan Zhang, and Wenjie Pei. 2026. MISA: Mixture of Indexer Sparse Atten-tion for Long-Context LLM Inference. Preprint ,arXiv:2605.07363. 
+
+10 A Experimental Setup Details 
+
+We evaluate on NVIDIA H200 GPUs with SGLang 0.5.13.post1 (Zheng et al., 2024), PyTorch 2.11.0, CUDA 13.0, Triton 3.6.0, FlashInfer 0.6.12 (Ye et al., 2025), and Transformers 5.8.1. DeepSeek-V3.2 and GLM-5.2 use 64 and 32 indexer heads, respectively, with 128-dimensional indexing keys and a final selection budget of 2,048 tokens. Unless otherwise stated, the selector uses RB3 keys, INT4 queries, B = 512 query positions per tile, r = 8 representatives, C = 8192 candidates per representative, and G = 8 head groups. Decode uses M = 2048 score bins. 
+
+B Supplementary Experiments 
+
+B.1 Variation across Layers and Domains 
+
+Figure 11 shows acceleration throughout the model, with layer-wise mean speedups consistently above the native baseline. The highest layer-wise mean speedup reaches 8.01 ×. The document traces char-acterize how retrieval behavior varies across layers. Layer 17 exhibits a pronounced recall drop across all tested real-world documents, suggesting selec-tive fallback to the native indexer at such layers as a potential extension. 0123456789             
+
+> Speedup (×) (a) Speedup
+> Max: 8.01× (Layer 5) Min: 4.52× (Layer 17) 0510 15 20 25 30 35 40 45 50 55 60
+> Layer index
+> 75 80 85 90 95 100
+> Recall (%) (b) Recall
+> Max: 99.94% (Layer 1) Min: 85.18% (Layer 17)
+> Documents Mean
+
+Figure 11: Layer-wise selector performance on DeepSeek-V3.2 at 128K. 
+
+In the cross-domain evaluation, LIGER main-tains consistent acceleration and high domain-averaged recall across all six domains (Figure 12). Mean speedup reaches up to 6.76 × on DeepSeek-V3.2 and 5.14 × on GLM-5.2. The highest domain-averaged recall is 99 .15% and 96 .78% , respec-tively. Together, these evaluations demonstrate consistent benefits across the tested layers and doc-ument domains. Code Financial Reports History and Humanities Legal and Policy Long-form Narrative Scientific Papers    
+
+> 0×
+> 2×
+> 4×
+> 6×
+> 8×
+> Speedup over Native  (a) DeepSeek-V3.2
+> Code Financial Reports History and Humanities Legal and Policy Long-form Narrative Scientific Papers
+> 0×
+> 2×
+> 4×
+> 6×
+> 8×
+> Speedup over Native  (b) GLM-5.2
+> 80 85 90 95 100
+> Recall (%)
+> 80 85 90 95 100
+> Recall (%)
+> Native Ours Ours recall
+
+Figure 12: Selector performance across six domains at 128K. 
+
+B.2 Time to First Token across Input Lengths 
+
+The DeepSeek length sweep (Figure 13) shows growing TTFT benefits as prompts become longer, reaching 2.53 × near 256K. The increasing gains at longer lengths demonstrate the method’s effective-ness for long-context inference. 32 64 96 128 256*     
+
+> Input length (K)
+> 020 40 60 80
+> TTFT (s)
+> 3.38 8.40 15.02 23.48 73.04 3.38 7.35 10.77 14.00 28.91
+> (a) TTFT
+> Native Ours
+> 32 64 96 128 256*
+> Input length (K)
+> 0.0 0.5 1.0 1.5 2.0 2.5
+> Speedup (x)
+> 1.00× 1.14× 1.39× 1.68× 2.53×
+> (b) TTFT speedup
+> Native (1×)
+
+Figure 13: DeepSeek-V3.2 TTFT across input lengths with one output token. 
+
+B.3 Prefix Encoding Costs 
+
+Figure 14(a) shows the time to encode the visible prefix once in a single layer. Because each new chunk re-encodes the full visible prefix, cumulative encoding work grows as O(L2) with prompt length 
+
+L when chunk size is fixed. We therefore sum en-coding times across all layers and active chunks in Figure 14(b) to account for this repeated work. Despite its quadratic growth, encoding remains a small fraction of overall inference time in our mea-surements. Given this small cost, we re-encode keys on demand rather than maintain an additional persistent low-bit key cache, avoiding its memory and maintenance overhead. 11 32 64 96 128 192 256    
+
+> Prefix length (K)
+> 0.0 0.2 0.4
+> GPU time (ms)
+> (a) Single call / layer
+> 32 64 96 128 192 256
+> Prefix length (K)
+> 050 100 150
+> GPU time (ms)
+> 67.38 ms 36.60 ms
+> (b) Cumulative re-encoding
+> DeepSeek-V3.2 GLM-5.2
+
+Figure 14: Single-call prefix encoding and cumulative re-encoding work. 
+
+B.4 Grouping and Distribution Adaptation 
+
+Table 4 reports the full factorial comparison. 
+
+Table 4: Grouping and distribution adaptation. Bold rows denote the adopted configuration. Each cell reports recall (%) / speedup ( ×). 
+
+Grouping Adaptation 64K 128K 192K 256K 
+
+DeepSeek-V3.2 
+
+Learned On 98.84 / 3.44 98.26 / 6.38 96.07 / 8.14 95.64 / 10.14 
+
+Learned Off 98.79 / 3.49 98.31 / 6.48 95.76 / 8.29 95.59 / 10.30 Contiguous On 98.54 / 3.30 97.72 / 6.27 95.23 / 7.81 94.92 / 9.77 Contiguous Off 98.50 / 3.34 97.72 / 6.38 94.85 / 7.93 94.64 / 9.92 
+
+GLM-5.2 
+
+Learned On 97.44 / 2.72 95.05 / 4.89 93.53 / 6.53 91.98 / 7.86 
+
+Learned Off 88.04 / 2.79 82.65 / 4.96 78.97 / 6.63 77.18 / 8.07 Contiguous On 97.68 / 2.72 95.44 / 4.91 93.78 / 6.56 92.04 / 7.96 Contiguous Off 88.78 / 2.80 83.20 / 4.97 79.79 / 6.65 77.72 / 8.13 
+
+Distribution adaptation provides a substantial recall improvement on GLM-5.2: with learned grouping at 128K, the gain exceeds 12 percent-age points. DeepSeek-V3.2 already maintains high recall without adaptation, and learned grouping im-proves recall over contiguous grouping across the tested lengths. On GLM-5.2, both grouping choices achieve similar recall after adaptation. The compar-ison highlights the value of distribution adaptation for GLM-5.2 and learned grouping for DeepSeek-V3.2, supporting a design that addresses differ-ences in the models’ indexer representations. 
+
+B.5 Encoding Precision 
+
+Figure 15 presents recall heatmaps for different key and query quantization methods at 128K context. The red boxes mark our RB3-key/INT4-query set-ting, which achieves 98 .26% recall on DeepSeek-V3.2 and 95 .42% on GLM-5.2. Although higher-precision alternatives can further improve recall, we choose this setting to balance retrieval quality, representation size, and GPU implementation cost. RB key encoding also improves recall over uni-form INT quantization at 2-bit precision (RB2 vs. INT2). INT2 RB2 RB3 RB4        
+
+> Key encoding
+> INT2 INT4 INT8 RB2 RB3 RB4
+> Query encoding
+> 85.69 96.41 97.55 97.83 85.27 97.38 98.26 98.46 85.13 97.36 98.25 98.45 86.06 97.29 98.19 98.40 85.56 97.37 98.25 98.45 85.29 97.37 98.25 98.45
+> DeepSeek-V3.2
+> INT2 RB2 RB3 RB4
+> Key encoding
+> INT2 INT4 INT8 RB2 RB3 RB4
+> Query encoding
+> 64.23 84.30 88.59 90.18 64.98 90.20 95.42 96.85 64.85 90.13 95.41 96.85 65.54 89.93 94.71 96.18 65.14 90.09 95.19 96.66 64.94 90.13 95.36 96.81
+> GLM-5.2
+> 85 90 95 97 98 99
+> Recall (%)
+> 64 70 80 90 94 96 98
+> Recall (%)
+
+Figure 15: Key/query encoding recall at 128K. 
+
+B.6 Decode Batching 
+
+Figure 16 shows that the batched selector scales better than sequential selector composition. Its per-request latency decreases as batch size grows, showing improved amortized processing efficiency. However, relative speedup over Native decreases as batch size grows, from 3.92 × at batch 1 to 
+
+1.72 × at batch 16. Both implementations bene-fit from batching, but Native’s per-request latency falls more sharply. Mean recall stays near 98 .28% 
+
+across batch sizes, showing stable retrieval quality alongside the batching gains. 1 4 8 16 
+
+Batch size 
+
+> 0100 200 300 400
+> Batch latency (us)
+> 0×
+> 1×
+> 2×
+> 3×
+> 4×
+> Speedup (x)
+> 1×
+> Native Sequential selector Batched selector Selector speedup
+
+Figure 16: Decode batching: batch latency and paired geometric speedup. 
+
+12
