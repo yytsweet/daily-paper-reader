@@ -1,0 +1,862 @@
+Title: TanPPO: 4-Bit Reinforcement Learning for Diffusion Models
+
+URL Source: https://arxiv.org/pdf/2612.20643v1
+
+Published Time: Tue, 15 Dec 2026 03:30:24 GMT
+
+Number of Pages: 12
+
+Markdown Content:
+# TanPPO: 4-Bit Reinforcement Learning for Diffusion Models 
+
+Darius O. Simon 1 Yang Ouyang 1 Ethan Liang Rong 2 Jianfei Chen 1
+
+> 1
+
+Tsinghua University 2Peking University 
+
+## Abstract 
+
+Four-bit inference makes diffusion generation fast, yet policy optimization stalls or degrades the gen-erator when both rollout and training forwards run in four-bit weights and activations. Matching pre-cision removes discrepancy at the rollout parame-ters, but fails once optimization begins. Small con-tinuous adapter updates push activations across four-bit rounding thresholds, turning finite differ-ences in the likelihood ratio, score gradient, and reference penalty into discrete jumps amplified at low noise. At the same time, Gaussian transi-tion scores concentrate gradient weight onto late denoising steps where four-bit straight-through gradients lose alignment with higher precision. We introduce TanPPO to address both obstacles. TanPPO measures policy updates through a di-rectional score derivative in continuous adapter space, regularizes adapter outputs in the same forward pass, and shifts schedule weight toward earlier denoising steps. On 7B Qwen-Image-2.1-Turbo and 5B Wan2.2-TI2V video executing physical NVFP4 kernels with merged adapters, TanPPO matches BF16 reward gains while accel-erating rollouts by up to 2.55 × and full training epochs by up to 1.88 ×. Controlled multi-reward experiments on SD3.5-Medium isolate each com-ponent and verify direct four-bit deployment. 
+
+## 1. Introduction 
+
+During reinforcement learning, a quantized diffusion de-noiser must do two different things: generate useful trajec-tories, and measure how a small parameter update changed the policy. Inference quantization methods solve the first problem (Li et al., 2025b; Ashkboos et al., 2024). Policy optimization requires the second. Accurate individual pre-dictions do not guarantee that subtracting two separately rounded forward passes will faithfully reflect a small con-tinuous update. Online diffusion RL relies repeatedly on that second op-eration. In DDPO and Flow-GRPO, the denoiser samples 0.0 0.3 0.6 0.9     
+
+> PickScore change on 256 held-out prompts
+> FP4 PPO + weights TanPPO (BF16 eval) TanPPO (FP4 eval)
+> +0.051 +0.640 +0.762
+> (a) Qwen-Image-2.1-Turbo (7B), native NVFP4
+> 0150 300 450
+> Seconds per epoch
+> BF16 PPO Native FP4 TanPPO
+> 442 s 236 s (1.88×)
+> 102s
+> 40s
+> (b) End-to-end training time on Blackwell
+> Rollout Update & decode
+
+Figure 1. Native NVFP4 reinforcement learning on Qwen-Image-2.1-Turbo (7B) on RTX Blackwell. (a) Held-out 256-prompt PickScore change ( ± paired SE) with merged W4A4 projections: weighted FP4 PPO stalls, whereas TanPPO learns over 30 epochs and retains its gain in native FP4. (b) Mean epoch wall-clock time split into rollouts and policy updates plus decoding. 
+
+trajectories, queries a black-box reward, and rescores tran-sitions to update the policy (Black et al., 2024; Liu et al., 2025; Xue et al., 2025b). Executing both rollout and train-ing forwards in four-bit weights and activations (W4A4) lets post-training run directly on four-bit inference kernels with-out BF16 trajectory regeneration or differentiable-reward restrictions. In practice, dropping a W4A4 denoiser into PPO stalls learning or degrades the generator. On 7B Qwen-Image-2.1-Turbo executing physical NVFP4 matrix products with merged adapters on Blackwell (Figure 1), standard FP4 PPO barely moves held-out PickScore despite Hadamard rota-tion and stabilized timestep weights. TanPPO learns steadily over 30 epochs, retains its gain in native FP4, and accelerates rollouts by 2.55 × (102 to 40 s) and epochs by 1.88 × (442 
+
+to 236 s). Under classifier-free guidance on SD3.5-Medium, weighted FP4 PPO loses over two PickScore points while TanPPO matches BF16. This failure is not rollout–trainer precision mismatch. Using the identical W4A4 forward map in both phases eliminates 1arXiv:2612.20643v1 [cs.LG] 13 Dec 2026 TanPPO: 4-Bit Reinforcement Learning for Diffusion Models 
+
+discrepancy on an epoch’s first optimizer step, yet breaks once parameters move. Tiny continuous adapter steps push activations across four-bit rounding thresholds, producing squared output jumps that scale linearly rather than quadrat-ically with step size. Dividing by narrow late-step variances corrupts three forward differences at once: the likelihood ratio, score gradient, and two-pass reference penalty. Mean-while, Gaussian transition scores place over 90% of un-weighted squared schedule gain on final steps where W4A4 backward passes lose BF16 alignment. TanPPO removes quantized forward differences by measur-ing updates in continuous adapter space and reweighting the denoising schedule. Because master LoRA weights reside in FP32, their displacement from the rollout policy is exact. Rather than subtract rounded forwards, TanPPO differenti-ates a linear noise-projection score, projects that gradient onto the FP32 displacement to gate step size, regularizes adapter outputs in the same pass, and cancels late-step score amplification. Across 7B Qwen-Image-2.1-Turbo and 5B Wan2.2-TI2V video, native merged NVFP4 TanPPO matches BF16 re-ward gains with physical Blackwell training and inference speedups. On 2.5B guided SD3.5-Medium, multi-reward controls isolate update fidelity, schedule alignment, local regularization, and rollout-reuse gating across NVFP4 and OCP MXFP4. All block linear projections execute W4A4 in rollouts, training forwards, and four-bit deployment, while attention dot products, normalizations, decoding, backward passes, and master adapters remain in higher precision. 
+
+## 2. Why Equal-Precision FP4 Breaks PPO 
+
+2.1. Where forward differences enter Gaussian PPO 
+
+Flow-GRPO models reverse denoising as a sequence of Gaussian transitions (Liu et al., 2025; Song et al., 2021). Along a noise schedule 1 = σ0 > σ 1 > · · · > σ T = 0 with 
+
+∆σk = σk+1 − σk < 0 and noise scale a = 0 .7, the state at step k is a latent tensor zk ∈ RD (D = 65 ,536 for 512 2
+
+images) and the denoiser predicts a velocity vθ (zk, t k, c ).One stochastic reverse step draws 
+
+zk+1 = μθ (zk) + skξk, ξk ∼ N (0 , I D ), (1) with mean μθ (zk) = αkzk − ckvθ (zk, t k, c ), τk =
+
+a√︁ σk/(1 − ˜σk), sk = τk√︁ |∆σk|, αk = 1 + 
+
+τ 2 
+
+> k
+
+∆σk/(2 σk), and ck = (1 + τ 2 
+
+> k
+
+(1 − σk)/(2 σk)) |∆σk|
+
+(˜σ0 = σ1, ˜σk = σk for k ≥ 1). Because τk ∝ √σk near clean data while ck ∝ | ∆σk|, sk shrinks much faster than 
+
+ck at late steps; the final step to σT = 0 is deterministic, leaving K = T − 1 trained transitions. Policy updates score each stored transition under its isotropic Gaussian log-density and penalize drift from the pretrained reference policy θref . Averaging over the D latent coordinates gives the per-dimension log-likelihood 
+
+ℓθ = − ∥zk+1 − μθ (zk)∥22
+
+2Ds 2
+
+> k
+
+− log( sk
+
+√2π). (2) At each epoch, G trajectories per prompt are sampled at rollout parameters θ0 and scored by a black-box reward to form group-centered, batch-normalized advantages Ai.With likelihood ratio r = exp( ℓθ − ℓθ0 ), PPO minimizes the clipped surrogate (Schulman et al., 2017; Shao et al., 2024) 
+
+C(A, r ) = max {− Ar, −A clip( r, 1 − ϵ, 1 + ϵ)}, (3) together with a two-pass velocity penalty toward θref ,
+
+Kref ,k = ∥μθ (zk) − μref (zk)∥22
+
+2Dτ 2
+
+> k
+
+. (4) Each rollout batch is split into two halves: Update 1 evalu-ates at θ = θ0, and Update 2 at θ̸ = θ0.Writing dk = μθ (zk) − μθ0 (zk) for the change in pre-dicted mean on a stored sample zk+1 = μθ0 (zk) + skξk
+
+exposes every forward subtraction in optimization. Expand-ing Eq. (2) yields the exact log-ratio decomposition and straight-through estimator (STE) score gradient 
+
+ℓθ − ℓθ0 = ⟨dk, ξ k⟩
+
+Ds k
+
+− ∥dk∥22
+
+2Ds 2
+
+> k
+
+,˜︁ 
+
+∇θ ℓθ =˜︁ J⊤
+
+> θ
+
+(︃ ξk
+
+Ds k
+
+− dk
+
+Ds 2
+
+> k
+
+)︃ , (5) where ˜︁ Jθ denotes the STE backward Jacobian of the quan-tized mean. Equations (4) and (5) rely on subtracting two forward passes in three places: the quadratic log-ratio offset 
+
+−∥ dk∥22/(2 Ds 2
+
+> k
+
+), the score-gradient drift −dk/(Ds 2
+
+> k
+
+), and the reference difference μθ − μref .
+
+2.2. Activation rounding inflates small updates 
+
+Matching rollout and training to the same deterministic W4A4 forward map makes dk = 0 on Update 1, but fails once Update 1 modifies the FP32 adapter weights and pushes internal activations across four-bit rounding thresh-olds. 
+
+Lemma 1 (Non-uniform and correlated threshold jumps) .
+
+Let Q(x) = ( Q1(x1), . . . , Q n(xn)) apply scalar quantizers 
+
+Qj with levels qj, 1 < · · · < q j,M , thresholds τj, 1 < · · · <τj,M −1, and jump heights hj,m = qj,m +1 − qj,m > 0. For any random vector X ∈ Rn with arbitrary cross-coordinate correlation whose marginal densities pj are continuous at 
+
+{τj,m }, as ∥δ∥∞ → 0,
+
+E[Qj (Xj + δj ) − Qj (Xj )] = κ1,j δj + o(|δj |),
+
+E[︁ ∥Q(X + δ) − Q(X)∥22]︁ =
+
+> n
+
+∑︂ 
+
+> j=1
+
+κ2,j |δj | + o(∥δ∥1),
+
+(6) 2TanPPO: 4-Bit Reinforcement Learning for Diffusion Models 
+
+with κ1,j =∑︁ M −1 
+
+> m=1
+
+hj,m pj (τj,m ) and κ2,j =∑︁   
+
+> M−1
+> m=1
+
+h2
+
+> j,m
+
+pj (τj,m ).
+
+Whereas smooth maps vary by O(∥δ∥22) in mean square, any discrete quantizer (including non-uniform E2M1 bins) crosses τj,m with probability pj (τj,m )|δj | + o(|δj |) and jumps by ±hj,m , giving κ2,j > 0 whenever thresholds meet the marginal support ( κ1,j = 1 , κ 2,j = h on a grid of spacing h; proof in Appendix B). Cross-coordinate correla-tions leave Eq. (6) intact; cascaded across W4A4 blocks and scaled by (1 − g)δv u + gδv c under guidance g, tiny adapter steps trigger large velocity jumps. Dividing those jumps by s2 
+
+> k
+
+corrupts Update 2 across all three forward differences. In Eq. (5), −∥ dk∥22/(2 Ds 2
+
+> k
+
+) pulls the log-ratio below −ϵ, clipping away negative-advantage samples while leaving positive ones unclipped; simultane-ously, −dk/(Ds 2
+
+> k
+
+) injects the jump into the score gradient and μθ − μref distorts Eq. (4). On guided SD3.5-Medium at k = 8 , the Update 2 W4A4 log-ratio reaches −0.383 ,blocking all negative samples and inflating gradient norm to 
+
+13 .8× BF16 (Figure 2a); even at g = 1 on Qwen-Image-2.1-Turbo, the native-FP4 Update 2 log-ratio at k = 6 reaches 
+
+−8 × 10 −4 (8ϵ). Diagnostics isolate activation rounding rather than weight rounding or dynamic scale drift as the cause. Weight-only quantization on SD3.5-Medium keeps velocity-step norms at 1.02 × BF16 and Update 2 log-ratios at −0.0116 (vs. 
+
+−0.0106 BF16), whereas freezing W4A4 dynamic activa-tion micro-scales still leaves 9.41 × gradient inflation. 
+
+2.3. Schedule gain versus backward fidelity 
+
+Removing forward differences is still insufficient if the back-ward pass points in the wrong direction where the objective places its weight. At θ = θ0, taking the expectation of the squared STE score gradient over ξk ∼ N (0 , I D ) yields 
+
+Eξk ∥˜︁ ∇θ ℓθ0 ∥22 = c2
+
+> k
+
+D2s2
+
+> k
+
+⃦⃦⃦˜︁ Jv,θ 0⃦⃦⃦ 
+
+> 2
+> F
+
+. (7) Because sk ∝ √σk, the scalar gain ck/s k rises 20 .1×
+
+(0.031 to 0.620 ) across Qwen’s seven trained steps and 
+
+26 .1× (0.057 to 1.487 ) across SD3.5-Medium’s nine steps, placing 93 .3% of unweighted squared gain on Qwen’s final two steps and 90 .7% of measured squared BF16 gradient norm on SD3.5-Medium’s final three. Over those same late steps, four-bit straight-through gra-dients lose directional alignment with BF16 (Figure 2b). On SD3.5-Medium, cosine similarity between W4A4 STE gradients and BF16 gradients drops from 0.87 at high noise to 0.00 at k = 8 under SVDQuant, and from 0.83 to 0.04 
+
+under merged weights. Unweighted PPO thus spends most of its update budget where four-bit backpropagation is least reliable. 
+
+## 3. TanPPO 
+
+TanPPO replaces all three quantized forward differ-ences with single-pass continuous adapter derivatives and reweights the schedule toward high-fidelity steps. 
+
+3.1. Linear score and adapter-space tangent gate 
+
+To remove rounded mean differences from the policy gra-dient, we replace the Gaussian log-density with a linear projection of the current W4A4 transition mean μ4(θ; zi,k )
+
+onto the realized rollout noise ξi,k :
+
+Si,k (θ) = ⟨μ4(θ; zi,k ), sg( ξi,k )⟩
+
+Ds k
+
+, gi,k =˜︁ ∇θ Si,k (θ),
+
+(8) where sg stops gradients. At θ = θ0, gi,k equals the exact STE score gradient of Eq. (2). At θ̸ = θ0, differentiating 
+
+Si,k drops the jump-corrupted drift term −dk/(Ds 2
+
+> k
+
+) from Eq. (5). Because master LoRA parameters reside in FP32, their dis-placement ∆θ = θ − θ0 from the rollout policy is exact. We measure each transition’s policy change without a second forward pass via the directional derivative 
+
+ui,k = ⟨gi,k , ∆θ⟩, rtan ,i,k = exp(clip( ui,k , −5, 5)) .
+
+(9) At Update 1, ∆θ = 0 gives rtan ,i,k = 1 ; on later updates, de-tached rtan ,i,k drives PPO’s detached sign-dependent mask (avoiding second derivatives and old-policy forwards), 
+
+mi,k = I[︁ (Ai > 0 ∧ rtan ,i,k ≤ 1 + ϵ)
+
+∨ (Ai < 0 ∧ rtan ,i,k ≥ 1 − ϵ)]︁ . (10) 
+
+3.2. Target policy and symmetric step-size gating 
+
+Because ∥dk∥22/(2 Ds 2
+
+> k
+
+) can scale linearly in ∥∆θ∥2 under discrete thresholds (Lemma 1), ui,k is deliberately not a Taylor expansion of the discontinuous four-bit log-ratio; re-producing that quantized ratio would reinstate negative lock-out. Instead, ui,k uses the STE backward graph to track the first-order score shift ∆S⋆ = ⟨∆μ⋆, ξ ⟩/(Ds k) of a smooth reference policy μ⋆(θ) with shift ∆μ⋆ = μ⋆(θ) − μ⋆(θ0)
+
+and per-dimension step KL KL ⋆ = ∥∆μ⋆∥22/(2 Ds 2
+
+> k
+
+) = 
+
+O(∥∆θ∥22).
+
+Proposition 1 (Gaussian tangent fidelity and mask agree-ment) . Fix (zk, ∆θ) with sk > 0 and fresh ξ ∼ N (0 , I D ).Let μ⋆ have L-Lipschitz Jacobian J⋆ on [θ0, θ ], and set 
+
+v =˜︁ Jθ ∆θ,ˆ︂ KL tan = ∥v∥22/(2 Ds 2
+
+> k
+
+), σu =√︂ 2ˆ︂ KL tan /D ,and σ⋆ =√︁ 2KL ⋆/D . Then (u, ∆S⋆) is zero-mean bivari-ate Gaussian with correlation ρ = cos( v, ∆μ⋆), root-mean-square error (︁ 
+
+Eξ [( u − ∆S⋆)2])︁ 1/2 ≤ ∥(˜︁ Jθ − J⋆(θ))∆ θ∥2 + L 
+
+> 2
+
+∥∆θ∥22
+
+Ds k
+
+,
+
+(11) 3TanPPO: 4-Bit Reinforcement Learning for Diffusion Models BF16 NVFP4 (W4A4) 0510 15 20    
+
+> Prediction change  ‖Δ v‖/‖ v‖ (%)
+> 1.11% 17.58%
+> k= 8, α= 10 −6
+
+(a) Prediction change after a small update         
+
+> 012345678
+
+Denoising timestep k (σk : 1.00 → 0.28 )
+
+> 0.0 0.5 1.0 1.5
+> Schedule gradient gain
+
+(b) Step weighting and gradient agreement     
+
+> Flow-GRPO ck/sk
+> TanPPO wkck/sk
+> cos (SVDQuant)
+> cos (Merged)
+> 0.0 0.2 0.4 0.6 0.8 1.0 1.2
+> W4A4 gradient cosine vs. BF16
+
+Figure 2. Two obstacles to learning in FP4, measured on SD3.5-Medium. (a) A tiny adapter perturbation ( α = 10 −6) changes the predicted velocity by 17 .58% in NVFP4 versus 1.11% in BF16 at the final trained step ( k = 8 ). (b) Unweighted Flow-GRPO concentrates schedule gain ck /s k onto late steps where W4A4 straight-through gradient cosine with BF16 drops near zero. TanPPO measures updates via a continuous tangent projection and shifts weight toward earlier steps. 
+
+and for any threshold ˜ϵ > 0, mask disagreement 
+
+∆mask (˜ ϵ) = Pr ξ (I[u ≤ ˜ϵ]̸ = I[∆ S⋆ ≤ ˜ϵ]) satisfies 
+
+∆mask (˜ ϵ) ≤ min {︂ Φ(︂ − ˜ϵσu)︂ + Φ (︂ − ˜ϵσ⋆)︂ ,
+
+arccos ρπ +⃓⃓⃓ Φ(︂ ˜ϵσu)︂ − Φ(︂ ˜ϵσ⋆)︂⃓⃓⃓}︂ ,
+
+(12) 
+
+where Φ is the standard normal cumulative distribution. 
+
+Proposition 1 (proved in Appendix B) scales as 1/(Ds k)
+
+rather than ∥ξ∥2/(Ds k) and governs clipping fidelity across two regimes: when σu, σ ⋆ ≪ ˜ϵ, false-positive clipping vanishes super-exponentially via Φ( −˜ϵ/σ u); when steps enter active clipping, mask disagreement is bounded directly by directional alignment ρ and scale match σu/σ ⋆.Omitting the quadratic KL term means rtan (u) =exp(clip( u, −5, 5)) is not a normalized likelihood ratio: for unclamped u ∼ N (0 , σ 2
+
+> u
+
+), Eξ [exp( u)] = exp( σ2
+
+> u
+
+/2) > 1.Nevertheless, clipping rtan forms a symmetric radial restor-ing gate along ∆θ, whereas finite-difference Gaussian ratios collapse one-sidedly at high dimension D.
+
+Proposition 2 (Symmetric radial gating vs. ratio lockout) .
+
+For ϵ ∈ (0 , 1) , set ϵ+ = log(1 + ϵ) and ϵ− = − log(1 − ϵ).(i) For every realization (zk, ξ ) and u = ⟨g, ∆θ⟩, the sign-balanced clipped update projection along ∆θ satisfies 
+
+12∑︂ A∈{± 1}
+
+⟨A m (A, u ) rtan (u) g, ∆θ⟩
+
+= − |u|
+
+2 rtan (u) I[u / ∈ [−ϵ−, ϵ +]] ≤ 0.
+
+(13) 
+
+Under u ∼ N (0 , σ 2
+
+> u
+
+), active rates Pr ξ (m(±1, u ) = 1) = Φ( ϵ±/σ u) decay symmetrically around ˆ︂ KL tan = D 
+
+> 2
+
+ϵ2.(ii) Under the exact smooth log-ratio ℓ⋆(θ) − ℓ⋆(θ0) = ∆S⋆ − KL ⋆ ∼ N (−KL ⋆, σ 2 
+
+> ⋆
+
+), whenever KL ⋆ > ϵ , nega-tive survival Φ(( ϵ − KL ⋆)/σ ⋆) → 0 while positive survival 
+
+Φ(( ϵ + KL ⋆)/σ ⋆) → 1 as D → ∞ .
+
+3.3. Single-pass contractions and regularization 
+
+Computing per-sample directional derivatives ui,k requires no extra backward passes through the transformer. For a rank-r LoRA adapter (Hu et al., 2022) with input xℓ and branch output dℓ(xℓ) = γx ℓA⊤ 
+
+> ℓ
+
+B⊤ 
+
+> ℓ
+
+, quantizer scales are de-tached in the backward graph, so examples in a microbatch do not mix. One backward pass on ∑︁ i Si,k exposes each adapted layer’s saved inputs and output adjoints; contract-ing them per example recovers exact per-sample gradients 
+
+gi,k and inner products ui,k to 2.9 × 10 −11 against separate backward passes (Appendix B). To eliminate both the second denoiser forward and the quan-tized difference μ4(θ) − μ4(θref ) in Eq. (4), we penalize normalized adapter output energy directly on activations from the current pass: 
+
+Rk = creg 
+
+2M τ 2
+
+> kM
+
+∑︂ 
+
+> ℓ=1
+
+MS( γ sg( xℓ)A⊤ 
+
+> ℓ
+
+B⊤ 
+
+> ℓ
+
+)max(MS(sg( yℓ)) , 10 −6) , (14) where M counts adapted projections and MS denotes the mean square over tensor entries. Here yℓ is the base projec-tion output without the adapter branch in SVDQuant, and the quantized projection output in merged layouts. Because 
+
+sg( xℓ) and sg( yℓ) are detached, Rk is smooth and quadratic in (Aℓ, B ℓ); true functional drift from the pretrained model is audited offline in BF16. 4TanPPO: 4-Bit Reinforcement Learning for Diffusion Models 
+
+Algorithm 1 One rollout epoch of TanPPO 
+
+1: Set θ0 ← θ; sample P × G W4A4 trajectories and store step noises ξi,k .2: Score black-box rewards, compute group advantages Ai, and split trajectories into optimizer batches. 3: for each optimizer batch (and optional inner passes) do 
+
+4: for each microbatch and stochastic step k do 
+
+5: Run the current W4A4 denoiser once to obtain Si,k and layer activations. 6: Compute per-sample adapter gradients gi,k in one batched backward pass. 7: Contract with θ−θ0 to form ui,k , detached ratios rtan ,i,k ,and masks mi,k .8: Accumulate the weighted gradient and in-pass regular-izer in Eq. (16). 9: end for 
+
+10: Average gradients, clip global gradient norm, and step AdamW. 11: Re-quantize W + γBA when using merged W4A4 projec-tions. 12: end for 
+
+3.4. Schedule weighting and four-bit execution 
+
+Proposition 1 requires ˜︁ Jθ to align with J⋆(θ) on the tran-sitions that dominate optimization. To counter the ck/s k
+
+explosion in Eq. (7) and emphasize higher-noise steps where STE alignment holds, we weight step k by 
+
+wk = κ σ 2
+
+> k
+
+sk
+
+ck
+
+, κ =
+
+⌜⃓⃓ ⎷∑︁ K−1 
+
+> j=0
+
+(cj /s j )2∑︁  
+
+> K−1
+> j=0
+
+σ4
+
+> j
+
+, (15) where sk/c k cancels the scalar score gain, σ2 
+
+> k
+
+prioritizes ear-lier denoising steps, and κ preserves the root-mean-square scalar gain across the K trained steps. On SD3.5-Medium, 
+
+wk shifts 95 .3% of weighted squared scalar gain onto steps 
+
+0–5. Accumulating over a microbatch of B transitions gives the step-k parameter gradient (Algorithm 1) 
+
+− wk
+
+B
+
+> B
+
+∑︂ 
+
+> i=1
+
+sg( Aimi,k rtan ,i,k ) gi,k + β∇θ Rk. (16) Quantized block projections execute W4A4 after a block-128 orthonormal Walsh–Hadamard rotation (Ashkboos et al., 2024), using NVFP4 (block-16 E2M1, dynamic E4M3 micro-scales, FP32 global scale) by default and OCP MXFP4 (block-32 E2M1, shared E8M0 exponent) in abla-tions. Every matched FP4 PPO baseline shares this rotation and wk.In the merged layout used on physical Blackwell hardware, 
+
+W + γBA is folded and re-quantized after each step so each layer runs one four-bit matrix product without side branches; adding dℓ − sg( dℓ) with dℓ = γ sg( xℓ)A⊤ 
+
+> ℓ
+
+B⊤
+
+> ℓ
+
+routes STE gradients to (Aℓ, B ℓ) without altering forwards. In SVDQuant (Li et al., 2025b), a frozen rank-32 BF16 residual accompanies the adapter for controlled ablations. 
+
+Table 1. Qwen-Image-2.1-Turbo (7B) on 256 held-out prompts. Top: physical Blackwell NVFP4 kernels with merged adapters; both FP4 arms share Hadamard rotation and wk . Bottom: simu-lated SVDQuant NVFP4 evaluated in BF16 (two seeds for TanPPO PickScore). Top and bottom panels use two separate 256-prompt held-out caches (pretrained bases 21 .902 vs. 22 .726 BF16; 21 .743 
+
+native FP4), each paired to its own base; Appendix A reports a single-cache re-evaluation alongside a 30-epoch BF16 reference.                                                      
+
+> Setting Method Ep. Eval Score Change Native NVFP4 PickScore FP4 PPO + weights 10 BF16 21 .952 +0 .051 ±0.032
+> FP4 TanPPO 30 BF16 22 .542 +0.640 ±0.065
+> FP4 TanPPO 30 FP4 22 .505 +0.762 ±0.065
+> SVDQuant PickScore FP4 PPO pilot 15 BF16 22 .706 −0.020 ±0.025
+> FP4 TanPPO 30 BF16 23 .466 +0.740 ±0.043
+> BF16 reference 30 BF16 23 .357 +0 .631 ±0.047
+> SVDQuant JPEG FP4 TanPPO 30 BF16 −0.021 +0.164 ±0.004
+> BF16 reference 30 BF16 −0.021 +0 .164 ±0.004
+
+Because adapters reside in the unrotated basis, checkpoints deploy folded into W4A4 or BF16. 
+
+## 4. Experiments 
+
+We test three questions: (1) physical Blackwell NVFP4 training and speedups on a 7B image transformer (Sec-tion 4.1); (2) multi-reward controls and component abla-tions across formats and layouts (Sections 4.2–4.3); and (3) direct transfer of merged physical NVFP4 training to video (Section 4.4). 
+
+Protocol and controls. We evaluate on 256 held-out im-age prompts and 128 held-out video prompts (disjoint from training) via deterministic Euler ODE sampling ( 8, 40 ,and 20 steps on Qwen, SD3.5-Medium, and Wan2.2) from paired noise seeds, reporting prompt-paired standard errors (±) and multi-seed means. Default epochs run two AdamW updates. Checkpoints are evaluated both in BF16 and in their training W4A4 format paired to the identically quan-tized base. Except for plain unweighted FP4 PPO, every FP4 control and BF16 reference shares wk, and every FP4 control shares Hadamard rotation (Appendix A). 
+
+4.1. Native NVFP4 training on Qwen-Image-2.1 
+
+Qwen-Image-2.1-Turbo (Wu et al., 2025) tests whether a 7B guidance-free transformer ( g = 1 , seven stochastic steps) can learn directly on physical four-bit Tensor Cores. All 224 
+
+block linear projections execute in W4A4 and 128 attention projections carry LoRA adapters. On an RTX Blackwell GPU, each projection runs a fused Triton kernel for block-128 Hadamard rotation, dynamic E4M3 micro-scaling, and E2M1 bit-packing followed by scaled_mm NVFP4 matrix products, repacking weights each step. On PickScore (Kirstain et al., 2023), native merged NVFP4 TanPPO turns stalled W4A4 optimization into BF16-level learning (Table 1, top). At g = 1 and learning rate 10 −4,5TanPPO: 4-Bit Reinforcement Learning for Diffusion Models 
+
+Table 2. Wall-clock timings on the same NVIDIA Blackwell GPU. Top: mean rollout, full training epoch, and held-out denois-ing times (seconds). Matched native FP4 PPO retains the two-pass reference forward, separating physical NVFP4 speedup from single-pass regularization; speedups compare TanPPO against BF16 PPO (folded BF16 base for inference). Bottom: standalone full-transformer forward latency (milliseconds).                                             
+
+> Model Stage BF16 PPO FP4 PPO TanPPO Speedup Qwen-2.1 (7B) Rollout / ep (s) 102 .040 .240 .02.55 ×
+> Train epoch (s) 442 .0237 .2235 .71.88 ×
+> 256-img eval (s) 272 .0—133 .02.05 ×
+> Wan2.2 (5B) Rollout / ep (s) 246 .0165 .6165 .81.48 ×
+> Train epoch (s) 893 .8664 .6677 .61.32 ×
+> 128-vid denoise (s) 862 .8—533 .01.62 ×
+> Qwen-2.1 Forward (ms) 1158 .8647 .3647 .31.79 ×
+> Wan2.2 Forward (ms) 2024 .81400 .21400 .21.45 ×
+> SD3.5-M Forward (ms) 513 .7405 .1405 .11.27 ×
+
+updates stay well inside ϵ = 10 −4: matched 30-epoch BF16 PPO keeps Update 2 log-ratios near −1.3 × 10 −5 and clips 
+
+0% of transitions throughout. Native FP4 PPO still stalls because activation jumps shift its late-step Update 2 log-ratio to −8 × 10 −4, falsely blocking 13 –19% of negative transitions while corrupting the score gradient and reference penalty. On a shared 256-prompt cache against that BF16 run (Appendix A), native TanPPO matches BF16 at epoch 10 ( +0 .36 vs. +0 .36 , vs. +0 .07 for native FP4 PPO) and epoch 30 ( +0 .64 vs. +0 .57 ), recovering the initial FP4 drop in native deployment. Because the FP4 control already shares wk and rotation, this gain comes from Si,k and Rk
+
+removing rounded differences while rtan preserves BF16’s zero-clip behavior. Table 2 separates hardware kernel speedup from skipping the reference forward. Although matched native FP4 PPO executes the two-pass reference forward on every transition, it already accelerates full epochs by 1.86 × on Qwen and 
+
+1.34 × on Wan2.2 over BF16 PPO despite higher-precision checkpointed backward passes, VAE decoding, and reward scoring. Native TanPPO runs at nearly identical epoch speeds ( 1.88 × and 1.32 ×): once merged NVFP4 makes no-grad forwards cheap, omitting the reference forward offsets 
+
+Rk’s FP32 local autograd and per-sample contractions. The speedups thus stem directly from physical NVFP4 kernels, which also accelerate 256-prompt Qwen inference by 2.05 ×
+
+over folded BF16 ( 2.22 × vs. unmerged BF16 LoRA). Simulated SVDQuant runs on Qwen confirm multi-seed consistency and black-box reward parity on identical evalu-ation prompts (Table 1, bottom; Table 4). Across PickScore, JPEG compressibility, and near-ceiling PaddleOCR (base 
+
+0.942 BF16, reaching 0.978 BF16 and 0.981 W4A4 vs. 
+
+0.980 for BF16 PPO), four-bit TanPPO matches or slightly exceeds weighted BF16 PPO in both formats. 
+
+4.2. Multi-reward controls on SD3.5-Medium 
+
+SD3.5-Medium (Esser et al., 2024) tests strong guidance (g = 4 .5, learning rate 3 × 10 −4, 337 quantized projections, 
+
+191 adapters, nine trained steps), where guidance amplifies velocity jumps, single-epoch updates enter active PPO clip-ping, and visual text rendering leaves wide headroom (base OCR near 0.57 ). Across PickScore, JPEG, and PaddleOCR, equipping stan-dard FP4 PPO with wk, Hadamard rotation, and SVDQuant still fails to prevent degradation (Table 3). While wk
+
+lifts 40-epoch BF16 PickScore gain from +0 .172 (un-weighted Flow-GRPO) to +0 .635 , matched FP4 PPO de-grades PickScore within 10 epochs and OCR within 20. TanPPO clips a symmetric 4–13% tail on both signs each epoch, matching two-seed weighted BF16 on PickScore (paired difference −0.024 ± 0.025 ), surpassing FP4 PPO on JPEG, and raising three-seed OCR by +0 .111 (vs. +0 .074 
+
+BF16). Checkpoints trained with TanPPO retain their reward gains when deployed directly in W4A4 across quantization for-mats and adapter layouts (Table 4). On SD3.5-Medium OCR, both branch-free merged NVFP4 and block-32 OCP MXFP4 improve substantially over their four-bit baselines. Extending NVFP4 OCR training to 80 epochs ( 160 updates) raises W4A4 accuracy from 0.535 to 0.783 without late col-lapse. Offline BF16 drift on PickScore also stays bounded at 
+
+0.012 at k = 8 , matching BF16 Flow-GRPO ( 0.009 ) versus 
+
+0.277 for plain FP4 PPO. 
+
+4.3. Testing the mechanism Update fidelity, mask agreement, and schedule align-ment. Direct probes along SD3.5-Medium training verify Propositions 1–2. On steps k ≤ 5 (95 .3% of weighted squared gain), correlation ρ between ui,k and the BF16 score shift averages 0.84 , 0.85 , and 0.79 at epochs 0, 20 ,and 40 , versus 0.38 , 0.30 , and 0.26 for the FP4 finite-difference ratio, while wk lifts aggregate gradient cosine with BF16 from 0.025 to 0.408 under SVDQuant and from 
+
+0.098 to 0.422 under merged W4A4. Sweeping displace-ment scale ∥∆θ∥2 = 1 .10 η across η ∈ [0 .1, 10] confirms threshold fidelity: at k = 0 , FP4 RMS |u| scales from 
+
+7.2 × 10 −7 to 3.4 × 10 −5 < ϵ over η ∈ [0 .1, 3] with 0% 
+
+false-positive clipping ( 1.00 /1.00 active rates in FP4 and BF16), reaching 0.81 /0.81 identically in FP4 and BF16 at 
+
+η = 10 (σu = 1 .19 × 10 −4). At k = 4 , ρ stays 0.96 –0.99 
+
+over η ∈ [0 .1, 1] with matching FP4 and BF16 active rates (0.56 /0.50 at η = 0 .3; 0.50 /0.50 at η = 1 ), whereas exact finite-difference PPO collapses one-sidedly to 1.00 /0.19 
+
+(and 1.00 /0.00 for η ≥ 3). Neither component suffices alone: weighted FP4 PPO still fails across all three back-bones, while setting wk = 1 inside TanPPO cuts SD3.5 PickScore gain to +0 .003 ± 0.044 and 20-epoch JPEG 6TanPPO: 4-Bit Reinforcement Learning for Diffusion Models 
+
+Table 3. Controlled three-reward comparison on SD3.5-Medium (256 held-out prompts, evaluated in BF16). Plain FP4 PPO uses merged NVFP4 without timestep weights or rotation; all other rows share exact schedule weights wk , and SVDQuant FP4 rows also share block-128 Hadamard rotation. S counts training seeds; ± gives prompt-paired standard error (pooled across seeds for PickScore; OCR multi-seed rows report the descriptive mean across runs evaluated on separate hosts). Reward Training method Layout Epochs S Final reward Change from base PickScore Plain FP4 PPO Merged 20 1 16 .724 −4.838 ± 0.101 
+
+FP4 PPO + weights + rotation SVDQuant 10 1 19 .323 −2.260 ± 0.088 
+
+FP4 TanPPO SVDQuant 40 2 22 .186 +0.611 ± 0.042 
+
+BF16 reference BF16 40 2 22 .211 +0 .635 ± 0.043 
+
+JPEG FP4 PPO + weights + rotation SVDQuant 20 1 −0.060 +0 .132 ± 0.004 
+
+FP4 TanPPO SVDQuant 20 1 −0.011 +0.180 ± 0.004 
+
+BF16 reference BF16 40 1 −0.017 +0 .174 ± 0.004 
+
+OCR FP4 PPO + weights + rotation SVDQuant 20 1 0.462 −0.107 ± 0.028 
+
+FP4 TanPPO SVDQuant 40 3 0.686 +0.111 
+
+BF16 reference BF16 40 2 0.648 +0 .074 
+
+Table 4. Quantized W4A4 deployment on 256 held-out prompts (128 videos for Wan2.2). Each checkpoint is evaluated in its training four-bit format and paired against the identically quantized pretrained base. Unmarked rows use SVDQuant; merged rows fold adapters directly into W4A4 weights with no side branch.                                     
+
+> Model / Reward Deployment format Base TanPPO Gain Qwen PickScore Native merged NVFP4 21 .743 22 .505 +0 .762
+> Qwen PickScore NVFP4 22 .564 23 .395 +0 .831
+> Qwen JPEG NVFP4 −0.180 −0.021 +0 .159
+> SD3.5 PickScore NVFP4 21 .390 22 .009 +0 .619
+> SD3.5 OCR NVFP4 0.526 0.621 +0 .095
+> SD3.5 OCR Merged NVFP4 0.491 0.644 +0 .153
+> SD3.5 OCR MXFP4 0.471 0.654 +0 .182
+> Wan2.2 Aesthetic Native merged NVFP4 5.148 5.202 +0 .054
+
+gain from +0 .180 to +0 .059 (cancelling ck/s k without σ2
+
+> k
+
+reaches +0 .164 ). 
+
+Single-component reversions. Reverting one TanPPO replacement at a time on 20-epoch SD3.5-Medium OCR shows why all three forward-difference removals are re-quired on strict rewards (Table 5). Restoring the Gaus-sian log-density score halves OCR gain; restoring the FP4 finite-difference ratio blocks 63% of negative transitions and erodes BF16-deployed gain; and restoring the two-pass penalty μ4(θ) − μ4(θref ) inflates penalty noise to 0.080 
+
+and drives accuracy below base in both formats. On un-merged SVDQuant JPEG, where side branches limit forward speedups ( 0.81 ×–1.13 ×), reverting Rk also slows epochs by 1.59 × (342 to 544 s), whereas merged W4A4 reaches 
+
++0 .165 ± 0.004 in 316 s. Running TanPPO in BF16 on PickScore reaches +0 .409 ± 0.032 across two seeds (above 
+
++0 .172 unweighted Flow-GRPO, below +0 .635 weighted BF16 PPO): in smooth BF16, exact quadratic ratio damp-ing and two-pass Kref ,k provide noise-free stabilization, whereas TanPPO trades both for single-pass surrogates that avoid FP4’s threshold-jump distortion. 
+
+Step-size gating under rollout reuse. Reusing each SD3.5-Medium OCR rollout for four inner passes (eight updates per epoch) tests Proposition 2’s radial restoring gate 
+
+Table 5. Controlled OCR single-component reversions on SD3.5-Medium (20-epoch checkpoints, 256 paired held-out prompts, shared protocol). Each deployment format is paired against its own pretrained baseline ( 0.579 BF16, 0.534 NVFP4).                                 
+
+> Variant BF16-depl. NVFP4-depl. TanPPO +0.126 ±0.027 +0.101 ±0.025
+> Revert Si,k to Gaussian log-density +0 .063 ±0.024 +0 .053 ±0.024
+> Revert rtan to FP4 finite-diff. ratio +0 .052 ±0.030 +0 .085 ±0.027
+> Revert Rkto 2-pass ref. penalty −0.019 ±0.031 −0.064 ±0.031
+
+at larger displacements from θ0. At β = 0 (12 epochs, 96 updates), tangent clipping gates transitions symmetrically (0.51 /0.53 active positive/negative rates), raising 16-prompt W4A4 OCR from 0.554 to 0.782 with 0.029 offline BF16 drift; removing the clip mask while keeping Si,k and wk
+
+triggers 20 –30 × gradient spikes, collapsing OCR to 0.013 
+
+(drift 0.134 ). Repeating four-pass reuse at β = 0 .04 across all 256 held-out prompts in BF16 (10 epochs, 80 updates), tangent gating gains +0 .071 ±0.028 (0.58 /0.59 active rates) whereas unclipped updates lose −0.388 ± 0.028 .
+
+4.4. Native NVFP4 video generation 
+
+To test whether the merged physical NVFP4 recipe trans-fers beyond images, we train Wan2.2-TI2V-5B (Wan Team, 2025) on Blackwell hardware to generate 17-frame 480 ×
+
+832 videos against the black-box LAION aesthetic scorer (Schuhmann et al., 2022). The model runs 9 trained steps at guidance g = 5 .0 across 300 quantized projections and 240 
+
+LoRA adapters. High guidance ( g = 5 .0) and a 38 .7× gain rise require clip calibration for finite-difference PPO even in BF16 (Table 6). At ϵ = 10 −4, BF16 PPO incurs an Update 2 quadratic offset near −1.8 × 10 −2, blocking 34 –38% of negative samples and stalling. We therefore calibrate both finite-difference baselines to ϵ = 10 −2, where BF16 clips 6% of transitions and learns cleanly over 15 epochs. Even with this 100 ×
+
+wider band, native FP4 jumps push Update 2 log-ratios to 
+
+[−2.89 , −0.20] and reference drift to 0.22 –0.79 , degrading 7TanPPO: 4-Bit Reinforcement Learning for Diffusion Models                                           
+
+> Table 6. Native NVFP4 video RL on Wan2.2-TI2V-5B (128 held-out videos, 17 ×480 ×832 , LAION aesthetic score). All arms share wk; both FP4 arms run merged physical NVFP4 kernels with Hadamard rotation. Finite-difference baselines use calibrated
+> ϵ= 10 −2; TanPPO uses default ϵ= 10 −4. Changes pair against each precision’s pretrained base ( 5.290 BF16, 5.148 native FP4).
+> Training method Epochs Eval Score Change FP4 PPO + weights 10 BF16 5.167 −0.123 ±0.036
+> FP4 TanPPO 15 BF16 5.384 +0.094 ±0.023
+> FP4 TanPPO 15 FP4 5.202 +0.054 ±0.028
+> BF16 reference 15 BF16 5.421 +0 .131 ±0.034
+
+aesthetic score within 10 epochs (and losing −1.651 ±0.095 
+
+on PickScore at ϵ = 10 −4). Eliminating the quadratic off-set lets TanPPO keep ϵ = 10 −4 untouched, match BF16 within paired error ( −0.037 ± 0.031 ), improve native FP4 deployment, and achieve the 1.48 × rollout, 1.32 × epoch, and 1.62 × denoising speedups in Table 2. 
+
+## 5. Related Work 
+
+Diffusion policy optimization. DDPO, Flow-GRPO, and DanceGRPO cast denoising as policy-gradient RL (Black et al., 2024; Liu et al., 2025; Xue et al., 2025b); Mix-GRPO shortens stochastic windows (Li et al., 2025a), and advantage-weighted matching uses regression updates (Xue et al., 2025a). Full-precision step regularizers such as GRPO-Guard, OP-GRPO, Flow-DPPO, and λ-Controlled GRPO (Wang et al., 2025; Zhang et al., 2026; Ping et al., 2026; Wang et al., 2026b) rebalance noise-level variance; our matched FP4 baselines already include wk yet fail with-out forward-difference removal. 
+
+Low-precision diffusion and RL mismatch. SVDQuant and Walsh–Hadamard rotations preserve W4A4 generation (Li et al., 2025b; Ashkboos et al., 2024) and serve here as forward primitives. FourTune optimizes four-bit denoisers via differentiable rewards (Xue et al., 2026; Shen et al., 2025; Clark et al., 2024), which exclude black-box OCR or compression, while Sol-RL filters rollouts in FP4 be-fore regenerating training trajectories in BF16 (Li et al., 2026a). Language-model RL addresses rollout–trainer en-gine mismatch via quantized updates, calibrated clipping, or score centering (Zhuge et al., 2026; Wang et al., 2026a; Marek & Ryabinin, 2026; Han & Hu, 2026; Li et al., 2026b; Chen et al., 2026; VeRL-Omni Contributors, 2026); in equal-precision W4A4 diffusion RL, discrepancy vanishes at θ0
+
+but returns on Update 2 via activation threshold jumps scaled by 1/s 2
+
+> k
+
+, which TanPPO avoids in continuous adapter space. 
+
+## 6. Conclusion 
+
+Accurate four-bit generation does not make four-bit policy differences smooth. Once continuous adapter parameters move, activation rounding corrupts finite-difference ratios, score gradients, and two-pass reference penalties, while Gaussian scores concentrate weight on late steps where four-bit backward passes lose BF16 alignment. TanPPO re-places rounded forward differences with a first-order score derivative in continuous adapter space, regularizes adapter outputs in the same pass, and shifts schedule weight to-ward earlier steps. Across 7B Qwen-Image-2.1-Turbo, 2.5B SD3.5-Medium, and 5B Wan2.2-TI2V video, TanPPO turns direct W4A4 black-box RL into stable BF16-level improve-ment, delivering up to 1.88 × faster training epochs and 
+
+2.05 × faster inference on physical Blackwell NVFP4 hard-ware. 
+
+## Impact Statement 
+
+This paper presents methods for accelerating reinforcement learning post-training of diffusion models using four-bit arithmetic. Lowering the compute and energy cost of gen-erative model alignment broadens research access, while sharing the established societal risks of image and video gen-eration, including synthetic media misuse and amplification of reward-model biases. 
+
+## References 
+
+Ashkboos, S., Mohtashami, A., Croci, M. L., Li, B., Cameron, P., Jaggi, M., Alistarh, D., Hoefler, T., and Hensman, J. QuaRot: Outlier-free 4-bit inference in rotated LLMs. In Advances in Neural Information Pro-cessing Systems (NeurIPS) , 2024. Black, K., Janner, M., Du, Y., Kostrikov, I., and Levine, S. Training diffusion models with reinforcement learning. In International Conference on Learning Representations (ICLR) , 2024. Chen, F., Jiang, Z., Wei, Z., et al. Towards full pipeline FP8 reinforcement learning for LLMs. arXiv preprint arXiv:2609.22870 , 2026. Clark, K., Vicol, P., Swersky, K., and Fleet, D. J. Directly fine-tuning diffusion models on differentiable rewards. In 
+
+International Conference on Learning Representations (ICLR) , 2024. Esser, P., Kulal, S., Blattmann, A., Entezari, R., Müller, J., Saini, H., Levi, Y., Lorenz, D., Sauer, A., Boesel, F., et al. Scaling rectified flow transformers for high-resolution image synthesis. In Proceedings of the 41st International Conference on Machine Learning (ICML) , 2024. Han, S. and Hu, Z. Baselines and score centering in policy gradient estimation. arXiv preprint arXiv:2610.22263 ,2026. Hu, E. J., Shen, Y., Wallis, P., Allen-Zhu, Z., Li, Y., Wang, S., Wang, L., and Chen, W. LoRA: Low-rank adaptation 8TanPPO: 4-Bit Reinforcement Learning for Diffusion Models 
+
+of large language models. In International Conference on Learning Representations (ICLR) , 2022. Kirstain, Y., Polyak, A., Singer, U., Matiana, S., Penna, J., and Levy, O. Pick-a-Pic: An open dataset of user preferences for text-to-image generation. In Advances in Neural Information Processing Systems (NeurIPS) , 2023. Li, J., Cui, Y., Huang, T., Ma, Y., Fan, C., Yang, M., and Zhong, Z. MixGRPO: Unlocking flow-based GRPO efficiency with mixed ODE-SDE. arXiv preprint arXiv:2507.21802 , 2025a. Li, M., Lin, Y., Zhang, Z., Cai, T., Li, X., Guo, J., Xie, E., Meng, C., Zhu, J.-Y., and Han, S. SVDQuant: Absorb-ing outliers by low-rank components for 4-bit diffusion models. In International Conference on Learning Repre-sentations (ICLR) , 2025b. Li, Y., Chen, J., Xue, S., et al. FP4 explore, BF16 train: Dif-fusion reinforcement learning via efficient rollout scaling. 
+
+arXiv preprint arXiv:2604.06916 , 2026a. Li, Y., Zhou, Y., and Lan, T. On the origin and evolution of training–inference mismatch in LLM reinforcement learning. arXiv preprint arXiv:2610.40945 , 2026b. Liu, J., Liu, G., Liang, J., Li, Y., Liu, J., Wang, X., Wan, P., Zhang, D., and Ouyang, W. Flow-GRPO: Training flow matching models via online RL. arXiv preprint arXiv:2505.05470 , 2025. Marek, M. and Ryabinin, M. Score centering stabi-lizes off-policy reinforcement learning. arXiv preprint arXiv:2609.20807 , 2026. Ping, B., Zhou, X., Qi, P., Luo, M., Bo, L., and Pang, T. Flow-DPPO: Divergence proximal policy opti-mization for flow matching models. arXiv preprint arXiv:2606.11025 , 2026. Schuhmann, C., Beaumont, R., Vencu, R., Gordon, C., Wightman, R., Cherti, M., Coombes, T., Katta, A., Mullis, C., Wortsman, M., et al. LAION-5B: An open large-scale dataset for training next generation image-text models. In Advances in Neural Information Processing Systems (NeurIPS) Datasets and Benchmarks Track , 2022. Schulman, J., Wolski, F., Dhariwal, P., Radford, A., and Klimov, O. Proximal policy optimization algorithms. 
+
+arXiv preprint arXiv:1707.06347 , 2017. Shao, Z., Wang, P., Zhu, Q., Xu, R., Song, J., Zhang, M., Li, Y. K., Wu, Y., and Guo, D. DeepSeekMath: Pushing the limits of mathematical reasoning in open language models. arXiv preprint arXiv:2402.03300 , 2024. Shen, X. et al. Directly aligning the full diffusion trajec-tory with fine-grained human preference. arXiv preprint arXiv:2509.06942 , 2025. Song, Y., Sohl-Dickstein, J., Kingma, D. P., Kumar, A., Er-mon, S., and Poole, B. Score-based generative modeling through stochastic differential equations. In International Conference on Learning Representations (ICLR) , 2021. VeRL-Omni Contributors. VeRL-Omni: Multimodal re-inforcement learning framework. https://github. com/verl-project/verl-omni , 2026. Wan Team. Wan: Open and advanced large-scale video generative models. arXiv preprint arXiv:2503.20314 ,2025. Wang, J., Liang, J., Liu, J., et al. GRPO-Guard: Mitigating implicit over-optimization in flow matching via regulated clipping. arXiv preprint arXiv:2510.22319 , 2025. Wang, X., Yu, H., Zhuge, Z., et al. TRACE: Rollout-guided quantization-aware training for FP4 reinforce-ment learning of MoE language models. arXiv preprint arXiv:2610.07767 , 2026a. Wang, Y., Priye, P., Marathe, M., and Pahwa, R. λ-controlled GRPO: Turning flow-matching ratio in-stability into a budgeted resource. arXiv preprint arXiv:2609.22041 , 2026b. Wu, C., Li, J., Zhou, J., Lin, J., Gao, K., Yan, K., Yin, S.-m., Bai, S., Xu, X., Chen, Y., et al. Qwen-Image technical report. arXiv preprint arXiv:2508.02324 , 2025. Xue, B., Min, Z., Li, X., et al. FourTune: Towards fully 4-bit efficient post-training for diffusion models. arXiv preprint arXiv:2607.05711 , 2026. Xue, S., Ge, C., Zhang, S., Li, Y., and Ma, Z.-M. Advan-tage weighted matching: Aligning RL with pretraining in diffusion models. arXiv preprint arXiv:2509.25050 ,2025a. Xue, Z., Wu, J., Gao, Y., Kong, F., Zhu, L., Chen, M., Liu, Z., Liu, W., Guo, Q., Huang, W., and Luo, P. Dance-GRPO: Unleashing GRPO on visual generation. arXiv preprint arXiv:2505.07818 , 2025b. Zhang, L., Li, K., Han, T., Zhao, T., Sheng, Y., and Li, C. OP-GRPO: Efficient off-policy GRPO for flow-matching models. arXiv preprint arXiv:2604.04142 , 2026. Zhuge, Z., Yu, H., Wang, X., Li, Z., Cao, Y., Liu, D., and Zhang, J. QUADS: Stabilizing NVFP4 reinforce-ment learning for MoE via QUantization-error align-ment across dual sides. arXiv preprint arXiv:2607.15810 ,2026. 9TanPPO: 4-Bit Reinforcement Learning for Diffusion Models 
+
+## A. Hyperparameter and Implementation Details 
+
+Table 7 lists sampling, batching, and optimization hyperparameters across all three diffusion backbones and reward functions. Shared parameterization, quantization, and consolidated evaluation details follow below. 
+
+Table 7. Training and evaluation hyperparameters across backbones and rewards. T denotes total denoising steps ( K = T − 1 stochastic training transitions; the final step to σT = 0 is deterministic), g is classifier-free guidance scale, P × G is prompts times rollouts per epoch, and B is per-step microbatch size. Every default epoch performs two AdamW updates with noise scale a = 0 .7 and local regularizer scale creg = 5 .0. Epoch entries list TanPPO / BF16 reference / matched FP4 PPO control. Backbone Reward Resolution T (K) Eval ODE CFG g P ×G (B) LR Clip ϵ β / Epochs Qwen-2.1-Turbo (7B) PickScore (native) 512 2 8 (7) 8 1.0 6×16 (4) 10 −4 10 −4 0.01 / 30 , 30 a, 10 
+
+PickScore (SVDQ) 512 2 8 (7) 8 1.0 6×16 (4)b 10 −4 10 −4 0.01 / 30 , 30 , 15 
+
+JPEG (SVDQ) 512 2 8 (7) 8 1.0 6×8 (4) 10 −4 10 −4 0.01 / 30 , 30 , −
+
+OCR (SVDQ) 512 2 8 (7) 8 1.0 6×8 (4) 10 −4 10 −4 0.04 / 30 , 30 , −
+
+SD3.5-Medium (2.5B) PickScore 512 2 10 (9) 40 4.5 8×24 (4)c 3×10 −4 10 −4 0.01 / 40 , 40 , 10 
+
+JPEG 512 2 10 (9) 40 4.5 6×8 (2)d 3×10 −4 10 −4 0.01 / 20 , 40 , 20 
+
+OCR 512 2 10 (9) 40 4.5 6×8 (4)c 3×10 −4 10 −4 0.04 / 40 , 40 , 20 
+
+Wan2.2-TI2V (5B) Aesthetic (native) 17 ×480 ×832 10 (9) 20 5.0 4×12 (4) 10 −4 10 −4e 0.10 / 15 , 15 , 10 
+
+> a
+
+Same-device Blackwell BF16 timing baseline ran 2 logged epochs ( 442 .0 s/ep); full 30-epoch BF16 quality confirmation ran on the consolidated 256-prompt re-evaluation detailed below. bThe 15-epoch simulated FP4 PPO pilot used P × G = 6 × 8. cTwo-pass reference-penalty and memory-constrained controls use B = 2 with identical effective optimizer batch size (P × G)/2. dThe 40-epoch BF16 JPEG reference used B = 4 . eAs detailed in Section 4.4, finite-difference baselines on Wan2.2 (BF16 reference and FP4 PPO control) use ϵ = 10 −2 calibrated so BF16 learns cleanly; TanPPO uses ϵ = 10 −4.
+
+Adapter parameterization and optimization. Across all three backbones, trainable LoRA adapters use rank r = 32 
+
+and scaling α = 64 (γ = α/r = 2 .0), initialized in FP32 with Aℓ ∼ N (0 , 1/r 2) and Bℓ = 0 . Adapters attach to attention query, key, value, and output projections: M = 128 adapted projections out of 224 quantized block projections on Qwen-Image-2.1-Turbo (32 single-stream blocks), M = 191 out of 337 on SD3.5-Medium (24 dual-stream blocks), and M = 240 out of 300 on Wan2.2-TI2V-5B (30 spatiotemporal blocks). Patch, text, and timestep embeddings, final output heads, layer normalizations, attention dot products, backward matrix multiplications, and VAE decoders remain frozen in higher precision. Optimization uses AdamW with (β1, β 2) = (0 .9, 0.999) , weight decay 10 −4, ϵAdam = 10 −8,global gradient norm clipping at 1.0, and TF32 disabled. Within each rollout epoch, P × G trajectories are shuffled into microbatches of size B and split into two equal halves, yielding Update 1 at θ = θ0 and Update 2 at θ̸ = θ0.
+
+Schedules, rewards, and consolidated evaluation accounting. Qwen-Image-2.1-Turbo uses its native eight-step sigma schedule, SD3.5-Medium uses Flow-GRPO’s shifted Euler schedule (shift 3.0), and Wan2.2-TI2V-5B uses flow shift 
+
+5.0. Within each prompt group of size G, rewards are centered by the prompt-group mean, divided by the rollout-batch reward standard deviation plus 10 −4, and clamped to [−5, 5] . JPEG compressibility equals minus encoded byte length in kilobytes divided by 500 at quality 95 ; OCR uses Flow-GRPO’s PaddleOCR scorer; Wan2.2 aesthetic reward averages LAION aesthetic scores across frames 0, 5, 11 , 16 . Native NVFP4 runs and wall-clock benchmarks execute on a single NVIDIA RTX Blackwell GPU ( sm_120 ) with gradient checkpointing enabled (retaining master weights on-GPU for per-step W + γBA folding uses 33 .4 GB vs. 15 .0 GB for BF16 LoRA during Qwen training and 24 .5 GB vs. 11 .6 GB on Wan2.2, whereas deployed merged W4A4 inference drops master weights); simulated quantization ablations on SD3.5-Medium and Qwen SVDQuant run on NVIDIA RTX 4090 GPUs. Held-out evaluations use 256 disjoint image prompts and 128 disjoint video prompts with paired per-prompt initial noise seeds ( 777 + i for prompt i). On the consolidated 256-prompt BF16 re-evaluation comparing native Blackwell Qwen checkpoints directly against a matched 30-epoch BF16 PPO reference (pretrained base 21 .889 ), native FP4 PPO gains +0 .068 ± 0.031 at epoch 10, whereas native FP4 TanPPO gains +0 .356 ± 0.039 at epoch 10, +0 .561 ± 0.056 at epoch 20, and +0 .643 ± 0.064 at epoch 30, matching BF16 PPO at 
+
++0 .358 ± 0.042 (epoch 10), +0 .413 ± 0.050 (epoch 20), and +0 .569 ± 0.056 (epoch 30). Single-seed uncertainties report 
+
+¯δ ± sd( δi)/√n over prompt-level paired differences δi; pooled multi-seed uncertainties average δi across seeds per prompt before computing the standard error across the n prompts. 10 TanPPO: 4-Bit Reinforcement Learning for Diffusion Models 
+
+## B. Theoretical Derivations and Per-Sample Contractions 
+
+Proof of Lemma 1. Fix coordinate j ∈ { 1, . . . , n } and take 0 < δ j < min m(τj,m +1 − τj,m ), so adding δj crosses at most one threshold. Then Qj (Xj + δj ) − Qj (Xj ) = ∑︁ M −1 
+
+> m=1
+
+hj,m I[τj,m − δj ≤ Xj < τ j,m ]. Because these intervals are pairwise disjoint, their indicators are orthogonal, so (Qj (Xj + δj ) − Qj (Xj )) 2 =∑︁ M −1 
+
+> m=1
+
+h2
+
+> j,m
+
+I[τj,m − δj ≤ Xj < τ j,m ]. Continuity of pj at τj,m gives Pr( τj,m − δj ≤ Xj < τ j,m ) = ∫︁ τj,m  
+
+> τj,m −δj
+
+pj (x) dx = pj (τj,m )δj + o(δj ); an identical expansion on 
+
+[τj,m , τ j,m + |δj |) with sign −hj,m holds for δj < 0, yielding the first line of Eq. (6) and E[( Qj (Xj + δj ) − Qj (Xj )) 2] = 
+
+κ2,j |δj | + o(|δj |). Summing over j = 1 , . . . , n by linearity of expectation (requiring no independence across coordinates of 
+
+X) yields the second line of Eq. (6). □
+
+Proof of Proposition 1. Write ∆μ⋆ = μ⋆(θ) − μ⋆(θ0) = ∫︁ 10 J⋆(θ0 + t∆θ)∆ θ dt . Since J⋆ is L-Lipschitz in operator norm on [θ0, θ ],
+
+∥J⋆(θ)∆ θ − ∆μ⋆∥2 ≤∫︂ 
+
+> 10
+
+∥J⋆(θ) − J⋆(θ0 + t∆θ)∥op ∥∆θ∥2 dt ≤∫︂ 
+
+> 10
+
+L(1 − t)∥∆θ∥22 dt = L
+
+2 ∥∆θ∥22. (17) For fixed (v, ∆μ⋆) and ξ ∼ N (0 , I D ), (u, ∆S⋆) = ( ⟨v, ξ ⟩, ⟨∆μ⋆, ξ ⟩)/(Ds k) is zero-mean bivariate Gaussian with variances 
+
+σ2 
+
+> u
+
+= ∥v∥22/(D2s2
+
+> k
+
+) = 2 ˆ︂ KL tan /D , σ2 
+
+> ⋆
+
+= ∥∆μ⋆∥22/(D2s2
+
+> k
+
+) = 2KL ⋆/D , and correlation ρ = cos( v, ∆μ⋆). Moreover, 
+
+u − ∆S⋆ = ⟨v − ∆μ⋆, ξ ⟩/(Ds k) ∼ N (0 , ∥v − ∆μ⋆∥22/(D2s2
+
+> k
+
+)) , so (Eξ [( u − ∆S⋆)2]) 1/2 = ∥v − ∆μ⋆∥2/(Ds k), and the triangle inequality through J⋆(θ)∆ θ gives Eq. (11). For Eq. (12), let Z1 = u/σ u, Z2 = ∆ S⋆/σ ⋆, a = ˜ ϵ/σ u > 0, and b = ˜ ϵ/σ ⋆ > 0. First, by the union bound, Pr( I[Z1 ≤ a]̸ =
+
+I[Z2 ≤ b]) ≤ Pr( Z1 > a ) + Pr( Z2 > b ) = Φ( −a) + Φ( −b). Second, by the L1 triangle inequality, 
+
+E⃓⃓ I[Z1 ≤ a] − I[Z2 ≤ b]⃓⃓ ≤ E⃓⃓ I[Z1 ≤ a] − I[Z2 ≤ a]⃓⃓ + E⃓⃓ I[Z2 ≤ a] − I[Z2 ≤ b]⃓⃓ . (18) Monotonicity of t ↦ → I[Z2 ≤ t] gives E|I[Z2 ≤ a]−I[Z2 ≤ b]| = |Φ( a)−Φ( b)|. For the first term, write f (a) = Pr( I[Z1 ≤
+
+a]̸ = I[Z2 ≤ a]) = 2[Φ( a) − Φ2(a, a ; ρ)] , where Φ2(·, ·; ρ) is the standard bivariate normal CDF. Differentiating for a ≥ 0
+
+yields f ′(a) = 2 ϕ(a)[1 − 2Φ( a√︁ (1 − ρ)/(1 + ρ))] ≤ 0 since a√︁ (1 − ρ)/(1 + ρ) ≥ 0. Thus f (a) ≤ f (0) = arccos ρπ by Sheppard’s orthant theorem. Taking the minimum of the two bounds yields Eq. (12). □
+
+Proof of Proposition 2. For part (i), note ⟨g, ∆θ⟩ = u, rtan (u) > 0, and −ϵ− < 0 < ϵ +. Adding the A = +1 and 
+
+A = −1 projections gives 12 u r tan (u)( I[u ≤ ϵ+] − I[u ≥ − ϵ−]) . On [−ϵ−, ϵ +], both indicators equal 1 so the difference is 0; on (ϵ+, ∞), it equals − 12 u r tan (u) < 0; on (−∞ , −ϵ−), it equals 12 u r tan (u) < 0, establishing Eq. (13) pointwise. Under u ∼ N (0 , σ 2
+
+> u
+
+), Pr( m(+1 , u ) = 1) = Pr( u ≤ ϵ+) = Φ( ϵ+/σ u) and Pr( m(−1, u ) = 1) = Pr( u ≥ − ϵ−) = Φ( ϵ−/σ u), where ϵ±/σ u ≈ ϵ√︂ D/ (2 ˆ︂ KL tan ) transitions at ˆ︂ KL tan = D 
+
+> 2
+
+ϵ2 (moreover, completing the Gaussian square for unclamped eu yields per-sign expectations E[±ue um(±1, u )] = eσ2
+
+> u/2
+
+[±σ2
+
+> u
+
+Φ(( ϵ± ∓ σ2
+
+> u
+
+)/σ u) − σuϕ(( ϵ± ∓ σ2
+
+> u
+
+)/σ u)] = 
+
+−σuϕ(ϵ/σ u) + O(σ2
+
+> u
+
+) < 0 across ϵ < σ u ≤ 0.8). For part (ii), ℓ⋆(θ) − ℓ⋆(θ0) = ∆ S⋆ − KL ⋆ ∼ N (−KL ⋆, 2KL ⋆/D ),so (±ϵ ∓ (−KL ⋆)) /σ ⋆ = (KL ⋆ ± ϵ)√︁ D/ (2KL ⋆) diverges to −∞ on A < 0 and +∞ on A > 0 whenever KL ⋆ > ϵ as 
+
+D → ∞ (using log(1 ± ϵ) = ±ϵ + O(ϵ2)). □
+
+Exact per-sample LoRA contractions. In column-vector form, layer ℓ contributes dℓ(x) = γB ℓAℓx. Let hi,t = Aℓxi,t ∈
+
+Rr denote the low-rank hidden activation and ei,t = ∂(∑︁ j Sj,k )/∂d ℓ,i,t ∈ Rdout denote the backpropagated output adjoint at token t of sample i (under classifier-free guidance, conditional and unconditional branches for sample i sum into the same per-sample contraction). Because detached quantizer scales prevent cross-sample mixing in the backward graph, 
+
+ei,t = ∂S i,k /∂d ℓ,i,t holds exactly, yielding 
+
+gBℓ,i = γ∑︂ 
+
+> t
+
+ei,t h⊤
+
+> i,t
+
+, gAℓ,i = γ∑︂ 
+
+> t
+
+(B⊤ 
+
+> ℓ
+
+ei,t )x⊤
+
+> i,t
+
+, ui,k =
+
+> M
+
+∑︂ 
+
+> ℓ=1
+
+(⟨gAℓ,i , ∆Aℓ⟩F + ⟨gBℓ,i , ∆Bℓ⟩F ) . (19) Weighting (gAℓ,i , g Bℓ,i ) by the detached scalars −wkAimi,k rtan ,i,k /B accumulates Eq. (16) in one backward pass. 11 TanPPO: 4-Bit Reinforcement Learning for Diffusion Models 
+
+## C. Qualitative Examples 
+
+Figure 3 displays paired held-out generations on SD3.5-Medium before and after 40 epochs of W4A4 TanPPO PickScore training, evaluated from identical initial noise seeds under both BF16 and four-bit W4A4 deployment. 
+
+Figure 3. Paired held-out generations on SD3.5-Medium (40-step deterministic ODE, guidance scale g = 4 .5) comparing the pretrained model and the 40-epoch NVFP4 TanPPO policy under both BF16 and W4A4 deployment. Within each row, all four images share the exact same held-out prompt and initial noise seed. Prompts from top to bottom: (1) “sci-fi white room, teddy bears looking at a aston martin db5, silver car, studio lighting, inside space station with windows” ; (2) “4k hyperdetailed vibrant fluffy friendly anthropomorphic lynx with antlers, standing, full body, medieval, adventurer, dnd, rpg, rustic, nature, fantasy” ; (3) “a chef shooting marbles at a cake” ; (4) 
+
+“an image of a misty forest at night, with gnarled trees and twisted roots. . . ghostly apparition that appears to be hovering or floating in mid-air. . . ” . Training directly in four bits improves lighting, texture, and scene composition while preserving these gains under W4A4 deployment. 
+
+12

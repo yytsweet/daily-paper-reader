@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-14</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-15</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 19 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 29 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>17</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-14 18:53:42 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-15 20:03:55 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,9 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>12月14日精选19篇AI论文，其中7篇精读，重点聚焦视觉语言模型安全与机器人操作。最值得关注：4-bit量化对VLM安全性的破坏（9.0分），以及用潜在动作实现通用机器人操控（9.0分）；此外还有VLA嵌入式闭环评测、策略自反思改进等速读好文。建议普通读者先读这两篇高分精读，重点关注量化压缩的安全代价和机器人策略的通用化思路。</p>
+<p>今日共整理 29 篇论文，其中精读 17 篇、速读 12 篇；核心主题是视觉-语言-动作模型与编码器的量化优化。</p>
+<p>最值得关注的是 EASE 与 VLE-Quant（均为 10.0/10）这两个方向；它们分别从执行感知的敏感度引导和多样性感知校准入手，提升量化精度，速读中的 RayWrist 也涉及冻结 VLA 的手腕 token 补全。</p>
+<p>普通读者可优先查看这两篇精读论文的摘要与实验表格，了解量化如何在保持精度的同时节省算力，再判断是否关注其开源实现或复现。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -78,12 +80,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">7 篇</strong>
+    <strong class="dpr-home-dashboard-count">17 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Where Does 4-Bit Quantization Break the Safety of Vision-Language Models?">Where Does 4-Bit Quantization Break the Safety of Vision-Language Models?</span></li><li><span class="dpr-home-dashboard-paper-title" title="A Generalist via Latent Actions for Real-World Robot Manipulation">A Generalist via Latent Actions for Real-World Robot Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="DartMoQP: A Unified Framework for Mixed-Precision Quantization and Pruning of Mixture-of-Experts Models">DartMoQP: A Unified Framework for Mixed-Precision Quantization and Pruning of Mixture-of-Experts Models</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="EASE: Guiding Vision-Language-Action Model Quantization with Execution-Aware Sensitivity">EASE: Guiding Vision-Language-Action Model Quantization with Execution-Aware Sensitivity</span></li><li><span class="dpr-home-dashboard-paper-title" title="VLE-Quant: Accurate Quantization of Vision-Language Encoders via Diversity-Aware Calibration and Representation Preservation">VLE-Quant: Accurate Quantization of Vision-Language Encoders via Diversity-Aware Calibration and Representation Preservation</span></li><li><span class="dpr-home-dashboard-paper-title" title="ReCast: Error-Compensating Weight Shaping for Ultra-Low-Bit Quantization">ReCast: Error-Compensating Weight Shaping for Ultra-Low-Bit Quantization</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">quantization <strong>4</strong></span><span class="dpr-home-dashboard-tag">vla-control <strong>3</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>9</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>8</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,7 +96,7 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="VLA-HIL: Hardware-Aware Closed-Loop Evaluation of VLA Policies on Embedded Platforms">VLA-HIL: Hardware-Aware Closed-Loop Evaluation of VLA Policies on Embedded Platforms</span></li><li><span class="dpr-home-dashboard-paper-title" title="HARP: Hindsight Reflection Autonomously Improves Robot Policies">HARP: Hindsight Reflection Autonomously Improves Robot Policies</span></li><li><span class="dpr-home-dashboard-paper-title" title="GPS-VLA: Grounded Perceptual and Symbolic Memory for Vision-Language-Action Models">GPS-VLA: Grounded Perceptual and Symbolic Memory for Vision-Language-Action Models</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="SLA-TriMix: A RoboSynChallenge Technical Report">SLA-TriMix: A RoboSynChallenge Technical Report</span></li><li><span class="dpr-home-dashboard-paper-title" title="RayWrist: Geometry-Guided Wrist-Token Completion for Frozen Vision-Language-Action Models">RayWrist: Geometry-Guided Wrist-Token Completion for Frozen Vision-Language-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="Bind-and-Reconstruct Post-Training for VLA In-Context Learning">Bind-and-Reconstruct Post-Training for VLA In-Context Learning</span></li></ul>
   </div>
   <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>11</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>1</strong></span></div>
 </section>
