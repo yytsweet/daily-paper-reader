@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-15</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-16</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 29 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 21 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>17</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>9</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-15 20:03:55 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-16 19:24:51 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,9 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日共整理 29 篇论文，其中精读 17 篇、速读 12 篇；核心主题是视觉-语言-动作模型与编码器的量化优化。</p>
-<p>最值得关注的是 EASE 与 VLE-Quant（均为 10.0/10）这两个方向；它们分别从执行感知的敏感度引导和多样性感知校准入手，提升量化精度，速读中的 RayWrist 也涉及冻结 VLA 的手腕 token 补全。</p>
-<p>普通读者可优先查看这两篇精读论文的摘要与实验表格，了解量化如何在保持精度的同时节省算力，再判断是否关注其开源实现或复现。</p>
+<p>今日精选 21 篇，其中精读 9 篇、速读 12 篇，重点集中在人形机器人的移动操作与语言控制这两个方向。最值得关注的是《$Σ_0$》用人类交互与运动数据驱动人形机器人移动操作（9.0/10），以及《Lumo-2-PT》用后训练实现细粒度语言控制（9.0/10）；速读中还有 VLA 长程记忆与策略权重编辑等新思路。建议普通读者先读这两篇精读，再速览 RoboMemo 与策略权重编辑，了解机器人的记忆与可调性进展。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -80,12 +78,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">17 篇</strong>
+    <strong class="dpr-home-dashboard-count">9 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="EASE: Guiding Vision-Language-Action Model Quantization with Execution-Aware Sensitivity">EASE: Guiding Vision-Language-Action Model Quantization with Execution-Aware Sensitivity</span></li><li><span class="dpr-home-dashboard-paper-title" title="VLE-Quant: Accurate Quantization of Vision-Language Encoders via Diversity-Aware Calibration and Representation Preservation">VLE-Quant: Accurate Quantization of Vision-Language Encoders via Diversity-Aware Calibration and Representation Preservation</span></li><li><span class="dpr-home-dashboard-paper-title" title="ReCast: Error-Compensating Weight Shaping for Ultra-Low-Bit Quantization">ReCast: Error-Compensating Weight Shaping for Ultra-Low-Bit Quantization</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="$Σ_0$: From Human Interaction and Motion to Humanoid Loco-Manipulation">$Σ_0$: From Human Interaction and Motion to Humanoid Loco-Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="Lumo-2-PT: Post-Training Lumo-2 for Fine-Grained Language Control">Lumo-2-PT: Post-Training Lumo-2 for Fine-Grained Language Control</span></li><li><span class="dpr-home-dashboard-paper-title" title="STAR: Stratified Invariance and Action Refinement Empower Tiny Policies to Rival Billion-Parameter VLAs">STAR: Stratified Invariance and Action Refinement Empower Tiny Policies to Rival Billion-Parameter VLAs</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>9</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>8</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>7</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>2</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -96,7 +94,7 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="SLA-TriMix: A RoboSynChallenge Technical Report">SLA-TriMix: A RoboSynChallenge Technical Report</span></li><li><span class="dpr-home-dashboard-paper-title" title="RayWrist: Geometry-Guided Wrist-Token Completion for Frozen Vision-Language-Action Models">RayWrist: Geometry-Guided Wrist-Token Completion for Frozen Vision-Language-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="Bind-and-Reconstruct Post-Training for VLA In-Context Learning">Bind-and-Reconstruct Post-Training for VLA In-Context Learning</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="RoboMemo: Semantic-Guided Online Memory for Long-Horizon Vision-Language-Action Policies">RoboMemo: Semantic-Guided Online Memory for Long-Horizon Vision-Language-Action Policies</span></li><li><span class="dpr-home-dashboard-paper-title" title="Physical-Action Distillation: Learning VLA Policies from Heterogeneous Black-Box Teachers">Physical-Action Distillation: Learning VLA Policies from Heterogeneous Black-Box Teachers</span></li><li><span class="dpr-home-dashboard-paper-title" title="Large Language Models Can Edit Robot Policies in Weight Space">Large Language Models Can Edit Robot Policies in Weight Space</span></li></ul>
   </div>
   <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>11</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>1</strong></span></div>
 </section>
