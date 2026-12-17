@@ -1,0 +1,3116 @@
+PAD-WAM: Predict As Needed in World Action Model
+Jun Sun1,*, Hao Guo1,*, Wanjun Cao1, Jiaao Li1, Yunfeng Wu2, Ning Liu3
+Liang Dong4, Liwei Xu5, Juncheng Guo1, Hongyin Zhang6, Shangke Lyu1,†
+1 Nanjing University
+2 University of Hong Kong
+3 University of Western Australia
+4 Carnegie Mellon University
+5 Shanghai Jiao Tong University
+6 Westlake University
+(a) Fixed baselines
+One choice for every action chunk
+(b) Predict As Needed
+Decide before prediction, each chunk
+Always predict
+Predict
+Observe
+Predict future
+Act
+Hallucinated futures can mislead the policy
+Route
+P P P P P P P P
+Every chunk
+High OOD Success
+Low efficiency
+No future generation
+Direct
+Observe
+Skip prediction
+Act
+Route
+D D D D D D D D
+Every chunk
+Low OOD success
+High efficiency
+Must we trade success for efficiency?
+Frozen backbone · trainable Gate + LoRA
+Frame + task
+State / history
+Gate
+Predict
+Predict future
+Direct
+No future input
+Shared action
+expert
+LoRA + mask
+Direct only
+Execute
+P: Predict
+D
+D
+P
+D
+P
+P
+D
+D
+Plus: 58.9% Predict
+D: Direct
+Higher OOD success
+Mitigates hallucination-driven errors
+High Efficiency
+1.35× speedup vs. IDM
+(c) LIBERO-Plus
+40
+60
+80
+300
+400
+500
+600
+700
+SR (%)
+Latency (ms/chunk)
+Fast-WAM 49.1
+Fast-WAM-Joint 62.21
+Fast-WAM-IDM 68.4
+PAD 73.7
+Ablation study
+PAD (full)
+73.66
+Shared 50%
+71.66
+Geom. Gate
+70.5
+Random routing
+69.7
+Direct-only RL
+57.3
+0
+50
+100
+Success rate (%)
+Real-world (2 tasks)
+3 conditions · 90 trials/method
+Fast-WAM
+6.7
+Fast-WAM-IDM
+14.4
+PAD
+46.7
+0
+20
+40
+60
+Success rate (%)
+Figure 1. Predict As Needed (PAD). (a) Fixed policies always or never predict. (b) PAD learns state-dependent routing and direct control.
+(c) LIBERO-Plus success versus separately measured latency (RTX 4090, BF16, no compilation), with routing and training comparisons;
+the 1.35× compares PAD with decode-free IDM. Real-world success averages the two tasks across three visual conditions (Appendix C).
+Scenes and routing strips are schematic.
+Abstract
+In World-Action Models (WAMs), action generation is
+typically coupled with future prediction. However, it remains
+unclear whether every prediction benefits action genera-
+tion. Future generation, especially future video generation,
+is computationally expensive and can introduce mislead-
+ing information into control when prediction accuracy is
+limited. More essentially, if a policy can selectively invoke
+predictions when they are most informative, much like human
+decision-making, it is more likely to capture task-relevant in-
+formation while avoiding unnecessary computation. To this
+end, we introduce Predict As Needed (PAD), which jointly
+learns when to predict and how to act within a shared WAM.
+A lightweight gating module uses current-state features to
+route between a frozen predictive branch and a direct branch
+equipped with trainable visual and action adapters, prior to
+*These authors contributed equally to this work.
+†Corresponding author.
+future or action denoising. The gate and adapters are trained
+from shared returns on mixed-policy trajectories, with on-
+line action distillation from the predictive branch supporting
+direct control. On LIBERO-Plus, PAD achieves 73.7% suc-
+cess versus 68.4% for always-predict Fast-WAM-IDM, only
+invoking prediction on 58.9% of executed action chunks,
+leading to a 1.35× inference speedup over Fast-WAM-IDM.
+Across two long-horizon real-world precise manipulation
+tasks, PAD achieves 46.7% average success including un-
+seen tests, exceeding Fast-WAM-IDM by 32.3 percentage
+points. These results support jointly adapting prediction al-
+location and direct control for efficient, robust manipulation.
+1. Introduction
+World-action models (WAMs) offer a promising approach
+to robotic manipulation by coupling action generation with
+predictive modeling of scene dynamics [2, 15, 32]. Future-
+1
+arXiv:2612.14844v1  [cs.RO]  9 Dec 2026
+
+
+conditioned action generation brings temporal and physical
+structure learned from video into robot control. However,
+explicitly generating future context through iterative video
+denoising adds substantial computation, creating a tension
+between predictive capability and efficient closed-loop exe-
+cution [34].
+Recent WAMs reduce this overhead by retaining video
+modeling during training while enabling action-only infer-
+ence [31, 34], showing that useful world representations can
+support control without explicit future generation at every
+chunk. Yet prediction is not uniformly dispensable: future-
+aware context can improve manipulation under distribution
+shift [36], and removing it throughout an episode may forgo
+useful guidance when the current observation alone is in-
+sufficient for the learned direct policy. Nor is prediction
+uniformly safe: under visual shifts, predicted object configu-
+rations or interaction states may be inaccurate, introducing
+misleading conditions for action generation [31]. Efficient
+control should therefore retain access to prediction while de-
+ciding, per control state, when its benefits justify invocation.
+We therefore ask: when should a WAM predict, and how
+should it act when prediction is skipped?
+Adaptive computation has precedents in WAMs [9, 26,
+27], but these designs schedule computation under reward,
+annotation, or stage signals external to the routing–control
+loop. The closest precedents co-train a scheduler with its
+policy [14, 33], but pair separately trained fast and slow
+controllers or planning-based switching. We focus on the
+coupled allocation problem inside one shared WAM: routing
+decides which states the direct policy must handle, and the
+direct policy’s competence decides whether skipping predic-
+tion pays off, so both must be trained on the trajectories they
+produce together, rather than on task stages or annotations
+fixed in advance.
+We propose Predict As Needed (PAD), which jointly
+learns prediction invocation and direct control within a
+shared WAM (Figure 2). A frozen predictive branch gener-
+ates future video to condition actions; a direct branch gen-
+erates actions from the current observation, instruction, and
+proprioception without future generation, adapted through
+branch-specific LoRA adapters on the video and action DiTs.
+A lightweight Gate reads frozen current-frame features to-
+gether with task and physical-state context and selects the
+route before either future or action denoising, so only the
+selected branch generates the executed action chunk, after
+which control resumes from a new observation.
+Starting from behavior-cloned direct adapters, PAD
+jointly trains the Gate and both adapters with reinforcement
+learning on fresh routed rollouts. Mixed-policy returns guide
+their adaptation, while the frozen predictive policy supplies
+dense action targets at direct-control states alongside sparse
+task rewards. To guide prediction usage, we use trajectory ge-
+ometry as a coarse proxy for varying control demands [1, 23].
+The benefit of prediction also depends on the evolving direct
+policy. We therefore aggregate geometric cues into task-
+specific rate priors rather than use them as routing labels.
+A per-task rate controller adjusts relative branch penalties
+toward these priors, while the Gate learns when to invoke
+prediction from mixed-policy returns. These action targets
+and the rate controller are used only during training.
+We evaluate PAD on LIBERO for in-distribution con-
+trol, LIBERO-Plus for out-of-distribution (OOD) generaliza-
+tion, and two real-world manipulation tasks. PAD achieves
+98.2% success on LIBERO and 73.7% on LIBERO-Plus,
+versus 68.4% for always-predict Fast-WAM-IDM and 49.1%
+for direct Fast-WAM, while invoking prediction on 58.9%
+of executed chunks. In an uncompiled benchmark, it is
+1.35× faster than Fast-WAM-IDM without video decoding.
+Across two real-world tasks and three visual conditions, PAD
+achieves 46.7% success, 32.3 points above Fast-WAM-IDM
+(Section 4.6).
+Our contributions are threefold:
+• We propose PAD, a WAM with selective prediction ca-
+pabilities, where predictive information is generated and
+integrated into action generation only when necessary.
+This flexible framework significantly reduces computa-
+tional overhead during inference and accelerates action
+generation.
+• We incorporate a prediction selection mechanism into the
+training stage via RL. This empowers the model to effec-
+tively identify key anchors for prediction and prioritize
+more informative states during action generation, thereby
+enhancing generalization capability.
+• We evaluate PAD on LIBERO, LIBERO-Plus, and two
+real-world tasks, demonstrating significant performance
+improvements and superior generalization over baselines.
+2. Related Work
+World-action models and the role of future context.
+World-action models couple visual dynamics with robot
+control through joint video–action prediction or future-
+conditioned action generation [2, 15, 32]. Fast-WAM retains
+video co-training while bypassing explicit future prediction
+at inference, whereas GigaWorld-Policy makes action decod-
+ing independent of future-video generation [31, 34]. Faster-
+WAM retains future-aware representations without fully re-
+constructing future video [36]. At the same time, inaccurate
+generated futures can introduce errors into action decod-
+ing [31]. Together, these studies distinguish learning from
+video, using future-aware context, and explicitly generating
+futures. PAD retains predictive and direct branches within a
+shared WAM and learns when to invoke prediction, treating
+its control value as state-dependent.
+Efficient and adaptive WAM inference and controller
+learning.
+Recent systems reduce WAM latency by
+2
+
+
+rescheduling or reusing world-model computation: AHA-
+WAM amortizes video context across chunks, GlanceWAM
+moves sparse lookahead generation off the control path, and
+RIFT constructs future-conditioning caches without iterative
+rollout [5, 28, 35]; other designs use shallow action mod-
+ules or cross-chunk caching [19, 37]. Closer to our setting,
+SANTS learns state-dependent video-denoising schedules
+from demonstration-based action-quality rewards and com-
+putation penalties with the policy frozen [26]; AdaWAM
+uses task-transition and fine-manipulation annotations to
+learn when to activate textual or visual reasoning [27]; Har-
+moWAM uses stage-supervised gating to coordinate ac-
+tion experts that consume world-model latents or predicted
+frames [9]. Outside WAMs, D3P jointly optimizes a denois-
+ing adaptor and a diffusion policy with RL [33], EMS learns
+an RL switcher between separately trained fast and slow
+VLA policies [25], and When to Plan selects planning from
+reactive-policy uncertainty [14]. These systems adapt com-
+putation under reward or annotation signals; PAD instead
+learns both the route and the direct policy from the returns
+of the trajectories they jointly induce, with the predictive
+controller frozen.
+3. Method
+PAD learns when to invoke future prediction and how to
+act without it (Figure 2). At each action-chunk boundary,
+a Gate selects predictive or direct control within a shared
+world-action model (Section 3.1). Demonstration-derived
+task priors regulate aggregate prediction usage (Section 3.2),
+while mixed-policy returns train the Gate and direct-policy
+adapters (Section 3.3).
+3.1. Pre-Prediction Adaptive Control
+Predictive and direct branches.
+PAD builds on Fast-
+WAM-IDM [34], the inverse-dynamics (IDM) variant of
+Fast-WAM: a video diffusion transformer (DiT) first de-
+noises future video, and an action DiT then denoises actions
+while attending to the video DiT’s attention keys and val-
+ues (K/V). We denote its frozen pretrained weights by W0
+(Appendix A.1). Both branches of PAD receive the current
+images, task instruction, and proprioception, denoted by
+ot, where t indexes chunk boundaries; each generates M
+actions at. The predictive branch is W0 unchanged. The
+direct branch follows Fast-WAM’s action-only inference:
+it encodes only the current frame and denoises no future
+video. To adapt it to the missing future context, we add
+low-rank adaptation (LoRA) adapters [11], θ = (θvis, θact),
+to the video and action DiTs. They are initialized by offline
+behavior cloning (BC; Appendix A.3) and are active only in
+the direct branch.
+Routing before prediction.
+Generating a future to decide
+whether prediction is useful would already incur its cost. The
+Gate therefore reads only features of ot and of recent pro-
+prioception that are available before either future or action
+denoising:
+xt =
+(︁
+KVcur
+t
+, ℓt, st, st−H:t−1
+)︁
+.
+(1)
+Here, KVcur
+t
+are the K/V of the current-frame tokens in the
+video DiT under W0, of which the Gate reads layers 14–19;
+ℓt are the instruction’s text embeddings; st is the normalized
+proprioception; and st−H:t−1 are the states at the H = 4
+preceding chunk boundaries. The Gate, with parameters
+ϕ, maps these detached features to a logit Gateϕ(xt) (Ap-
+pendix A.4).
+The Gate samples the route gt ∼µϕ(· | xt), with training-
+time exploration weight εg:
+pt = (1 −εg) σ(Gateϕ(xt)) + εg/2,
+µϕ(gt | xt) = pgt
+t (1 −pt)1−gt,
+gt ∈{0, 1}.
+(2)
+Here, σ is the sigmoid function and pt is the probability of
+selecting prediction; gt = 1 selects the predictive branch
+and gt = 0 the direct branch. Deployment retains stochastic
+routing with εg = 0.
+Action policy.
+The branches differ in the visual K/V that
+the action DiT attends to. The predictive branch generates
+future frames with the frozen video DiT and adds their K/V,
+KVfut
+t , to KVcur
+t
+. The direct branch uses no future K/V and
+recomputes the current-frame K/V with the visual adapter,
+giving KVcur
+t,θvis. Conditioned on the route gt, the action
+policy is
+πθ(at | ot, gt)
+=
+{︄
+EKVfut
+t
+[︁
+ActW0(at | KVcur
+t
+, KVfut
+t )
+]︁
+,
+gt = 1,
+ActW0,θact(at | KVcur
+t,θvis),
+gt = 0.
+(3)
+Here, ActW0 is the distribution of the action sequence de-
+noised by the frozen action DiT under the given K/V, and
+ActW0,θact adds the action adapter; both also condition on
+ℓt and st, omitted for brevity. The expectation is over the
+video-denoising noise, whereas the direct K/V are determin-
+istic given ot. We call the two cases the predictive policy πP
+and the direct policy πD,θ. Both use ODE action denoising
+at deployment (Appendix A.9).
+3.2. Task-Specific Prediction-Rate Regulation
+Estimating state importance from demonstrations.
+States along a manipulation trajectory differ in their im-
+portance to task success. We use offline demonstrations to
+estimate the proportion of important states in each task, and
+use this estimate to guide how much predictive computation
+is allocated during reinforcement learning. The geometry of
+demonstrated motion provides an importance cue.
+For each demonstration d, Automatic Waypoint Extrac-
+tion (AWE) [23] selects a sparse sequence of end-effector
+3
+
+
+(a) Current-step prediction routing
+f
+Video
+a Action
+Noise
+Learning
+Data / feedback
+Shared WAM backbone  ·  frozen W₀
+Shared weights · one mode per chunk
+Predict future → denoise actions
+f₁
+···
+fₕ
+Video DiT
+f₀
+f₁
+fₕ
+a₁
+···
+Action DiT
+a₁
+K/V: current
++ future
+Modified mask · skip prediction
+Single current-frame pass
+f₀
+a₁
+···
+Action DiT
+a₁
+K/V
+current only
+f₁:ₕ
+frozen
+trainable
+Route before prediction
+Current observation ot
+Shared current-state features xₜ
+Current-step Gate φ
+xt
+Sample the current route gt
+σ
+gt = 1
+gt = 0
+Next observation ot+1
+Current Video K/V · raw language
+Physical state + history
+(b) Rate-Regulated Co-Adaptation
+Training only
+Routed training states
+Gate φ
+Updated outcomes
+Mixed-rollout return learning
+Same-state imitation
+Same-state action targets
+Predictive  ·  W₀
+Direct  ·  W₀ + ΔWθ
+Video DiT
+Direct adapters θ
+Predictive teacher
+Frozen · direct states only
+aM
+aM
+aM
+aM
+Action chunk
+Offline task-rate precompute
+Task demos → AWE → DBSCAN
+Chunk coverage → fixed βj
+Mean Gate prob. vs. βj ± δ
+Next-rollout reward price
+LoRA θvis
+LoRA θact
+Figure 2. PAD overview. (a) The Gate routes before future or action denoising; both branches share frozen W0, and only direct control
+uses visual and action LoRA adapters. (b) Mixed-policy returns train Gate and adapters; same-state targets from frozen predictive branch
+supervise direct chunks, and a training-only price adjusts branch costs toward task rates. a1:M: action chunk; ∆Wθ: direct-branch LoRA.
+waypoints under a fixed trajectory-reconstruction tolerance,
+retaining gripper transitions; following Speed Adaptation for
+Imitation Learning (SAIL) [1], we cluster the waypoint posi-
+tions with density-based clustering (DBSCAN) and treat the
+resulting dense groups as a geometric proxy for important
+task segments. We map the clustered non-noise waypoints
+back to the original trajectory: each waypoint marks the
+action that reaches it, and two temporally consecutive non-
+noise waypoints also mark every action between them. The
+union of the marked actions forms the important segments
+Gd. Appendix A.5 gives the detailed settings.
+To convert these segments into a prediction-rate target,
+we partition demonstration d into Nd nonempty execution
+chunks of at most E actions, matching the interval between
+routing decisions. Let Id,n denote the time interval of chunk
+n. We compute its covered fraction qd,n and average these
+fractions over all demonstrations Tj of task j:
+qd,n = |Id,n ∩Gd|
+|Id,n|
+,
+βj =
+∑︁
+d∈Tj
+∑︁Nd
+n=1 qd,n
+∑︁
+d∈Tj Nd
+.
+(4)
+Here, | · | measures duration, so a shorter final chunk uses
+its actual duration and still contributes one routing decision.
+We use βj as the task target rate, fixed throughout training.
+It expresses a prior on how often task j should predict: tasks
+with a larger share of geometrically intricate motion are
+assumed to benefit from more prediction. We do not assume
+that prediction helps on the marked chunks themselves: the
+segments provide no labels for individual Gate decisions, and
+the Gate learns where to predict from mixed-policy returns.
+Regulating prediction usage through rewards.
+We steer
+each task toward βj through the reward. Rollout k, the k-
+th round of data collection, uses a fixed signed price cj,k
+per task, starting at zero. It is charged to predictive chunks
+when positive and to direct chunks when negative, giving the
+branch cost Cj,k and training reward ˜︁rt:
+Cj,k(gt) = gt max(cj,k, 0) + (1 −gt) max(−cj,k, 0),
+˜︁rt = renv
+t
+−Cj(t),k(gt).
+(5)
+Here, j(t) is the task of chunk t, and renv
+t
+∈{0, 1} is the
+sparse success reward: it is 1 only for the chunk in which
+the task is first completed, so prices are in units of one task
+success. After the rollout, each price is updated from the
+task’s behavior rate ρj,k, the mean of pt over the task’s
+chunks in rollout k:
+ej,k = ρj,k −clip(ρj,k, βj −δ, βj + δ),
+∆j,k = clip
+(︁
+ηcej,k −1[ej,kcj,k < 0] cj,k, ±∆c
+)︁
+,
+cj,k+1 = clip
+(︁
+cj,k + ∆j,k, ±cmax
+)︁
+.
+(6)
+Here, δ is the target-band half-width, ηc the update step size,
+and ∆c and cmax the update and price limits. The indicator
+term counteracts an existing price whose sign opposes the
+current error (Appendix A.6).
+3.3. Gate and Action Policy Learning
+Rollouts and returns.
+PAD is trained by on-policy inter-
+action: each iteration collects one fresh mixed-policy rollout
+4
+
+
+and then makes one update pass over its chunks (rollout
+configuration in Appendix A.2). At each chunk, the Gate
+samples gt (Eq. (2)), the selected branch samples at (Eq. (3)),
+and the environment executes up to E actions and returns ˜︁rt
+(Eq. (5)). At the prices of rollout k, Gate and direct policy
+are trained to maximize the expected discounted return
+Gt =
+T −1
+∑︂
+t′=t
+γ t′−t ˜︁rt′,
+(7)
+where T is the number of chunks in the episode and γ is the
+per-chunk discount factor.
+Credit assignment on mixed trajectories.
+We train the
+Gate and the direct policy with shared advantages from
+fresh trajectories collected by the mixed policy (µϕ, πθ).
+A training-only critic Vψ(ot), a value head with parameters
+ψ on a frozen π0.5 image–language encoder [12], estimates
+E[Gt] under this mixed policy. Using ˜︁rt and Vψ, we compute
+chunk-level generalized advantage estimates (GAE) [22]
+for each sampled route–action pair. GAE continues across
+branch switches, so a direct action can receive credit for en-
+abling later success under predictive control. We normalize
+these estimates jointly over chunks from both branches to ob-
+tain ˆ︁At. The predictive policy remains frozen. Appendix A.7
+specifies value estimation, episode-boundary handling, and
+bootstrapping.
+Gate and direct-policy optimization.
+We use separate
+clipped proximal policy optimization (PPO) losses [21],
+LG(ϕ) and LD(θ), with the shared advantages ˆ︁At. The
+Gate is updated from sampled routing decisions in both
+predictive and direct chunks, indexed by D. The direct
+policy is updated only from direct chunks, indexed by
+DD = {t ∈D : gt = 0}. Gate PPO uses the sampled
+route probabilities. Direct PPO follows the Flow-SDE for-
+mulation of Chen et al. [7], with single-step stochasticity as
+in VAMPO [10]: during training, one ODE denoising step
+of each direct chunk is replaced by a Gaussian step, whose
+likelihood defines the policy ratio. The ratios are clipped
+independently; Appendix A.7 gives their definitions and the
+PPO losses.
+Online distillation from the predictive policy.
+For each
+direct chunk t ∈DD, the frozen predictive policy generates
+a full M-action target from the same ot. An action flow-
+matching loss Ldist(θ) [16] trains both direct adapters on
+these unexecuted targets (Appendix A.8). Unlike the offline
+BC initialization, these targets come from the predictive
+policy at states visited online.
+Policy objectives and training procedure.
+The Gate and
+the direct policy minimize, respectively,
+Lgate(ϕ) = LG(ϕ)
+−λHEt∈DH(σ(Gateϕ(xt))) ,
+(8)
+Laction(θ) = LD(θ) + λdistLdist(θ).
+(9)
+Here, H is Bernoulli entropy before exploration mixing.
+The coefficients λH and λdist weight entropy and online
+distillation, respectively. The critic minimizes LV (ψ), a
+clipped Huber regression onto GAE return targets from both
+branches. Training starts with critic-only warm-up under
+random routing and zero prices; each iteration then collects
+a rollout at the current prices, forms rewards and advantages,
+updates the prices for the next rollout (Eq. (6)), and updates
+ϕ, θ, and ψ (Algorithm 1). The shared backbone remains
+frozen; the distillation targets, the critic, and the rate con-
+troller are used only during training. Appendix A.2 and A.6
+give the settings.
+4. Experiments
+4.1. Experimental Setup
+Benchmarks.
+We evaluate PAD on LIBERO [17] and the
+full LIBERO-Plus benchmark [8], training one policy per
+LIBERO suite and evaluating the same trained policy on both
+benchmarks. LIBERO-Plus tests robustness through visual,
+language, and physical perturbations, including changes in
+camera viewpoint, lighting, instructions, and object layout.
+Implementation details.
+PAD builds on the frozen Fast-
+WAM-IDM checkpoint W0. Our main baselines are Fast-
+WAM, which never predicts (direct), and Fast-WAM-IDM,
+which always predicts (IDM for short), alongside published
+VLA and WAM methods. We report prediction usage as the
+executed prediction rate: the fraction of executed chunks
+routed to the predictive branch. Detailed training and evalua-
+tion settings are in Appendix A, shared hyperparameters in
+Table 4, and result sources in Appendix A.2.
+Behavioral analysis.
+We record separate diagnostic roll-
+outs for the 1,048 LIBERO-Plus cases in which PAD suc-
+ceeded and IDM failed in Table 1, logging dual-camera
+observations, decoded future predictions, end-effector poses,
+and routing decisions for all three methods (Appendix B.1).
+The behavioral and routing analyses characterize this se-
+lected subset rather than the full benchmark distribution;
+aggregate success rates and episode lengths use the full
+10,030-episode evaluations.
+4.2. Performance
+In-distribution performance on LIBERO.
+As shown in
+Table 2, PAD achieves an overall success rate of 98.2%
+across the four LIBERO suites. Compared with direct Fast-
+WAM and always-predict Fast-WAM-IDM, our method im-
+proves the reported average success rate by 0.6 and 0.2 per-
+centage points, respectively. PAD attains the highest re-
+ported average among the listed methods, maintaining high
+in-distribution success with selective prediction.
+5
+
+
+Table 1. LIBERO-Plus success rates (%) across seven distribution shifts. P.T. denotes embodied pretraining of the deployed policy. Red
+parentheses give PAD’s gains over Fast-WAM-IDM in percentage points. Bold/underline mark the highest/second-highest averages.
+Method
+P.T. Camera
+Robot
+Lang.
+Light
+Backg.
+Noise
+Layout
+Avg.
+UniVLA [4]
+✓
+1.8
+46.2
+69.6
+69.0
+81.0
+21.2
+31.9
+42.9
+OpenVLA-OFT [13]
+✓
+56.4
+31.9
+79.5
+88.7
+93.3
+75.8
+74.2
+69.6
+π0 [3]
+✓
+13.8
+6.0
+58.8
+85.0
+81.4
+79.0
+68.9
+53.6
+π0-Fast [20]
+✓
+65.1
+21.6
+61.0
+73.2
+73.2
+74.4
+68.8
+61.6
+WorldVLA [6]
+×
+0.1
+27.9
+41.6
+43.7
+17.1
+10.9
+38.0
+25.0
+Faster-WAM [36]
+×
+53.8
+71.6
+94.7
+96.3
+61.3
+63.6
+79.1
+73.6
+ST-WAM [29]
+×
+55.4
+60.1
+79.3
+93.0
+74.2
+79.5
+74.3
+72.8
+Robust-WAM† [30]
+×
+28.7
+43.4
+73.6
+90.2
+62.6
+56.8
+67.8
+58.9
+Fast-WAM [34]
+×
+18.8
+45.7
+70.1
+83.2
+45.7
+29.8
+62.7
+49.1
+Fast-WAM-IDM
+×
+39.9
+73.5
+91.1
+87.7
+57.2
+53.7
+79.3
+68.4
+PAD (Ours)
+×
+46.1 (+6.2) 80.3 (+6.8) 93.4 (+2.3) 93.8 (+6.1) 64.4 (+7.2) 59.9 (+6.2) 81.8 (+2.6) 73.7 (+5.2)
+†Robust-WAM uses the Fast-WAM backbone.
+Table 2.
+LIBERO success rates (%) across four task
+suites. P.T. denotes embodied pretraining of the deployed pol-
+icy; bold/underline mark the highest/second-highest averages.
+Method
+P.T.
+Spa.
+Obj.
+Goa.
+Lon.
+Avg.
+WorldVLA [6]
+×
+87.6
+96.2
+83.4
+60.0
+81.8
+π0.5 [12]
+✓
+98.8
+98.2
+98.0
+92.4
+96.9
+Motus [2]
+✓
+96.8
+99.8
+96.6
+97.6
+97.7
+OA-WAM [18]
+✓
+98.9
+99.0
+97.4
+95.9
+97.8
+Robust-WAM† [30]
+×
+–
+–
+–
+–
+97.9
+OneWM [24]
+×
+96.6
+98.6
+96.8
+87.8
+95.0
+Fast-WAM [34]
+×
+98.2
+100.0
+97.0
+95.2
+97.6
+Fast-WAM-IDM [34] ×
+98.8
+97.8
+97.8
+97.6
+98.0
+PAD (Ours)
+×
+99.0
+99.0
+99.2
+95.6
+98.2
+†Fast-WAM backbone; – indicates unreported results.
+Performance on LIBERO-Plus.
+As shown in Table 1,
+PAD achieves 73.7% success on LIBERO-Plus, exceeding
+direct Fast-WAM and always-predict Fast-WAM-IDM by
+24.6 and 5.2 percentage points, respectively. PAD has higher
+success than IDM across all four suites and all seven per-
+turbation categories. In particular, PAD improves success
+under background, lighting, and camera changes by 7.2,
+6.1, and 6.2 points, respectively. These results show the
+performance of selective prediction under the visual shifts
+discussed in Section 1, with the training and evaluation set-
+tings in Appendix A.2. PAD also surpasses the reported
+overall success of ST-WAM (72.8%) [29] and Fast-WAM-
+based Robust-WAM (58.9%) [30], which use DINOv3 for
+semantic modeling and training-time representation align-
+ment, respectively. PAD’s actor uses the WAM’s existing
+representations to learn prediction invocation and direct con-
+trol, without an additional encoder for semantic alignment
+at inference.
+4.3. Efficiency
+Inference latency.
+PAD lowers inference cost by deciding
+whether to predict before future denoising; the Gate learns
+0
+100
+200
+300
+400
+Control steps
+IDM
+PAD
+Fast-WAM
+Same prefix
+357
+36
+202
+13
+375
+0
+Steps
+Pred.
+Prediction
+Direct
+Figure 3. Successful drawer placement. Dashed box: first 100
+actions shared by IDM and PAD. Pred.: predictive calls.
+this choice from task returns and prediction costs through
+RL, so direct chunks skip future generation while predic-
+tive chunks retain future-conditioned action inference. On
+matched observations (Table 5; Appendix A.2), timed on
+one RTX 4090 with BF16 and no compilation, PAD’s mean
+observation-to-action latency is 480.71 ms per chunk versus
+646.76 ms for always-predict Fast-WAM-IDM without video
+decoding—a 1.35× speedup. On the same observations,
+PAD is also 11.5% faster than Fast-WAM-Joint (543.13 ms)
+while achieving higher LIBERO-Plus success (73.7% vs
+62.2%), and compared with direct Fast-WAM (320.44 ms)
+it incurs 50.0% higher latency for 24.6 points of success.
+Appendix A.2 details timing protocol and both IDM paths.
+Completion length.
+Across all 10,030 LIBERO-Plus
+episodes, including successes and failures, PAD uses 2.99%
+fewer control steps than IDM, and direct Fast-WAM uses
+28.39% more steps than PAD. Control-step accounting is
+separate from per-chunk latency.
+Figure 3 gives the step-level view: after an identical 100-
+action predictive prefix, PAD uses direct control for grasping
+and local adjustment, then resumes prediction for transport,
+finishing in 202 steps with 13 predictive calls versus 357
+steps and 36 calls for IDM; IDM remains near the grasping
+region for longer. Figure 7 in Appendix B.2 shows the
+corresponding end-effector trajectories and executed route
+intervals.
+6
+
+
+(a) Spatial16: IDM predicts a grasp
+(b) Spatial303: IDM changes identity
+Input 230
+Wrist camera
+Prediction 238
+Predicted grasp
+Actual 238
+Bowl on table
+Later 350
+Arm moves away
+Input 240
+White ramekin
+Prediction 244
+Dark bowl
+Actual 244
+White ramekin
+(c) Spatial16: PAD aligns, grasps, lifts, and places
+Prediction 190–199
+199: aligned
+Direct 200–219
+219: gripper closed
+Prediction 220–229
+229: target lifted
+Direct 230–256
+257: success
+Figure 4. Prediction errors and mixed execution. (a) Under a background shift, IDM predicts a grasp that has not occurred. (b) Following
+a wrong grasp under a robot-initial-state shift, IDM depicts the held distractor as the target bowl. (c) PAD completes (a) through predictive
+alignment, direct grasping, predictive lifting, and direct placement. In (c), image pairs show fixed/wrist views; upper/lower labels give
+branch intervals/observation steps. Full views and reconstructions appear in Figure 11.
+4.4. Qualitative Analysis under Distribution Shift
+Figure 4 presents two prediction discrepancies from the
+logged LIBERO-Plus diagnostic trajectories (Appendix B.1)
+and the corresponding PAD behavior.
+Hallucinated grasp under visual shift.
+With a changed
+background texture, IDM’s wrist-camera prediction depicts
+the target bowl already held by the gripper, although the
+actual observation shows it still on the table (Figure 4(a));
+execution proceeds as if the grasp had succeeded, the arm
+moves away, and the task fails. PAD instead aligns through
+prediction, switches to direct control for the grasp, and com-
+pletes lifting and placement through predictive and direct
+control, respectively (Figure 4(c)).
+Hallucinated object identity.
+After an initial wrong grasp,
+IDM predicts a future in which the held distractor resem-
+bles the target bowl (Figure 4(b)); execution commits to the
+wrong object and places it incorrectly. PAD’s mixed policy
+instead grasps the instructed bowl and places it correctly.
+Direct Fast-WAM also fails both cases, showing that re-
+moving prediction throughout execution is insufficient here.
+Step-level traces are in Appendix B.4.
+4.5. Ablation Study
+Table 3 compares training configurations and fixed-policy
+routing controls on LIBERO-Plus, reporting success, predic-
+tion usage, and success-rate differences relative to PAD.
+Direct-only reinforcement learning.
+This baseline starts
+from the same BC initialization and trains both direct LoRA
+adapters with PPO. PAD’s 16.4-point advantage supports
+learning direct control within mixed execution, where pre-
+dictive guidance and distillation targets complement direct-
+policy adaptation.
+Table 3. Training and routing comparisons on LIBERO-Plus.
+SR and Pred. denote success and executed prediction rates (%).
+∆SR = SRvariant −SRPAD, in percentage points. Shared-target
+policies come from earlier runs (Appendix B.3).
+Variant
+SR↑∆SR Pred.↓
+PAD (full)
+73.7
+–
+58.9
+Training configurations
+Shared 50% target
+71.7
+-2.0
+54.0
+Direct-only RL
+57.3 -16.4
+0.0
+Routing with fixed PAD action policies
+Geometry-supervised Gate
+70.5
+-3.2
+75.3
+Matched random routing
+69.7
+-4.0
+60.1
+Shared and task-specific rate targets.
+Our earlier mixed
+policies use a shared 50% prediction-rate target within each
+suite, retaining learned routing, direct-policy adaptation, and
+online distillation. PAD improves success across all four
+suites, by 2.0 points overall. Prediction usage changes dif-
+ferently across suites: on Goal, success rises by 2.1 points
+while prediction usage falls by 8.6 points (Table 6).
+State-dependent routing.
+Both routing controls hold
+PAD’s trained predictive and direct policies fixed. Following
+AdaWAM’s annotation-supervised routing approach [27],
+the geometry-supervised control trains the same Gate archi-
+tecture with binary cross-entropy to predict whether a demon-
+stration chunk starts inside a geometric segment; matched
+random routing samples independent Bernoulli decisions at
+PAD’s empirical per-task executed prediction rates from the
+same evaluation (Appendix B.3). PAD achieves higher suc-
+cess than both controls while reducing prediction usage by
+16.4 and 1.2 points, respectively. At these fixed action-policy
+weights, the RL-trained Gate allocates prediction more effec-
+tively, because returns tie routing to downstream execution,
+7
+
+
+(a) Sequential tube insertion
+Original
+Success
+20%
+33.33%
+73.33%
+Background
+Success
+0%
+0%
+33.33%
+Lighting
+Success
+0%
+0%
+26.67%
+(b) Unlock, open, load, and close the drawer.
+Original
+Success
+20%
+33.33%
+60%
+Background
+Success
+0%
+13.33%
+53.33%
+Lighting
+Success
+0%
+6.67%
+33.33%
+Success rate (%)
+Fast-WAM
+Fast-WAM-IDM
+PAD
+Figure 5. Real-world tasks and success. (a) Tube insertion (success: ≥2 tubes); (b) drawer manipulation (success: all four stages). Each
+method has 15 trials per condition. Appendix C gives the experimental protocol and partial-completion scores.
+whereas geometric labels describe demonstration salience
+and random routing ignores the current state.
+4.6. Real-World Experiments
+Experimental settings.
+Experiments use a Franka arm
+with wrist and third-person RealSense cameras (Figure 6).
+Task 1 requires inserting 50 mL tubes into a rack randomly
+located at 3 different positions with only 0.5–1.0 mm position
+error tolerance. Task 2 asks the robot to rotate a locking
+knob by 90◦first and then open drawer, place tube inside,
+and close it sequentially. Task 1 insertion success requires at
+least two consecutive completed insertions and task 2 drawer
+success requires all four stages.
+All methods use the same task-specific demonstrations
+for behavior cloning: 300 for insertion and 100 for drawer
+manipulation. PAD additionally receives 60 PPO training
+epoches per task. Each policy call executes 32 actions at
+10 Hz. We evaluate the original setting, colored-tabletop
+background changes, and RGB lighting changes with the
+room lights off. The visual changes occur only at test time,
+with each task’s PAD checkpoint fixed across conditions.
+Each method has five trials at each of three positions per
+task and condition. Operators terminate unrecoverable or
+persistently stuck episodes. Details are in Appendix C.
+Sequential tube insertion.
+In the original setting, PAD
+inserts at least two tubes in 11/15 trials (73.3%), versus 5/15
+for IDM (33.3%) and 3/15 for Fast-WAM (20.0%). With
+the background change, PAD inserts the first tube in 14/15
+trials and the second in 5/15 (33.3%). Under altered lighting,
+these counts are 10/15 and 4/15 (26.7%). IDM inserts the
+first tube in 9/15 and 6/15 trials, respectively, and never
+inserts the second. Fast-WAM inserts no tubes in either
+setting. PAD’s largest drops occur at the second insertion
+(40.0 and 46.7 percentage points, respectively). It completes
+all three insertions in 5/15 original, 0/15 background, and
+2/15 lighting trials (Table 10).
+RealSense D435i camera
+wrist camera
+Franka Research 3
+Robotic Platform
+Tubes and Rack
+Unlocking
+30 mm
+30.5 mm
+Figure 6. Real-world platform and tasks setup.
+Drawer manipulation.
+In the original setting, PAD com-
+pletes the drawer sequence in 60.0% of trials, versus 33.3%
+for IDM and 20.0% for Fast-WAM. PAD unlocks the drawer
+in 15/15 trials under both visual changes, up from 14/15.
+With the background change, PAD also opens the drawer
+in all 15 trials and completes the sequence in 8/15 (53.3%),
+40.0 percentage points above IDM’s 13.3%. Under altered
+lighting, PAD’s placement rate falls by 6.7 percentage points
+from the original setting, while its closure rate falls by 26.7
+points to 33.3% (Table 11). IDM completes the sequence in
+6.7% of trials under altered lighting, and Fast-WAM never
+completes it under either change.
+5. Conclusion
+Our findings show that more future prediction does not nec-
+essarily yield better robotic control: jointly adapting when
+to invoke prediction and how to act without it improves both
+efficiency and out-of-distribution robustness, with allocation
+depending on the current state and the evolving direct-control
+capability. Extending PAD to additional embodiments and
+broader manipulation domains is a natural next step.
+8
+
+
+LLM Usage Statement
+We used ChatGPT (OpenAI) to polish the manuscript text
+and assist with writing code.
+The authors take full re-
+sponsibility for the final manuscript, code, and reported
+results.
+References
+[1] Nadun Ranawaka Arachchige, Zhenyang Chen, Wonsuhk
+Jung, Woo Chul Shin, Rohan Bansal, Pierre Barroso, Yu Hang
+He, Yingyang Celine Lin, Benjamin Joffe, Shreyas Kousik,
+and Danfei Xu. Sail: Faster-than-demonstration execution of
+imitation learning policies, 2025. 2, 4, 13
+[2] Hongzhe Bi, Hengkai Tan, Shenghao Xie, Zeyuan Wang,
+Shuhe Huang, Haitian Liu, Ruowen Zhao, Yao Feng, Chen-
+dong Xiang, Yinze Rong, Hongyan Zhao, Hanyu Liu,
+Zhizhong Su, Lei Ma, Hang Su, and Jun Zhu. Motus: A
+unified latent action world model, 2025. 1, 2, 6
+[3] Kevin Black, Noah Brown, Danny Driess, Adnan Esmail,
+Michael Equi, Chelsea Finn, Niccolo Fusai, Lachy Groom,
+Karol Hausman, Brian Ichter, Szymon Jakubczak, Tim
+Jones, Liyiming Ke, Sergey Levine, Adrian Li-Bell, Mo-
+hith Mothukuri, Suraj Nair, Karl Pertsch, Lucy Xiaoyang Shi,
+James Tanner, Quan Vuong, Anna Walling, Haohuan Wang,
+and Ury Zhilinsky. π0: A vision-language-action flow model
+for general robot control, 2026. 6
+[4] Qingwen Bu, Yanting Yang, Jisong Cai, Shenyuan Gao,
+Guanghui Ren, Maoqing Yao, Ping Luo, and Hongyang Li.
+Univla: Learning to act anywhere with task-centric latent
+actions, 2025. 6
+[5] Jisong Cai, Long Ling, Shiwei Chu, Zhongshan Liu, Jiayue
+Kang, Zhixuan Liang, Wenjie Xu, Yinan Mao, Weinan Zhang,
+Xiaokang Yang, Ru Ying, Ran Zheng, and Yao Mu. Aha-
+wam:asynchronous horizon-adaptive world-action modeling
+with observation-guided context routing, 2026. 3
+[6] Jun Cen, Chaohui Yu, Hangjie Yuan, Yuming Jiang, Siteng
+Huang, Jiayan Guo, Xin Li, Yibing Song, Hao Luo, Fan Wang,
+Deli Zhao, and Hao Chen. Worldvla: Towards autoregressive
+action world model, 2025. 6
+[7] Kang Chen, Zhihao Liu, Tonghe Zhang, Zhen Guo, Si Xu,
+Hao Lin, Hongzhi Zang, Xiang Li, Quanlu Zhang, Zhaofei
+Yu, Guoliang Fan, Tiejun Huang, Yu Wang, and Chao Yu. πRL:
+Online rl fine-tuning for flow-based vision-language-action
+models, 2026. 5, 14
+[8] Senyu Fei, Siyin Wang, Junhao Shi, Zihao Dai, Jikun Cai,
+Pengfang Qian, Li Ji, Xinzhe He, Shiduo Zhang, Zhaoye Fei,
+Jinlan Fu, Jingjing Gong, and Xipeng Qiu. Libero-plus: In-
+depth robustness analysis of vision-language-action models,
+2025. 5
+[9] Qiuxuan Feng, Jiale Yu, Jiaming Liu, Yueru Jia, Zhuangzhe
+Wu, Hao Chen, Zezhong Qian, Shuo Gu, Peng Jia, Siwei
+Ma, and Shanghang Zhang. Harmowam: Harmonizing gener-
+alizable and precise manipulation via adaptive world action
+models, 2026. 2, 3
+[10] Zirui Ge, Pengxiang Ding, Baohua Yin, Qishen Wang, Zhiy-
+ong Xie, Yemin Wang, Jinbo Wang, Hengtao Li, Runze
+Suo, Wenxuan Song, Han Zhao, Shangke Lyu, Zhaoxin Fan,
+Haoang Li, Ran Cheng, Cheng Chi, Huibin Ge, Yaozhi Luo,
+and Donglin Wang. Vampo: Policy optimization for improv-
+ing visual dynamics in video action models, 2026. 5
+[11] Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-
+Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu Chen.
+Lora: Low-rank adaptation of large language models, 2021. 3
+[12] Physical Intelligence, Kevin Black, Noah Brown, James
+Darpinian, Karan Dhabalia, Danny Driess, Adnan Esmail,
+Michael Equi, Chelsea Finn, Niccolo Fusai, Manuel Y. Gal-
+liker, Dibya Ghosh, Lachy Groom, Karol Hausman, Brian
+Ichter, Szymon Jakubczak, Tim Jones, Liyiming Ke, Devin
+LeBlanc, Sergey Levine, Adrian Li-Bell, Mohith Mothukuri,
+Suraj Nair, Karl Pertsch, Allen Z. Ren, Lucy Xiaoyang Shi,
+Laura Smith, Jost Tobias Springenberg, Kyle Stachowicz,
+James Tanner, Quan Vuong, Homer Walke, Anna Walling,
+Haohuan Wang, Lili Yu, and Ury Zhilinsky. π0.5: a vision-
+language-action model with open-world generalization, 2025.
+5, 6, 13
+[13] Moo Jin Kim, Chelsea Finn, and Percy Liang. Fine-tuning
+vision-language-action models: Optimizing speed and suc-
+cess, 2025. 6
+[14] Adam Labiosa and Josiah P. Hanna. When to plan: Learning
+to select between reactive control and deliberative planning,
+2026. 2, 3
+[15] Lin Li, Qihang Zhang, Yiming Luo, Shuai Yang, Ruilin Wang,
+Fei Han, Mingrui Yu, Zelin Gao, Nan Xue, Xing Zhu, Yujun
+Shen, and Yinghao Xu. Causal world modeling for robot
+control, 2026. 1, 2
+[16] Yaron Lipman, Ricky T. Q. Chen, Heli Ben-Hamu, Maxi-
+milian Nickel, and Matt Le. Flow matching for generative
+modeling, 2023. 5
+[17] Bo Liu, Yifeng Zhu, Chongkai Gao, Yihao Feng, Qiang Liu,
+Yuke Zhu, and Peter Stone. Libero: Benchmarking knowledge
+transfer for lifelong robot learning, 2023. 5
+[18] Yushan Liu, Peibo Sun, Shoujie Li, Yifan Xie, Lingfeng
+Zhang, Xintao Chao, Shiyuan Dong, Fang Chen, Xiao-Ping
+Zhang, and Wenbo Ding. Oa-wam: Object-addressable world
+action model for robust robot manipulation, 2026. 6
+[19] Liheng Ma, Rui Heng Yang, Amin Abyaneh, George Z. Xue,
+Behnam Rahmati, Mateo Clemente, Ziwen Hu, Anlin Chen,
+Tongtong Cao, Zhanguang Zhang, and Yingxue Zhang. Faster-
+wam: Do world action models need deep action modules?,
+2026. 3
+[20] Karl Pertsch, Kyle Stachowicz, Brian Ichter, Danny Driess,
+Suraj Nair, Quan Vuong, Oier Mees, Chelsea Finn, and
+Sergey Levine. Fast: Efficient action tokenization for vision-
+language-action models, 2025. 6
+[21] John Schulman, Filip Wolski, Prafulla Dhariwal, Alec Rad-
+ford, and Oleg Klimov. Proximal policy optimization algo-
+rithms, 2017. 5
+[22] John Schulman, Philipp Moritz, Sergey Levine, Michael Jor-
+dan, and Pieter Abbeel. High-dimensional continuous control
+using generalized advantage estimation, 2018. 5
+[23] Lucy Xiaoyang Shi, Archit Sharma, Tony Z. Zhao, and
+Chelsea Finn. Waypoint-based imitation learning for robotic
+manipulation, 2023. 2, 3, 12
+[24] Yue Su, Bokai Lin, Xinkai Wang, Chubin Zhang, Xiangnan
+Wu, Kuan Zhang, Weiyang Jin, Jiwen Yu, Yiming Li, Cewu
+9
+
+
+Lu, Lixin Yang, and Xihui Liu. Can world and action mod-
+eling benefit each other under unified causal training?, 2026.
+6
+[25] Yuewei Sun, Lang Qin, Zechuan Tian, Jingwen Li, Guiqin
+Wang, Shengzeng Huo, Wenxin Ren, Tao Fang, Xiaochen
+Zhang, Guanqing Deng, Xiang Wang, Xiaowen Dong, Qing-
+hai Guo, and Yuxin Ma. Fast and accurate: An adaptive
+vla inference framework through environment-aware model
+selection, 2026. 3
+[26] Yirui Sun, Guangyu Zhuge, Keliang Liu, Jie Gu, Shiqin Dai,
+Xinyu Bing, Zhongxue Gan, and Chunxu Tian. Sants: A
+state-adaptive scheduler for world action models, 2026. 2, 3
+[27] Yinzhou Tang, Jingbo Xu, Yu Shang, Zihao Song, Chen Gao,
+Wei Wu, and Yong Li. Dreaming when necessary: Advancing
+world action models with adaptive multi-modal reasoning,
+2026. 2, 3, 7, 19
+[28] Linhan Wang, Zijian An, Mingyuan Zhang, Chen Dai, Yi Xu,
+Can Cui, Jiayan Wang, Zichong Yang, Yinlin Chen, Lifeng
+Zhou, and Chang-Tien Lu. Glancewam: Sparse test-time
+imagination for world-action models, 2026. 3
+[29] Mingxin Wang, Bin Hu, Bin Qian, Kaitao Jiang, Haoning Wu,
+Feng Yan, Bowen Jing, Ruiyang Hao, Enyi Wang, Kangning
+Niu, Yandan Yang, Mu Xu, Yan Wang, Houde Liu, and Tian-
+lun Li. St-wam: Semantic-temporal world action model for
+robust manipulation under visual distribution shifts, 2026. 6,
+11
+[30] Haodong Yan, Junfeng Li, Junjie He, Zhide Zhong, Ming-
+Ming Yu, Wenxuan Song, Jiaguan Zhu, Yangyang Zheng,
+Yuqiao Du, Jiadi You, Yingjie Cai, Xu Yan, Guanyi Zhao,
+Bingbing Liu, and Haoang Li. Robust-wam: Bridging gen-
+erative pretraining and semantic foresight in world-action
+models, 2026. 6, 11
+[31] Angen Ye, Boyuan Wang, Chaojun Ni, Guan Huang, Gu-
+osheng Zhao, Hao Li, Hengtao Li, Jie Li, Jindi Lv, Jingyu
+Liu, Min Cao, Peng Li, Qiuping Deng, Wenjun Mei, Xiaofeng
+Wang, Xinze Chen, Xinyu Zhou, Yang Wang, Yifan Chang,
+Yifan Li, Yukun Zhou, Yun Ye, Zhichao Liu, and Zheng Zhu.
+Gigaworld-policy: An efficient action-centered world–action
+model, 2026. 2
+[32] Seonghyeon Ye, Yunhao Ge, Kaiyuan Zheng, Shenyuan Gao,
+Sihyun Yu, George Kurian, Suneel Indupuru, You Liang Tan,
+Chuning Zhu, Jiannan Xiang, Ayaan Malik, Kyungmin Lee,
+William Liang, Nadun Ranawaka, Jiasheng Gu, Yinzhen Xu,
+Guanzhi Wang, Fengyuan Hu, Avnish Narayan, Johan Bjorck,
+Jing Wang, Gwanghyun Kim, Dantong Niu, Ruijie Zheng,
+Yuqi Xie, Jimmy Wu, Qi Wang, Ryan Julian, Danfei Xu,
+Yilun Du, Yevgen Chebotar, Scott Reed, Jan Kautz, Yuke
+Zhu, Linxi "Jim" Fan, and Joel Jang. World action models
+are zero-shot policies, 2026. 1, 2
+[33] Shu-Ang Yu, Feng Gao, Yi Wu, Chao Yu, and Yu Wang.
+D3p: Dynamic denoising diffusion policy via reinforcement
+learning, 2025. 2, 3
+[34] Tianyuan Yuan, Zibin Dong, Yicheng Liu, and Hang Zhao.
+Fast-wam: Do world action models need test-time future
+imagination?, 2026. 2, 3, 6, 11
+[35] Chushan Zhang, Jinguang Tong, Xuesong Li, Yikai Wang,
+and Hongdong Li. Keep the future, drop the rollout: Rift for
+world action models, 2026. 3
+[36] Weiheng Zhao, Haoyi Jiang, Xin Shi, Liu Liu, Fan Huang,
+Zhizhong Su, Wei Sui, and Xinggang Wang. Faster-wam:
+Efficient inference-time future conditioning for robust world
+action models, 2026. 2, 6, 11
+[37] Weisen Zhao, Lam Nguyen, Zhicong Lu, and Yuzhang Shang.
+C3ache: Accelerating world action models with cross infer-
+ence chunk cache, 2026. 3
+10
+
+
+PAD-WAM: Predict As Needed in World Action Model
+Supplementary Material
+A. Implementation Details
+This appendix specifies the feature paths, geometric targets,
+feedback, optimization, and experimental settings used by
+PAD. Table 4 collects the shared settings.
+Table 4. Shared method settings. Both actor losses and the value
+loss have unit weight. The LoRA scale denotes α; both adapters
+use rank 128 and α = 128.
+Setting
+Value
+Generated / executed actions (M, E)
+(32, 10)
+Proprioceptive history H
+4 chunks
+Visual / action LoRA rank and scale
+128/128
+LoRA dropout
+0
+Gate hidden width / visual queries
+256/4
+Joint-training exploration εg
+0.1
+Action denoising steps
+10
+Flow-SDE noise coefficient
+0.5
+Discount / GAE parameter
+0.99/0.95
+PPO clipping threshold ϵ
+0.2
+Value clipping / Huber threshold
+0.2/10
+Online distillation weight λdist
+0.2
+Gate entropy weight λH
+0.01
+Target-band half-width δ
+0.03
+Price step size ηc
+0.0025
+Price limits ∆c / cmax
+0.005/0.1
+A.1. Fast-WAM Variants and PAD’s Two Branches
+Fast-WAM [34] couples a video diffusion transformer (video
+DiT) with an action DiT; in every layer, action tokens attend
+to the video DiT’s self-attention keys and values (K/V). Its
+authors compare three separately trained variants. Fast-WAM
+generates no future at test time: the current frame passes
+through the video DiT once, and actions are denoised from
+its K/V. Fast-WAM-Joint denoises future video and actions
+together. Fast-WAM-IDM first denoises future video and
+then denoises actions conditioned on it, in the manner of an
+inverse dynamics model (IDM). W0 is a Fast-WAM-IDM
+checkpoint that we trained on LIBERO with the official Fast-
+WAM code; PAD and the Fast-WAM-IDM row of Table 1
+use this same checkpoint.
+In the predictive branch, the video DiT denoises a nine-
+frame clip, i.e., the current frame f0 and h = 8 predicted
+frames spaced four actions apart, in ten steps from Gaussian
+noise; the VAE represents the clip as three latent frames,
+one current and two predicted. One further pass over the
+completed clip caches the K/V of all its tokens, and the
+action DiT attends to all of them: KVcur
+t
+from the current
+frame and KVfut
+t
+from the predicted frames. The video DiT’s
+attention mask prevents current-frame tokens from attending
+Algorithm 1 PAD training for one suite
+Require: frozen W0; BC-initialized adapters θ; Gate ϕ; value
+head ψ; task targets {βj}
+1: cj,0 ←0 for all tasks j
+2: for iteration k = 0, 1, . . . do
+3:
+for each of the 84 episodes, each chunk t do
+4:
+sample gt ∼µϕ(· | xt)
+▷warm-up: εg = 1
+5:
+if gt = 1 then
+6:
+at ∼πP(· | ot)
+7:
+else
+8:
+at ∼πD,θ(· | ot), one Flow-SDE step
+9:
+store target aP
+t ∼πP(· | ot)
+10:
+end if
+11:
+execute E actions; store ˜︁rt = renv
+t
+−Cj(t),k(gt)
+12:
+end for
+13:
+advantages ˆ︁
+At, return targets ˆ︁Gt ←GAE with Vψ
+14:
+if k is a warm-up iteration then
+15:
+update ψ on LV ; cj,k+1 ←0
+16:
+else
+17:
+cj,k+1 ←Eq. (6) for all j
+18:
+update ϕ on Lgate, θ on Laction, ψ on LV
+19:
+end if
+20: end for
+to predicted-frame tokens, so KVcur
+t
+does not depend on the
+generated future and equals the K/V that the Gate reads. In
+the direct branch, the video DiT processes the current frame
+alone with the visual adapter θvis enabled, and the action
+DiT, with θact enabled, attends only to the resulting KVcur
+t,θvis.
+Both branches also condition on the text embeddings and
+proprioception. Algorithm 1 summarizes training.
+A.2. Training and Evaluation Settings
+Benchmark evaluation and result sources.
+PAD’s
+LIBERO average pools 2,000 episodes (500 per suite). For
+LIBERO-Plus, Fast-WAM-IDM and PAD category rates pool
+episodes across the four suites, and Avg. pools all 10,030
+episodes. Their percentage-point differences are computed
+from unrounded rates. In Table 1, Robust-WAM and ST-
+WAM results come from their original reports [29, 30]; other
+published baseline results follow Zhao et al. [36]. For Ta-
+ble 2, WorldVLA (512 × 512), OA-WAM, OneWM, and
+Robust-WAM use their original reports; π0.5, Motus, and
+both Fast-WAM variants use results reported by Yuan et al.
+[34]. Published averages retain their source values.
+Suite-specific training.
+Each suite is trained indepen-
+dently with seed 42 and 84 rollout environments, starting
+from the same offline behavior-cloning checkpoint. Long
+uses 10 critic-only warm-up iterations and initial Gate,
+adapter, and value-head learning rates of 3 × 10−5, 10−5,
+and 10−4. The other suites use 20 warm-up iterations and
+11
+
+
+rates of 1.5 × 10−5, 5 × 10−6, and 10−4. All runs use a
+cosine learning-rate schedule with a 200-iteration horizon.
+Inference-latency benchmark.
+All five inference config-
+urations in Table 5 each use a single RTX 4090, batch size
+one, bfloat16 (BF16) precision, and uncompiled inference.
+Each configuration processes the same 416 fresh observa-
+tions from 42 PAD trajectories across Spatial, Object, Goal,
+and Long over three passes, giving 1,248 timed calls per
+configuration after warm-up. The suites contribute 108,
+100, 108, and 100 observations from 11, 10, 11, and 10
+trajectories, respectively. Task variants are sampled uni-
+formly without replacement within each base task, cycling
+through the ten base tasks per suite. Inputs contain two
+224 × 224 camera views. Each call generates 32 actions
+and returns the first 10 for execution, using 10-step ODE
+denoising and, when prediction is used, a nine-frame clip
+(the current frame and eight predicted frames). Timing spans
+CPU-resident observations to executable CPU-resident ac-
+tions, with CUDA synchronization around each call. It
+includes observation processing, device transfers, shared
+feature extraction, Gate computation for PAD, branch infer-
+ence, and action postprocessing. Instruction embeddings are
+cached; model loading, warm-up, text encoding, environ-
+ment stepping, and distributed rollout overhead are excluded.
+PAD uses the corresponding suite’s checkpoint and learned
+Gate, with an executed prediction rate of 63.2% over the
+timed calls, and merges its LoRA adapters into deployment
+weights. We measure Fast-WAM-IDM both without video
+decoding, matching PAD’s action-return path, and with the
+full public path, including VAE decoding and PIL image
+conversion. The primary comparison uses the decode-free
+IDM path: 646.76/480.71 ≈1.345, or a 1.35× speedup.
+Relative latency reduction is 1 −480.71/646.76 ≈25.7%;
+throughput inferred from reciprocal mean latency increases
+by 646.76/480.71 −1 ≈34.5%. Notably, the reported
+1.35× speedup is a conservative estimate, since the timing
+sample invokes prediction more frequently (63.2%) than the
+full LIBERO-Plus evaluation (58.9%).
+A.3. Direct-Policy Initialization
+The direct policy starts from offline behavior cloning on
+LIBERO demonstrations spanning the four suites. Training
+Table 5. Inference latency on matched observations. Each con-
+figuration processes the same 416 observations three times using a
+single RTX 4090 with BF16 and no compilation.
+Method
+Mean latency
+(ms/chunk)
+Fast-WAM
+320.44
+PAD
+480.71
+Fast-WAM-Joint
+543.13
+Fast-WAM-IDM, without video decoding
+646.76
+Fast-WAM-IDM, full path with decoding
+836.01
+uses current observations, instructions, and proprioception
+with an attention mask that excludes future-video context.
+An action flow-matching objective fits demonstrated action
+sequences, updating the visual and action LoRA factors
+while keeping the pretrained backbone fixed. The adapters
+target self-attention and cross-attention projections and feed-
+forward layers. Both adapters are loaded from the same BC
+checkpoint before each suite’s independent online training.
+The predictive branch uses W0 with both adapters dis-
+abled. The Gate is initialized separately, and the critic re-
+ceives a fresh value head on a frozen image–language en-
+coder. During critic-only warm-up, routes are independent
+Bernoulli draws with probability 0.5, and both branch costs
+are zero. Only the value head is updated. Gate and adapter
+parameters remain at their initialized values, and prices re-
+main zero until joint training begins. Warm-up advances the
+shared training schedule.
+A.4. Gate Architecture and Feature Paths
+The Gate reads KVcur
+t
+, the self-attention keys and values of
+the current-frame tokens, from layers 14–19 (zero-based) of
+the 30-layer video DiT. Four learned query tokens of width
+256 attend to these banks through separate blocks with layer-
+index embeddings and a feed-forward expansion factor of
+four. Mean pooling of the output query tokens gives the vi-
+sual representation. The language pathway reads the cached
+text-encoder embeddings ℓt, before either DiT applies its
+own text projection, and applies layer normalization, masked
+mean pooling, and a linear projection. The current-state
+pathway normalizes and projects proprioception. A separate
+projection maps the preceding H = 4 chunk-boundary states
+into a GRU of hidden width 256. The four representations
+are concatenated and passed through layer normalization and
+a 1024 →256 →1 MLP with GELU activation to produce
+Gateϕ(xt).
+Physical history is reset at episode boundaries. When
+fewer than H preceding states are available, the oldest state
+is repeated; before the first decision, the current state fills the
+history. All Gate inputs are strictly causal and restricted
+to current-step features and proprioceptive history.
+All
+source features are detached, and KVcur
+t
+is computed with
+both adapters disabled. When routing to the direct branch,
+the video DiT recomputes the current-frame K/V from the
+cached VAE latent with θvis enabled. During direct-policy
+replay, the current visual and action adapters participate in
+the forward computation and receive gradients.
+A.5. Geometric Support and Task Targets
+We apply the released AWE dynamic-programming selec-
+tor [23] to recorded reached end-effector poses and gripper
+commands. Its reconstruction error adds position distance
+to an interpolated endpoint segment and quaternion angular
+error under SLERP. The maximum summed error is com-
+12
+
+
+pared with threshold 0.005, retaining the selector’s gripper-
+transition waypoints. The threshold applies to this summed
+error, rather than to separate position and rotation tolerances.
+SAIL-style DBSCAN [1] clusters waypoint positions
+within each demonstration, using a minimum of three sam-
+ples. The radius is 3 cm for Long and 4 cm for Spatial,
+Object, and Goal. Demonstrations store one reached pose
+per action, so each non-noise waypoint marks the action that
+reaches it. We also mark the inclusive interval between con-
+secutive waypoints in the original temporal sequence when
+both are non-noise, regardless of whether their cluster IDs
+match. Their union is Gd.
+Demonstration d is partitioned into Nd nonempty execu-
+tion chunks of at most E actions, and qd,n is the fractional
+support defined in Eq. (4). A final chunk shorter than E uses
+its actual duration and contributes one decision. Coverage
+remains fractional: all chunks from the task’s demonstra-
+tions are pooled before averaging. The resulting βj is an
+aggregate usage prior, while individual routes are learned
+from mixed-policy returns.
+A.6. Prediction-Rate Controller
+Let Ej,k be the executed chunks of task j in rollout k. In
+PAD the sampled route always controls its chunk, so every
+executed chunk is a Gate decision; padding after episode
+termination is excluded. The behavior rate is
+ρj,k =
+1
+|Ej,k|
+∑︂
+t∈Ej,k
+pt.
+(10)
+It averages the behavior probabilities recorded during collec-
+tion, which include exploration. We use the current rollout
+mean without temporal smoothing.
+Prices start at zero and remain fixed throughout each
+rollout. Eq. (6) is the complete update, with ηc = 0.0025,
+∆c = 0.005, and cmax = 0.1. Its indicator term removes
+a price whose sign opposes the current error; this removal
+is itself limited by ∆c, so a large opposing price is released
+over several rollouts. Prices are held when the error is zero
+or a task has no executed chunk, and an update affects only
+the next rollout. Since an episode’s environment return is
+at most one, cmax = 0.1 would charge a tenth of a success
+per chunk; the prices reached in our runs stay below 0.024
+in magnitude.
+Every executed chunk pays one branch cost, including a
+final chunk shortened by episode termination; padding after
+termination carries no reward, cost, or loss. No costs or
+price updates are applied during critic-only warm-up. This
+controller operates solely by shaping training returns.
+A.7. Critic, Advantages, and Policy Replay
+Value estimation.
+The critic pools valid image–language
+features from the frozen encoder of a π0.5 checkpoint [12]
+fine-tuned on LIBERO and applies a trainable 2048 →
+1024 →512 →256 →1 value head parameterized by
+ψ. It receives the current external and wrist images and
+the instruction, without the Gate’s proprioceptive history.
+The chunk reward renv
+t
+sums the per-step success rewards
+within the chunk: it is 1 at the first success and 0 otherwise,
+and the environment gives no dense reward or step penalty.
+The branch cost is subtracted before GAE. The discount
+is 0.99 and the GAE parameter is 0.95. Recorded episode
+boundaries stop the recursion, while ongoing trajectories use
+the value at the rollout boundary for bootstrapping. Post-
+terminal padding is masked out. Advantages are normalized
+jointly over valid mixed-policy chunks before selecting the
+samples used by each actor loss.
+With ˆ︁Gt the GAE return target, ψold the value-head pa-
+rameters at collection, and huber the Huber loss with thresh-
+old 10, the value loss is
+V clip
+t
+= Vψold(ot) + clip
+(︁
+Vψ(ot) −Vψold(ot), ±0.2
+)︁
+,
+LV (ψ) = Et∈D
+[︂
+max
+{︁
+huber( ˆ︁Gt −Vψ(ot)),
+huber( ˆ︁Gt −V clip
+t
+)
+}︁]︂
+.
+(11)
+Gate PPO requires a valid sampled route controlling the
+current chunk. Direct PPO requires a chunk executed by
+the direct branch with a recorded Flow transition; online
+distillation uses the same eligibility mask and its stored target.
+Value regression uses valid chunks from both branches. Each
+loss is averaged over its own selected samples.
+Policy ratios and PPO losses.
+Let ℓθ,t denote the direct-
+policy transition score in Eq. (14) below. The Gate and
+direct-policy ratios are
+RG
+t =
+µϕ(gt | xt)
+µϕold(gt | xt),
+RD
+t = exp
+(︁
+ℓθ,t −ℓθold,t
+)︁
+.
+(12)
+Here, ϕold and θold are the parameters used to collect the
+rollout. Both Gate probabilities include the exploration
+mixture in Eq. (2). With PPO clipping threshold ϵ and
+¯R = clip(R, 1 −ϵ, 1 + ϵ), we minimize
+LG(ϕ) = −Et∈D
+[︁
+min
+(︁
+RG
+t ˆ︁At, ¯RG
+t ˆ︁At
+)︁]︁
+,
+LD(θ) = −Et∈DD
+[︁
+min
+(︁
+RD
+t ˆ︁At, ¯RD
+t ˆ︁At
+)︁]︁
+.
+(13)
+Each ratio is clipped independently.
+LG updates only
+ϕ, while LD updates both direct-policy adapters θ =
+(θvis, θact). The predictive policy remains frozen and has no
+action-policy update.
+Direct-policy transition likelihood.
+The ten action denois-
+ing steps use normalized noise levels τ0 > · · · > τ10 = 0.
+For a direct-control chunk t, sample it uniformly from
+{0, . . . , 8}. All other transitions use ODE updates, as do
+13
+
+
+all predictive chunks. At the sampled step, the full noisy
+action sequence zt,it ∈RM×7, with seven action dimen-
+sions, undergoes the Gaussian Flow-SDE transition of Chen
+et al. [7]. Writing its mean as ¯zθ,t,it and its variance as
+ν2
+it(τit −τit+1), both given in Eq. (15), the replay score is
+the Gaussian log-density of the first E actions:
+ℓθ,t = log N
+(︁
+z1:E
+t,it+1; ¯z 1:E
+θ,t,it, ν2
+it(τit −τit+1) I
+)︁
+.
+(14)
+The conditional mean depends on the entire recorded noisy
+sequence, the denoising level, and ot. Replay holds the
+sampled input and output fixed and recomputes the direct
+branch’s visual K/V and action velocity with the current
+adapters. Subtracting the collection-time score yields RD
+t
+in Eq. (12). The sum covers the first E action coordinates
+of the sampled transition, while the generated sequence has
+length M.
+For completeness, let v = vθ(zt,i, τi | ot) be the velocity
+predicted by the adapted action DiT. The transition uses
+ˆ︁a0 = zt,i −τiv,
+ˆ︁ξ = zt,i + (1 −τi)v,
+¯zθ,t,i = (1 −τi+1)ˆ︁a0 +
+(︂
+τi+1 −ν2
+i (τi −τi+1)
+2τi
+)︂
+ˆ︁ξ,
+νi = 0.5
+√︃
+τi
+1 −¯τi
+,
+(15)
+where ˆ︁a0 and ˆ︁ξ are the predicted clean actions and noise,
+¯τi = τi+1 at the first step τi = 1, and ¯τi = τi otherwise.
+The final denoising transition is deterministic. This transi-
+tion score defines the optimization surrogate used for direct
+control; the Gate likelihood is evaluated separately.
+A.8. Online Distillation Targets and Flow Matching
+During rollout collection, the frozen predictive policy re-
+ceives the same observation, instruction, and proprioception
+as each selected direct-control sample. It generates future
+video and uses ODE action denoising. Its initial action noise
+is shared with the direct sample, while future-video noise
+uses a separate seeded stream. The full normalized M-action
+target aP
+t is detached, stored with the sample, and never exe-
+cuted.
+For Gaussian noise ξ and normalized noise level τ, let
+zτ = (1 −τ)aP
+t + τξ. The online distillation loss is
+Ldist(θ)
+= Et∈DD, τ,ξ
+[︂
+w(τ) MSE
+(︁
+vθ(zτ, τ | ot), ξ −aP
+t
+)︁]︂
+.
+(16)
+The MSE averages all M actions and action dimensions,
+including the unexecuted suffix. Both direct adapters receive
+gradients; the predictive policy and Gate do not.
+The pretrained action scheduler samples ω uniformly
+on [0, 1] and sets τ = 5ω/(1 + 4ω). Its training weight
+is the normalized, minimum-subtracted curve y(τ)
+=
+exp[−2(τ −1
+2)2].
+Specifically, for the reference grid
+τn = 5(n/1000)/(1 + 4n/1000), n = 1, . . . , 1000, let
+ymin = minn y(τn) and Z =
+1
+1000
+∑︁
+n[y(τn)−ymin]. Then
+w(τ) = [y(τ) −ymin]/(Z + 10−10). Replay assigns a fixed
+seeded draw of τ and ξ to each collected sample, retaining
+the same inputs when that sample is replayed.
+A.9. Deployment and Prediction-Usage Accounting
+Deployment samples the Gate’s learned Bernoulli distribu-
+tion with εg = 0. The selected branch generates M = 32
+actions with ten ODE denoising steps from seeded Gaussian
+initial noise. Up to the first E = 10 actions are executed
+before the next observation. Episode resets clear physical
+history. Routing and noise draws in benchmark evaluations
+are keyed by the evaluation seed and episode identifiers to
+ensure reproducible full-benchmark comparisons. Diagnos-
+tic trajectory recording (Appendix B.1), which additionally
+enables VAE video decoding and an extended 700-step hori-
+zon across all suites, uses a separate logging configuration to
+capture full visual rollouts and prolonged recovery behaviors.
+The critic, distillation targets, and rate controller are absent.
+Training regulates the behavior probability in Eq. (2). For
+the same states and parameters, its relation to the base Gate
+probability is
+σ(Gateϕ(x)) = ρj,k −εg/2
+1 −εg
+.
+(17)
+We report the realized fraction of predictive chunks among
+all executed chunks.
+Per-chunk inference cost includes current-frame feature
+extraction, the Gate, and all computation in the selected
+branch, including the adapted visual pass for the direct
+branch. Prediction usage measures the fraction of chunks
+that generate future video, while end-to-end latency mea-
+surements are reported in Table 5.
+14
+
+
+B. Additional Experiments and Analysis
+B.1. Diagnostic Trajectory Recording Protocol
+To inspect step-level execution and decoded future predic-
+tions without adding recording overhead to full-benchmark
+evaluation, we record separate diagnostic trajectories for
+the 1,048 LIBERO-Plus cases in which PAD succeeded and
+Fast-WAM-IDM failed in Table 1 (215 Spatial, 216 Object,
+274 Goal, and 343 Long cases). In this logging pass, we run
+Fast-WAM-IDM, the official direct Fast-WAM checkpoint,
+and PAD with full VAE video decoding and dual-camera
+frame logging enabled, using a uniform limit of 700 control
+steps across all four suites (excluding the 30 initial settling
+steps). This horizon supports inspection of longer execution
+sequences. The aggregate LIBERO-Plus success rates and
+episode lengths in the main text use the full 10,030-episode
+evaluations (Table 1 and Section 4.3), separately from this
+diagnostic pass.
+Each three-method comparison uses the corresponding
+task variant and initial state, generates 32 actions, and exe-
+cutes up to ten actions per chunk. We record one new episode
+per method for each selected case.
+We retain both fixed- and wrist-camera observations at
+every executed control step, together with the sampled route
+at each chunk boundary. The saved prediction contains nine
+frames at four-action offsets. Future-error panels compare
+the prediction actually used by the action policy with the
+observed frame at the same offset within the executed ten-
+action prefix. The decoded input frame is included to distin-
+guish reconstruction differences from changes introduced in
+the generated future. Full-camera panels place the fixed view
+on the left and the wrist view on the right, without contrast
+changes.
+B.2. Additional Routing and Continuation Exam-
+ples
+Trajectory continuation after a shared prefix.
+In the
+main drawer-placement example (Goal2358, Figure 3), we
+compare successful diagnostic rollouts of all three methods.
+PAD and IDM produce the same first 100 actions, with iden-
+tical recorded observations, end-effector poses, and gripper
+states through step 100. Figure 7 shows the full end-effector
+trajectories, AWE waypoints, and executed route intervals.
+PAD uses direct control from steps 100–169 for grasping
+and local adjustment, then resumes prediction at step 170 for
+transport, completing in 202 steps compared with 357 for
+IDM and 375 for direct Fast-WAM.
+Sustained direct execution.
+In Goal182, PAD makes three
+predictive calls at steps 10, 20, and 40, then uses direct con-
+trol from step 50 to successful completion at step 106. The
+direct segment performs grasping, transport, and placement
+of the cream-cheese box in the bowl. Direct Fast-WAM
+succeeds in 392 steps, while IDM fails.
+−0.2
+−0.1
+0.0
+World x (m)
+−0.10
+−0.05
+0.00
+0.05
+0.10
+World y (m)
+357 steps
+−0.2
+−0.1
+0.0
+World x (m)
+375 steps
+−0.2
+−0.1
+0.0
+World x (m)
+0
+10
+20
+30
+40
+50
+60
+70
+80
+90
+170
+180
+190
+Direct
+100–169
+PAD
+202 steps
+Prediction; dots = calls
+Direct
+AWE waypoint
+Start
+End
+0
+50
+100
+150
+200
+250
+300
+350
+Primitive control step
+PAD
+Execution intervals and prediction-call times
+Fast-WAM-IDM
+Fast-WAM
+Fast-WAM-IDM
+Fast-WAM
+Figure 7. Drawer placement under a lighting shift (Goal2358). Top: equal-scale end-effector xy trajectories, AWE waypoints, and
+prediction-call locations. Bottom: executed routes and prediction-call times. Dashed and dotted lines mark PAD’s first direct chunk and
+resumption of prediction, respectively.
+15
+
+
+Additional completion-length comparisons.
+Figures 8–10 show end-effector trajectories and executed routes for six
+additional representative episodes across all four suites, illustrating how PAD’s adaptive routing reduces redundant local
+adjustments.
+In Object497 and Object517, PAD completes butter place-
+ment in 217 and 145 steps, compared with 366 and 198 for
+IDM and 325 and 247 for direct Fast-WAM.
+PAD reaches sustained transport earlier, while the baselines
+spend longer adjusting around the butter; in Object497, Fast-
+WAM also drops it back onto the table before grasping again.
+−0.1 0.0
+World x (m)
+−0.2
+0.0
+0.2
+World y (m)
+IDM
+366 steps
+−0.1 0.0
+World x (m)
+Fast-WAM
+325 steps
+−0.1 0.0
+World x (m)
+PAD
+217 steps
+0
+50
+100
+150
+200
+250
+300
+350
+400
+Primitive control step
+IDM
+Fast-WAM
+PAD
+366
+325
+217
+−0.2 −0.1 0.0
+World x (m)
+−0.2
+0.0
+0.2
+World y (m)
+IDM
+198 steps
+−0.2 −0.1 0.0
+World x (m)
+Fast-WAM
+247 steps
+−0.2 −0.1 0.0
+World x (m)
+PAD
+145 steps
+0
+50
+100
+150
+200
+250
+300
+Primitive control step
+IDM
+Fast-WAM
+PAD
+198
+247
+145
+(a) Object497: butter into basket
+(b) Object517: butter into basket
+Prediction; dots = calls
+Direct
+AWE waypoint
+Start
+End
+Figure 8. Shorter butter-placement episodes. Object497 and Object517 use different robot initial states. For each case, the upper panels
+show equal-scale end-effector xy trajectories, AWE waypoints, and prediction-call locations; the lower panel shows executed routes and
+prediction-call times, following the encoding in Figure 7.
+16
+
+
+In Goal2383 and Long737, the methods make similar early
+progress opening the drawer and turning on the stove, re-
+spectively. PAD then grasps and transports the target sooner,
+completing in 178 and 330 steps versus IDM’s 334 and 472
+and Fast-WAM’s 281 and 413.
+IDM spends longer near the bowl or pot handle, while Fast-
+WAM returns the bowl to the table in Goal2383 and adjusts
+longer around the handle in Long737.
+−0.2
+−0.1
+0.0
+World x (m)
+−0.08
+0.00
+0.08
+World y (m)
+IDM
+334 steps
+−0.2
+−0.1
+0.0
+World x (m)
+Fast-WAM
+281 steps
+−0.2
+−0.1
+0.0
+World x (m)
+PAD
+178 steps
+0
+50
+100
+150
+200
+250
+300
+350
+Primitive control step
+IDM
+Fast-WAM
+PAD
+334
+281
+178
+−0.15
+0.00
+World x (m)
+0.00
+0.15
+World y (m)
+IDM
+472 steps
+−0.15
+0.00
+World x (m)
+Fast-WAM
+413 steps
+−0.15
+0.00
+World x (m)
+PAD
+330 steps
+0
+100
+200
+300
+400
+500
+Primitive control step
+IDM
+Fast-WAM
+PAD
+472
+413
+330
+(a) Goal2383: open drawer and place bowl
+(b) Long737: turn on stove and place moka pot
+Prediction; dots = calls
+Direct
+AWE waypoint
+Start
+End
+Figure 9. Shorter episodes after opening or activation. Goal2383 opens a drawer and places a bowl inside; Long737 turns on the stove
+and places a moka pot on it. For each case, upper panels compare equal-scale end-effector xy trajectories; lower panels show executed
+routes and prediction-call times. Numbers at the ends of the timelines give completion lengths.
+17
+
+
+Spatial239 and Goal648 show the same advantage in bowl
+placement: PAD finishes in 123 and 91 steps, compared with
+181 and 139 for IDM and 158 and 261 for Fast-WAM.
+In Spatial239, IDM drops the bowl during transport and
+grasps it again, while Fast-WAM spends longer at the ini-
+tial pickup. In Goal648, PAD begins transport earlier and
+reaches the plate while both baselines are still working
+around the bowl.
+−0.30
+−0.15
+0.00
+World x (m)
+0.00
+0.15
+World y (m)
+IDM
+181 steps
+−0.30
+−0.15
+0.00
+World x (m)
+Fast-WAM
+158 steps
+−0.30
+−0.15
+0.00
+World x (m)
+PAD
+123 steps
+0
+50
+100
+150
+200
+Primitive control step
+IDM
+Fast-WAM
+PAD
+181
+158
+123
+−0.15
+0.00
+World x (m)
+0.00
+0.05
+World y (m)
+IDM
+139 steps
+−0.15
+0.00
+World x (m)
+Fast-WAM
+261 steps
+−0.15
+0.00
+World x (m)
+PAD
+91 steps
+0
+50
+100
+150
+200
+250
+300
+Primitive control step
+IDM
+Fast-WAM
+PAD
+139
+261
+91
+(a) Spatial239: bowl from stove to plate
+(b) Goal648: bowl onto plate
+Prediction; dots = calls
+Direct
+AWE waypoint
+Start
+End
+Figure 10. Shorter bowl-placement episodes. PAD carries the bowl to the plate earlier in Spatial239 and Goal648. For each case, upper
+panels compare equal-scale end-effector xy trajectories with AWE waypoints and prediction-call locations; lower panels show executed
+routes, prediction-call times, and completion lengths.
+18
+
+
+B.3. Training and Routing Control Comparisons
+Shared 50% prediction-rate target.
+For the shared-target
+comparison, we train mixed policies with a single 50%
+prediction-rate target in each suite. Their controller av-
+erages eligible Gate probabilities across tasks and adjusts
+one shared branch price to regulate that mean toward the
+[0.47, 0.53] target band. The Gate still learns state-dependent
+routing jointly with both direct LoRA adapters, using PPO
+and online distillation. All four runs use the same BC ini-
+tialization, seed 42, 84 rollout environments, and distillation
+weight 0.2 as PAD. They use 10 critic-only warm-up itera-
+tions and initial Gate, adapter, and value-head learning rates
+of 3 × 10−5, 10−5, and 10−4, with a 200-iteration cosine
+schedule.
+The actual prediction fraction is 53.95%. Table 6 gives
+the suite-level comparison.
+Table 6. Shared-target mixed policies and PAD on LIBERO-
+Plus. Shared uses a 50% training target. SR and Pred. are success
+and executed prediction percentages.
+SR↑
+Pred.↓
+Suite
+Shared
+PAD
+Shared
+PAD
+Spatial
+78.56
+79.52
+55.69
+62.50
+Object
+76.41
+76.89
+48.06
+52.27
+Goal
+66.23
+68.35
+65.46
+56.83
+Long
+65.90
+70.31
+47.83
+63.06
+All
+71.66
+73.66
+53.95
+58.89
+Geometry-supervised Gate protocol.
+AdaWAM [27]
+supervises textual and visual reasoning decisions with
+demonstration-derived annotations. We adapt this approach
+to PAD’s predictive/direct choice by replacing its deployed
+Gate with one trained to predict our binary geometric la-
+bels. We retain PAD’s predictive and direct-policy weights,
+including both direct LoRA adapters, and train a separate
+Gate with the same architecture, frozen feature sources, and
+causal inputs as Eq. (1). Each training demonstration chunk
+supplies an input xd,n and the binary target yd,n ∈{0, 1},
+which is 1 when the first action of chunk n lies in Gd. This
+label uses only the chunk’s first action, whereas βj aver-
+ages the fractional coverage qd,n of whole chunks. For
+pη(x) = σ(Gateη(x)), the supervised objective is
+Lgeo(η) = −1
+N
+∑︂
+d,n
+[︁
+yd,n log pη(xd,n)
++ (1 −yd,n) log(1 −pη(xd,n))
+]︁
+,
+(18)
+where N is the number of training chunks. All retained
+chunks receive equal weight. The input precedes the super-
+vised action; a chunk is excluded if its preceding observation
+is unavailable. We derive labels only from the demonstra-
+tion dataset and split training and validation by complete
+demonstrations within each task. Gate inputs contain only
+information available before the current routing decision.
+The supervised Gate samples Bernoulli routes from
+pη(x), using the same deployment rule as PAD. Its binary
+target describes demonstration geometry; its mean probabil-
+ity can change on states visited under distribution shift. For
+the random control, each task’s Bernoulli probability is set
+to PAD’s realized executed prediction rate on that task in the
+full LIBERO-Plus evaluation (i.e., total predictive chunks
+divided by total executed chunks for that task in Table 1),
+held fixed throughout the random-control evaluation. Across
+all 10,030 episodes, PAD’s 4.0-point gain over matched ran-
+dom routing (73.7% vs. 69.7%) corresponds to roughly 400
+additional successful episodes.
+Table 3 reports success over 10,030 LIBERO-Plus
+episodes and prediction usage as the fraction of executed
+chunks assigned to the predictive policy. Taskwise probabil-
+ity matching does not force equal aggregate usage: different
+routing rules can change episode lengths and the relative
+number of chunks contributed by each task.
+19
+
+
+B.4. Additional Prediction and Execution Comparisons
+In diagnostic reruns of the 1,048 LIBERO-Plus cases in which PAD succeeded and IDM failed in the full benchmark evaluation
+(Appendix B.1), we found that most IDM failures fell into three categories. IDM grasped or continued to manipulate the
+wrong object in 24% of its failures, failed to acquire or grasp the target in 27%, and failed to place or release the target in 33%.
+At the start of each action chunk, IDM conditions its actions on features of a generated video. In contrast, by dynamically
+routing between predictive and direct control, PAD significantly reduces the occurrence of such failures. Below, we present six
+additional representative examples illustrating these three failure modes. Figure 11 compares the predicted and recorded views
+at the same control step for all six cases. Figure 12 shows missed grasps in Spatial16 and Goal680: IDM predicts continued
+contact, but the gripper lifts empty. In Spatial303 and Spatial2062 (Figure 13), IDM predicts the target black bowl while the
+gripper carries a white ramekin to the plate. Figure 14 shows two errors during placement and release: the bowl ends up beside
+the stove in Goal342, and the mug tips outward at the microwave opening in Long2366.
+Recorded input
+Input reconstruction
+IDM prediction
+Matched observation
+Spatial16 · 230
+Decoded 230
+238 · Rim stays at fingers
+238 · Bowl recedes from fingers
+Goal680 · 120
+Decoded 120
+128 · Neck stays between fingers
+128 · Gap below bottle neck
+Spatial303 · 240
+Decoded 240
+244 · Dark, patterned bowl
+244 · Plain white ramekin
+Spatial2062 · 110
+Decoded 110
+118 · Dark, patterned bowl
+118 · Plain white ramekin
+Goal342 · 80
+Decoded 80
+88 · Bowl stays at fingers
+88 · Bowl slips clear
+Long2366 · 310
+Decoded 310
+318 · Mug stays at opening
+318 · Mug tips outward
+Figure 11. IDM predictions and matched observations. Columns show the recorded input, its reconstruction, the IDM-predicted future
+(orange border), and the matched observation. Each panel pairs fixed (left) and wrist (right) views. Arrows highlight finger contact (top two
+rows), bowl identity (middle two), and separation or rotation at placement (bottom two).
+20
+
+
+In Spatial16, the IDM prediction from step 230 keeps the
+rim of the black bowl against the fingers at step 238. During
+the 4.2 cm lift, IDM keeps issuing a close command. The
+recorded wrist view shows the rim receding; by step 350 the
+arm has moved away and the bowl is still on the table. PAD
+instead aligns under prediction (steps 190–199), closes under
+direct control (200–219), and lifts the bowl under prediction
+(220–229).
+In Goal680, the prediction from step 120 keeps the wine
+bottle’s neck between the fingers as the gripper rises. At step
+128 the gripper is 8.1 cm higher, but the recorded wrist view
+shows a gap between the fingers and the neck. By step 160
+the empty gripper is over the rack and the bottle is still where
+it tipped. In PAD’s wrist view the neck remains between the
+fingers on the way to the rack (Figure 12).
+Spatial16  ·  Black bowl to plate
+IDM actions 230–237: close command; gripper rises 4.2 cm
+Fast-WAM-
+IDM
+Input 230
+Bowl under gripper
+IDM prediction 238
+Rim stays at fingers
+Observed 238
+Bowl recedes from fingers
+Later 350 · fixed
+Arm leaves bowl behind
+Fast-WAM
+100 · Approach
+200 · No stable grasp
+300 · Bowl remains on table
+700 · Final view
+PAD
+199 · Target aligned
+Predictive
+219 · Gripper closed
+Direct
+229 · Target lifted
+Predictive
+257 · Bowl at plate
+Last observation
+Goal680  ·  Wine bottle to rack
+IDM actions 120–127: close command; gripper rises 8.1 cm
+Fast-WAM-
+IDM
+Input 120
+Neck between fingers
+IDM prediction 128
+Neck stays between fingers
+Observed 128
+Gap below bottle neck
+Later 160 · fixed
+Empty gripper over rack
+Fast-WAM
+0 · Bottle on table
+40 · Approaches stove
+160 · Gripper at stove
+700 · Bottle still on table
+PAD
+90 · Gripper at bottle
+Predictive
+145 · Carries bottle
+Predictive
+165 · Bottle over rack
+Direct
+194 · Bottle at rack
+Last observation
+Figure 12. Grasp acquisition in Spatial16 (top) and Goal680 (bottom). The middle wrist images compare predicted and observed
+contact after the lift. Above them are the IDM commands and measured gripper motion; the last image shows the empty gripper moving
+on. Fast-WAM and PAD rows use their own control steps and pair fixed/wrist views. Labels below PAD give its route or mark its last
+observation.
+21
+
+
+In Spatial303, the gripper is above a white ramekin at step
+190. IDM predicts that the dark, patterned target bowl will
+be between the fingers at step 198 and issues a close com-
+mand at step 195. The wrist camera at 198 still shows the
+plain white ramekin. The substitution recurs during the lift:
+the prediction at step 240 gives the held object the target’s
+yellow rim at 244 (Figure 11). By step 320 the ramekin is
+on the plate.
+In Spatial2062, the same error appears on approach. From
+step 100 to 108 the open gripper descends 6.5 cm toward
+the white ramekin, while the prediction shows the patterned
+black bowl at that location. IDM starts closing at 112; the
+prediction from 110 again shows the target at 118, while
+the camera shows the ramekin. By step 200 the ramekin is
+on the plate and the black bowl remains beside the stove.
+In both PAD trajectories the patterned black bowl is visible
+during transport (Figure 13).
+Spatial303  ·  Black bowl to plate
+IDM actions 190–197: starts closing at 195
+Fast-WAM-
+IDM
+Input 190
+Ramekin below gripper
+IDM prediction 198
+Dark, patterned bowl
+Observed 198
+Plain white ramekin
+Later 320 · wrist
+Ramekin on plate
+Fast-WAM
+60 · Gripper above plate
+140 · At plate rim
+300 · No target placement
+700 · Final view
+PAD
+100 · Target approach
+Direct
+119 · Black bowl lifted
+Predictive
+140 · Target above plate
+Predictive
+156 · Bowl at plate
+Last observation
+Spatial2062  ·  Black bowl to plate
+IDM actions 100–107: open command; gripper descends 6.5 cm
+Fast-WAM-
+IDM
+Input 100
+Gripper approaches
+IDM prediction 108
+Patterned bowl ahead
+Observed 108
+White ramekin ahead
+Later 200 · wrist
+Ramekin on plate
+Fast-WAM
+60 · Approaches stove
+180 · Gripper at bowl
+385 · Carries black bowl
+416 · Bowl at plate
+PAD
+50 · Gripper at bowl
+Direct
+80 · Lifts black bowl
+Direct
+110 · Bowl above plate
+Predictive
+128 · Bowl at plate
+Last observation
+Figure 13. Object selection in Spatial303 (top) and Spatial2062 (bottom). The arrows mark the predicted target bowl and the observed
+white ramekin as IDM begins closing in Spatial303 and while it approaches in Spatial2062. The last wrist image in each IDM row shows the
+ramekin on the plate. PAD carries the patterned black bowl in each case.
+22
+
+
+In Goal342, IDM’s prediction from step 80 keeps the bowl
+at the fingertips as the gripper rises toward the stove. IDM
+maintains a close command, but at step 88 the camera al-
+ready shows the bowl clear of the fingers. At step 120 the
+empty gripper is over the burner and the bowl is on the table
+beside it. PAD aligns the bowl under direct control (steps
+70–89), then positions it over the burner under prediction
+(90–99).
+In Long2366, the prediction from step 310 keeps the yellow-
+and-white mug at the microwave opening. IDM holds the
+gripper open as it rises. At step 318 the actual mug has
+already tipped outward; by step 328 it lies on its side on
+the table. PAD adjusts the mug at the opening under direct
+control (steps 160–169), releases it inside under prediction
+(170–189), and closes the door (Figure 14).
+Goal342  ·  Bowl to stove
+IDM actions 80–87: close command; gripper rises 3.7 cm
+Fast-WAM-
+IDM
+Input 80
+Bowl at fingertips
+IDM prediction 88
+Bowl stays at fingers
+Observed 88
+Bowl slips clear
+Later 120 · fixed
+Bowl beside stove
+Fast-WAM
+40 · Gripper near bowl
+120 · Empty gripper lifts
+200 · Gripper over stove
+700 · Bowl left on table
+PAD
+69 · Approaches stove
+Predictive
+89 · Bowl aligned
+Direct
+99 · Bowl at stove
+Predictive
+105 · Bowl over burner
+Last observation
+Long2366  ·  Mug into microwave
+IDM actions 310–317: open command; gripper rises 5.5 cm
+Fast-WAM-
+IDM
+Input 310
+Mug at opening
+IDM prediction 318
+Mug stays at opening
+Observed 318
+Mug tips outward
+Later 328 · fixed
+Mug on its side
+Fast-WAM
+200 · Mug lifted
+320 · Mug at rim
+400 · Mug outside
+700 · Still outside
+PAD
+159 · Mug at opening
+Predictive
+169 · Mug aligned
+Direct
+174 · Mug inside
+Predictive
+336 · Door closed
+Last observation
+Figure 14. Placement and release in Goal342 (top) and Long2366 (bottom). At step 88 in Goal342, the bowl is still at the fingers in the
+IDM prediction but has separated in the observation. At step 318 in Long2366, the prediction leaves the mug at the microwave opening
+while the observation catches it tipping out. The later fixed views show where each object lands.
+23
+
+
+C. Real-World Experimental Settings
+Third-person Camera
+Wrist Camera
+Franka Research 3
+Figure 15. Real-world robotic platform. Franka arm with wrist
+and third-person cameras.
+1
+2
+3
+Figure 16. Tube rack positions. The three different rack positions
+used in our real-world tube insertion experiments.
+C.1. Platform, Training, and Control
+We use a Franka arm with wrist and third-person Intel Re-
+alSense cameras (Figure 15). We compare PAD with direct
+Fast-WAM and always-predict Fast-WAM-IDM.
+Behavior cloning.
+All three methods use the same demon-
+stration dataset for each task. Tube insertion uses 300 demon-
+strations, with 100 at each of the three rack positions and
+randomized initial tube positions. Drawer manipulation uses
+100 demonstrations, also with randomized initial tube posi-
+tions.
+Reinforcement learning.
+PAD is trained with proximal
+policy optimization (PPO), as in the simulation experiments
+(Section 3.3). For each task, training comprises 60 iterations
+with 10 episodes collected per iteration, totaling 600 training
+episodes. The environment reward is 1 for completing all
+three insertions or all four drawer stages, respectively, and 0
+otherwise. The task-specific PAD checkpoint is held fixed
+across visual conditions.
+Action execution.
+Each policy call generates and executes
+32 actions (M = E = 32), with a control frequency of
+10 Hz. Episodes have no fixed control-step limit. An operator
+manually terminates an episode when judging that the task
+can no longer be completed, including when an object is
+dropped or is in a position where it can no longer be grasped,
+or when the robot remains stuck at the same location for
+more than ten consecutive attempts.
+C.2. Manipulation Tasks
+Sequential tube insertion.
+The robot inserts three 50 mL
+test tubes into a rack in sequence (Figure 5(a)). The rack
+is placed at one of three predefined, fixed positions on the
+tabletop, as illustrated in Figure 16. Each tube has a diameter
+of 3.0 cm, and the rack holes have diameters of 3.05–3.10 cm.
+The resulting diametral clearance is only 0.5–1.0 mm, requir-
+ing precise alignment at each insertion.
+Drawer manipulation.
+The robot locates the locking knob
+and rotates it by 90◦to unlock the drawer, opens it, places a
+test tube inside, and closes it (Figure 5(b)). These operations
+form four stages: unlocking, opening, tube placement, and
+closure. During evaluation, the drawer unit starts at one
+of three tabletop positions, either centered or shifted 4 cm
+forward or backward.
+C.3. Visual Conditions and Trial Allocation
+Each task is evaluated under three visual conditions: the
+original setting, background changes, and lighting changes.
+Background changes use colored cardstock placed on the
+tabletop. Lighting changes vary the color and intensity of
+RGB illumination with the room lights switched off. Both
+perturbations are applied only at test time. Each method is
+evaluated at three positions with five trials per position and
+condition, giving 15 trials per task and condition. Across
+the two tasks and three conditions, this yields 90 trials per
+method.
+24
+
+
+Table 7. Tube-insertion results. Each row contains 15 trials. nj counts trials
+with exactly j completed insertions; SR≥2 is the primary rate and SR3 is the
+stricter rate (%). The score counts all inserted tubes, with a maximum of 45.
+Condition
+Method
+n0
+n1
+n2
+n3
+SR≥2
+SR3
+Score
+Original
+Fast-WAM
+8
+4
+2
+1
+20.0
+6.7
+11/45
+Fast-WAM-IDM
+5
+5
+1
+4
+33.3
+26.7
+19/45
+PAD
+0
+4
+6
+5
+73.3
+33.3
+31/45
+Background
+Fast-WAM
+15
+0
+0
+0
+0.0
+0.0
+0/45
+Fast-WAM-IDM
+6
+9
+0
+0
+0.0
+0.0
+9/45
+PAD
+1
+9
+5
+0
+33.3
+0.0
+19/45
+Lighting
+Fast-WAM
+15
+0
+0
+0
+0.0
+0.0
+0/45
+Fast-WAM-IDM
+9
+6
+0
+0
+0.0
+0.0
+6/45
+PAD
+5
+6
+2
+2
+26.7
+13.3
+16/45
+Table 8. Insertion success counts by position. Each
+pair gives (n≥2, n3) out of five trials. P1, P2, and P3
+denote the near, middle, and far recorded rack positions.
+Condition
+Method
+P1
+P2
+P3
+Original
+Fast-WAM
+(1,1)
+(1,0)
+(1,0)
+Fast-WAM-IDM
+(2,1)
+(2,2)
+(1,1)
+PAD
+(4,2)
+(4,2)
+(3,1)
+Background
+Fast-WAM
+(0,0)
+(0,0)
+(0,0)
+Fast-WAM-IDM
+(0,0)
+(0,0)
+(0,0)
+PAD
+(2,0)
+(1,0)
+(2,0)
+Lighting
+Fast-WAM
+(0,0)
+(0,0)
+(0,0)
+Fast-WAM-IDM
+(0,0)
+(0,0)
+(0,0)
+PAD
+(1,1)
+(2,1)
+(1,0)
+C.4. Success and Partial-Completion Scores
+Primary and stricter criteria.
+For sequential tube inser-
+tion, we report completion of at least two insertions (SR≥2)
+as the primary criterion and all-three completion (SR3) as
+a stricter criterion. Let ki ∈{0, 1, 2, 3} be the number of
+tubes inserted in trial i. For each method and condition,
+N = 15, and the two rates are
+SR≥2 = 100
+N
+N
+∑︂
+i=1
+1[ki ≥2], SR3 = 100
+N
+N
+∑︂
+i=1
+1[ki = 3]. (19)
+Drawer success requires all four stages, including closure.
+Figure 5 uses SR≥2 for insertion and four-stage success for
+drawer manipulation.
+Insertion counts and stage scores.
+The score is an eval-
+uation metric for partial completion: each completed tube
+insertion or drawer stage contributes one point, giving up
+to three or four points per trial, respectively. We sum these
+points over the 15 trials for each method and condition. The
+maximum scores are therefore 45 for tube insertion and 60
+for drawer manipulation.
+Aggregation across tasks and conditions.
+The overall
+real-world rate pools the six task–condition groups, each
+containing 15 trials per method, using the respective task
+criteria. This equals the unweighted mean of the six group
+rates. Fast-WAM, Fast-WAM-IDM, and PAD complete 3,
+5, and 20 insertion trials under the primary criterion and
+3, 8, and 22 drawer trials, respectively. Their overall rates
+are therefore 6/90 = 6.7%, 13/90 = 14.4%, and 42/90 =
+46.7%. Using the stricter three-insertion criterion instead
+gives 4/90 = 4.4%, 12/90 = 13.3%, and 29/90 = 32.2%,
+respectively.
+C.5. Detailed Insertion Results
+Table 7 reports the complete distribution of inserted-tube
+counts and both success criteria. Further analysis requir-
+ing all three insertions shows that PAD retains higher task
+progress and overall success across the three conditions, with
+66 completed insertions and 15.6% success versus 34 and
+8.9% for IDM and 11 and 2.2% for Fast-WAM, while demon-
+strating stronger visual robustness through 13.3% success
+under altered lighting versus 0% for both baselines.
+PAD completes all three insertions in five original-setting
+trials, compared with four for IDM and one for Fast-WAM.
+Under background changes, no method completes three in-
+sertions, although PAD completes two in five trials. Only
+PAD completes all three under altered lighting (2/15 trials,
+Table 10). Table 8 gives counts at each of the three rack
+positions (five trials per method and condition).
+C.6. Detailed Drawer Progress
+PAD completes 45, 46, and 39 of 60 possible stages under the
+original, background, and lighting conditions, respectively,
+compared with 24, 20, and 17 for IDM and 34, 25, and 2 for
+Fast-WAM. Under background changes, PAD unlocks and
+opens the drawer in all 15 trials, then places the tube and
+closes the drawer in eight. Under altered lighting, it unlocks
+in all 15 trials, opens the drawer in 11, places the tube in
+eight, and closes the drawer in five. Tables 9 and 11 give the
+stage counts and success rates for all three methods.
+Table 9. Drawer manipulation by stage. Each entry counts how
+many of the 15 trials completed that stage, including trials that went
+on to complete later stages.
+Condition
+Method
+Unlock
+Open
+drawer
+Place tube
+inside
+Close
+drawer
+Original
+Fast-WAM
+14
+14
+3
+3
+Fast-WAM-IDM
+7
+7
+5
+5
+PAD
+14
+13
+9
+9
+Background Fast-WAM
+13
+12
+0
+0
+Fast-WAM-IDM
+8
+8
+2
+2
+PAD
+15
+15
+8
+8
+Lighting
+Fast-WAM
+1
+1
+0
+0
+Fast-WAM-IDM
+10
+5
+1
+1
+PAD
+15
+11
+8
+5
+25
+
+
+Table 10. Sequential tube insertion under visual changes. For each method and setting, the three success rates (SR) give the percentages
+of all 15 trials that completed at least one, two, or three insertions, respectively. ∆is the perturbed rate minus the original rate, in percentage
+points (pp), calculated from the counts in Table 7 before rounding.
+Original
+Background change
+Lighting change
+Method
+Stage
+SR (%)
+SR (%)
+∆(pp)
+SR (%)
+∆(pp)
+Fast-WAM
+First tube
+46.7
+0.0
+−46.7
+0.0
+−46.7
+Second tube
+20.0
+0.0
+−20.0
+0.0
+−20.0
+Third tube
+6.7
+0.0
+−6.7
+0.0
+−6.7
+Fast-WAM-IDM
+First tube
+66.7
+60.0
+−6.7
+40.0
+−26.7
+Second tube
+33.3
+0.0
+−33.3
+0.0
+−33.3
+Third tube
+26.7
+0.0
+−26.7
+0.0
+−26.7
+PAD
+First tube
+100.0
+93.3
+−6.7
+66.7
+−33.3
+Second tube
+73.3
+33.3
+−40.0
+26.7
+−46.7
+Third tube
+33.3
+0.0
+−33.3
+13.3
+−20.0
+PAD leads both baselines in eight of nine comparisons, tying only on the third tube with the changed background (all 0%). On the second
+tube, both IDM (originally 33.3%) and Fast-WAM (20.0%) collapse to 0% under visual shifts, whereas PAD (originally 73.3%) retains
+33.3% success with the changed background and 26.7% under altered lighting.
+Table 11. Drawer manipulation under visual changes. The success rate (SR) is the percentage of all 15 trials per method and setting that
+completed the indicated stage, including trials that progressed further. ∆is the perturbed rate minus the original rate, in percentage points
+(pp), calculated from the counts in Table 9 before rounding.
+Original
+Background change
+Lighting change
+Method
+Stage
+SR (%)
+SR (%)
+∆(pp)
+SR (%)
+∆(pp)
+Fast-WAM
+Unlock
+93.3
+86.7
+−6.7
+6.7
+−86.7
+Open drawer
+93.3
+80.0
+−13.3
+6.7
+−86.7
+Place tube inside
+20.0
+0.0
+−20.0
+0.0
+−20.0
+Close drawer
+20.0
+0.0
+−20.0
+0.0
+−20.0
+Fast-WAM-IDM
+Unlock
+46.7
+53.3
++6.7
+66.7
++20.0
+Open drawer
+46.7
+53.3
++6.7
+33.3
+−13.3
+Place tube inside
+33.3
+13.3
+−20.0
+6.7
+−26.7
+Close drawer
+33.3
+13.3
+−20.0
+6.7
+−26.7
+PAD
+Unlock
+93.3
+100.0
++6.7
+100.0
++6.7
+Open drawer
+86.7
+100.0
++13.3
+73.3
+−13.3
+Place tube inside
+60.0
+53.3
+−6.7
+53.3
+−6.7
+Close drawer
+60.0
+53.3
+−6.7
+33.3
+−26.7
+PAD reaches each drawer stage more often than either baseline under both visual changes. With the changed background, PAD places the
+tube and closes the drawer in 8/15 trials, versus 2/15 for IDM and 0/15 for Fast-WAM. Under altered lighting, PAD still completes 5/15
+trials (33.3%)—matching IDM’s unperturbed performance—whereas IDM drops to 1/15 (6.7%) and Fast-WAM to 0/15.
+26

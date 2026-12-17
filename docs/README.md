@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-16</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-17</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 21 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 19 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>9</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-16 19:24:51 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-17 19:40:24 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日精选 21 篇，其中精读 9 篇、速读 12 篇，重点集中在人形机器人的移动操作与语言控制这两个方向。最值得关注的是《$Σ_0$》用人类交互与运动数据驱动人形机器人移动操作（9.0/10），以及《Lumo-2-PT》用后训练实现细粒度语言控制（9.0/10）；速读中还有 VLA 长程记忆与策略权重编辑等新思路。建议普通读者先读这两篇精读，再速览 RoboMemo 与策略权重编辑，了解机器人的记忆与可调性进展。</p>
+<p>今日精选 19 篇机器人视觉-语言-动作研究，精读 7 篇、速读 12 篇。最值得关注的是《Web-VLA》用互联网野生视频预训练通用 VLA 模型，以及无示范 VLA 适配这两篇各得 9.0 分的精读；速读中《Lend Me Your Hands》探讨仅用第一视角预训练世界动作模型，得 8.0 分。建议普通读者优先读这两篇 9 分精读，把握“从海量视频学动作”与“无需演示即可迁移”这两条主线。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -78,12 +78,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">9 篇</strong>
+    <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="$Σ_0$: From Human Interaction and Motion to Humanoid Loco-Manipulation">$Σ_0$: From Human Interaction and Motion to Humanoid Loco-Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="Lumo-2-PT: Post-Training Lumo-2 for Fine-Grained Language Control">Lumo-2-PT: Post-Training Lumo-2 for Fine-Grained Language Control</span></li><li><span class="dpr-home-dashboard-paper-title" title="STAR: Stratified Invariance and Action Refinement Empower Tiny Policies to Rival Billion-Parameter VLAs">STAR: Stratified Invariance and Action Refinement Empower Tiny Policies to Rival Billion-Parameter VLAs</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Web-VLA: Pretraining Generalist Vision-Language-Action Models on In-the-Wild Internet Videos">Web-VLA: Pretraining Generalist Vision-Language-Action Models on In-the-Wild Internet Videos</span></li><li><span class="dpr-home-dashboard-paper-title" title="Demonstration-Free VLA Adaptation by Inferring Actions from Task-Agnostic Probing">Demonstration-Free VLA Adaptation by Inferring Actions from Task-Agnostic Probing</span></li><li><span class="dpr-home-dashboard-paper-title" title="EffectVLA: Grounding Action Representations through Effect Prediction">EffectVLA: Grounding Action Representations through Effect Prediction</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>7</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>2</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>5</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>2</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,9 +94,9 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="RoboMemo: Semantic-Guided Online Memory for Long-Horizon Vision-Language-Action Policies">RoboMemo: Semantic-Guided Online Memory for Long-Horizon Vision-Language-Action Policies</span></li><li><span class="dpr-home-dashboard-paper-title" title="Physical-Action Distillation: Learning VLA Policies from Heterogeneous Black-Box Teachers">Physical-Action Distillation: Learning VLA Policies from Heterogeneous Black-Box Teachers</span></li><li><span class="dpr-home-dashboard-paper-title" title="Large Language Models Can Edit Robot Policies in Weight Space">Large Language Models Can Edit Robot Policies in Weight Space</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Loss Goes Down, the Robot Picks the Wrong Bowl: Embodied Priors Make Coding Agents Lifelong Robot Learners">Loss Goes Down, the Robot Picks the Wrong Bowl: Embodied Priors Make Coding Agents Lifelong Robot Learners</span></li><li><span class="dpr-home-dashboard-paper-title" title="PAD-WAM: Predict As Needed in World Action Model">PAD-WAM: Predict As Needed in World Action Model</span></li><li><span class="dpr-home-dashboard-paper-title" title="Lend Me Your Hands: Exploring Egocentric-Only Pretraining of World Action Models">Lend Me Your Hands: Exploring Egocentric-Only Pretraining of World Action Models</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>11</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>10</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>2</strong></span></div>
 </section>
 </div>
 
