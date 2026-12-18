@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-17</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-18</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 19 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-17 19:40:24 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-18 19:17:32 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日精选 19 篇机器人视觉-语言-动作研究，精读 7 篇、速读 12 篇。最值得关注的是《Web-VLA》用互联网野生视频预训练通用 VLA 模型，以及无示范 VLA 适配这两篇各得 9.0 分的精读；速读中《Lend Me Your Hands》探讨仅用第一视角预训练世界动作模型，得 8.0 分。建议普通读者优先读这两篇 9 分精读，把握“从海量视频学动作”与“无需演示即可迁移”这两条主线。</p>
+<p>今日日报共筛出19篇论文（精读7篇、速读12篇），重点聚焦强化学习后训练与极低比特训练。最值得关注的是精读8.0分的《Efficient Real-World RL Post-Training in OOD Environments》和《Discrete Weight Updates for Extreme Low-Bit Training without Master Weights》，机器人方向可速览Phycoder、FoosBench与Edge-Expert VLA。普通读者建议先读两篇精读抓主线，再用速读三篇了解机器人应用进展。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -81,9 +81,9 @@
     <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Web-VLA: Pretraining Generalist Vision-Language-Action Models on In-the-Wild Internet Videos">Web-VLA: Pretraining Generalist Vision-Language-Action Models on In-the-Wild Internet Videos</span></li><li><span class="dpr-home-dashboard-paper-title" title="Demonstration-Free VLA Adaptation by Inferring Actions from Task-Agnostic Probing">Demonstration-Free VLA Adaptation by Inferring Actions from Task-Agnostic Probing</span></li><li><span class="dpr-home-dashboard-paper-title" title="EffectVLA: Grounding Action Representations through Effect Prediction">EffectVLA: Grounding Action Representations through Effect Prediction</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Efficient Real-World RL Post-Training in OOD Environments">Efficient Real-World RL Post-Training in OOD Environments</span></li><li><span class="dpr-home-dashboard-paper-title" title="Discrete Weight Updates for Extreme Low-Bit Training without Master Weights">Discrete Weight Updates for Extreme Low-Bit Training without Master Weights</span></li><li><span class="dpr-home-dashboard-paper-title" title="AVATAR: Accelerating Flow-Based Action Policies via Adaptive Velocity Allocation across Trajectory and Refinement">AVATAR: Accelerating Flow-Based Action Policies via Adaptive Velocity Allocation across Trajectory and Refinement</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>5</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>2</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>6</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>1</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,9 +94,9 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Loss Goes Down, the Robot Picks the Wrong Bowl: Embodied Priors Make Coding Agents Lifelong Robot Learners">Loss Goes Down, the Robot Picks the Wrong Bowl: Embodied Priors Make Coding Agents Lifelong Robot Learners</span></li><li><span class="dpr-home-dashboard-paper-title" title="PAD-WAM: Predict As Needed in World Action Model">PAD-WAM: Predict As Needed in World Action Model</span></li><li><span class="dpr-home-dashboard-paper-title" title="Lend Me Your Hands: Exploring Egocentric-Only Pretraining of World Action Models">Lend Me Your Hands: Exploring Egocentric-Only Pretraining of World Action Models</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Phycoder: Physical Coding Model via Efficient Reinforcement Learning for Generalizable and Native Robot-Use">Phycoder: Physical Coding Model via Efficient Reinforcement Learning for Generalizable and Native Robot-Use</span></li><li><span class="dpr-home-dashboard-paper-title" title="FoosBench: A Real-Robot Adversarial Benchmark">FoosBench: A Real-Robot Adversarial Benchmark</span></li><li><span class="dpr-home-dashboard-paper-title" title="Edge-Expert VLA: Efficient Multi-View Integration for Vision-Language-Action Models">Edge-Expert VLA: Efficient Multi-View Integration for Vision-Language-Action Models</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>10</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>2</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>11</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>1</strong></span></div>
 </section>
 </div>
 
