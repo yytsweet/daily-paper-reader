@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-18</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-19</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 19 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-18 19:17:32 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-19 18:41:44 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,9 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日日报共筛出19篇论文（精读7篇、速读12篇），重点聚焦强化学习后训练与极低比特训练。最值得关注的是精读8.0分的《Efficient Real-World RL Post-Training in OOD Environments》和《Discrete Weight Updates for Extreme Low-Bit Training without Master Weights》，机器人方向可速览Phycoder、FoosBench与Edge-Expert VLA。普通读者建议先读两篇精读抓主线，再用速读三篇了解机器人应用进展。</p>
+<p>今日精选 19 篇 VLA 与机器人学习论文，精读 7 篇、速读 12 篇，聚焦动作分块与快速模仿学习。</p>
+<p>最值得关注两条：交互引导自适应动作分块（8.0）与分钟级真机模仿学习（8.0），另有 SAVER 示范异常诊断和 LLM-Agent 权重空间持续学习同为 8.0。</p>
+<p>普通读者可先读精读两篇，重点看动作分块策略和分钟级模仿学习，再按需查看速读。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -81,9 +83,9 @@
     <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Efficient Real-World RL Post-Training in OOD Environments">Efficient Real-World RL Post-Training in OOD Environments</span></li><li><span class="dpr-home-dashboard-paper-title" title="Discrete Weight Updates for Extreme Low-Bit Training without Master Weights">Discrete Weight Updates for Extreme Low-Bit Training without Master Weights</span></li><li><span class="dpr-home-dashboard-paper-title" title="AVATAR: Accelerating Flow-Based Action Policies via Adaptive Velocity Allocation across Trajectory and Refinement">AVATAR: Accelerating Flow-Based Action Policies via Adaptive Velocity Allocation across Trajectory and Refinement</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="How Far Next: Interaction-Guided Adaptive Action Chunking for Vision-Language-Action Policies">How Far Next: Interaction-Guided Adaptive Action Chunking for Vision-Language-Action Policies</span></li><li><span class="dpr-home-dashboard-paper-title" title="Live Imitation: Robot Learning in Minutes">Live Imitation: Robot Learning in Minutes</span></li><li><span class="dpr-home-dashboard-paper-title" title="Visual State-Attention Stagnation for Detecting and Escaping VLA Failures">Visual State-Attention Stagnation for Detecting and Escaping VLA Failures</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>6</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>4</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>3</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,9 +96,9 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Phycoder: Physical Coding Model via Efficient Reinforcement Learning for Generalizable and Native Robot-Use">Phycoder: Physical Coding Model via Efficient Reinforcement Learning for Generalizable and Native Robot-Use</span></li><li><span class="dpr-home-dashboard-paper-title" title="FoosBench: A Real-Robot Adversarial Benchmark">FoosBench: A Real-Robot Adversarial Benchmark</span></li><li><span class="dpr-home-dashboard-paper-title" title="Edge-Expert VLA: Efficient Multi-View Integration for Vision-Language-Action Models">Edge-Expert VLA: Efficient Multi-View Integration for Vision-Language-Action Models</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="SAVER: Leveraging Successful Demonstrations for Anomaly Diagnosis and Factor-Guided VLA Execution Recovery">SAVER: Leveraging Successful Demonstrations for Anomaly Diagnosis and Factor-Guided VLA Execution Recovery</span></li><li><span class="dpr-home-dashboard-paper-title" title="Brain-VPA: A Unified Eight-Part Cortico-Cerebellar Architecture for Multi-Rate Embodied Control">Brain-VPA: A Unified Eight-Part Cortico-Cerebellar Architecture for Multi-Rate Embodied Control</span></li><li><span class="dpr-home-dashboard-paper-title" title="Learn, Then Edit: LLM-Agent Weight-Space Programming for Continual VLA Learning">Learn, Then Edit: LLM-Agent Weight-Space Programming for Continual VLA Learning</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>11</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>12</strong></span></div>
 </section>
 </div>
 

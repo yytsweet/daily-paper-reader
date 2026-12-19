@@ -1,0 +1,985 @@
+Title: What to Measure When Allocating Precision in MoE Models
+
+URL Source: https://arxiv.org/pdf/2612.20436v1
+
+Published Time: Wed, 16 Dec 2026 18:25:21 GMT
+
+Number of Pages: 17
+
+Markdown Content:
+# What to Measure When Allocating Precision in MoE Models 
+
+Tianyun Yang 1, Congliang Chen 2,1 , Tian Ding 1,3,2 , Ruoyu Sun 4,1,2 
+
+> 1
+
+SICIAM, Shenzhen Research Institute of Big Data 2Shenzhen Loop Area Institute 
+
+> 3
+
+AutoKernel 4The Chinese University of Hong Kong, Shenzhen 
+
+tianyunyoung@hotmail.com 
+
+Abstract 
+
+Mixed-precision quantization reduces memory in mixture-of-experts (MoE) models, but directly eval-uating every precision assignment is intractable. Existing methods therefore sum single-module output distortions to score an allocation. While this additive scoring accurately ranks allocations in dense models, it can fail in MoE models—even when each expert’s distortion is measured exactly under standard routing. Surprisingly, freezing the original routing during single-expert measurement predicts joint distortion far better. To understand why and determine what signal should guide allocation, we introduce an analyti-cal framework for MoE quantization distortion. Specifically, we decompose joint distortion exactly into 
+
+fixed-route distortion along the original routing path and a signed routing residual from changes in expert selection. This decomposition reveals two findings. First, routing residuals of individual experts exhibit strong negative interactions and largely cancel among experts, so including them in an additive score can degrade allocation rankings. Second, at low precision, the fixed-route component dominates joint distortion and closely preserves its ranking across allocations, making it a reliable scoring target. Building on these findings, we design a two-stage allocator: it first initializes allocations by minimizing summed single-expert fixed-route sensitivities (efficiently approximated via Fisher information), and then jointly refines them to correct remaining interactions and approximation errors. Across Qwen3-30B-A3B, Qwen3.5-35B-A3B, and GPT-OSS-20B, our method quantizes experts to 2 bits on average with a mean accuracy drop under 3 percentage points. On Qwen3-30B-A3B, H100 serving reaches 2.47 × FP16 (1.56 × FP8) throughput and cuts FP16 memory by 79.7%. 
+
+# 1 Introduction 
+
+Mixture-of-experts (MoE) architectures increase the parameter capacity of large language models (LLMs) while activating only a subset of experts for each token [Fedus et al., 2022]. Quantizing expert weights substantially reduces memory requirements and, with efficient low-bit kernels, accelerates inference. Because experts differ in quantization sensitivity [Duanmu et al., 2025, Deng et al., 2026], assigning heterogeneous bit widths across experts can trade model quality for memory more favorably than uniform precision. While mixed-precision methods can capture cross-module interactions via joint search or game-theoretic modeling in smaller, layer-wise search spaces [Wang et al., 2019, Sieberling et al., 2025, Zhao et al., 2025], expert-wise allocation in MoE models spans thousands of routed experts (even with two precisions, N experts admit 2 N
+
+combinations), making direct joint search intractable. Existing expert-wise MoE allocation methods therefore fall back to additive scores that sum single-expert sensitivities [Dong et al., 2020, Huang et al., 2024, Deng et al., 2026], obtained either by direct measurement —quantizing one expert at a time and measuring output distortion [Li et al., 2025, Model Optimizer Team, 2026]—or by gradient-based approximations [Dong et al., 2019, Li et al., 2023, Kim et al., 2024, Deng et al., 2026]. To test whether additive single-expert scoring reliably ranks joint precision assignments in MoE models, we compare summed single-unit distortions against measured joint distortion on mixed INT4/FP16 config-urations. Under standard routing-aware measurement—where expert selections change with quantization perturbations—additive scoring ranks joint MoE allocations poorly, with Spearman correlations of only 0.36 on Qwen3-30B-A3B and −0.20 on Qwen3.5-35B-A3B (Figure 1(b)). By contrast, on the dense models we test (Qwen3-1.7B, Llama-3.1-8B, and Qwen3-32B), summing directly measured single-module distortions 1arXiv:2612.20436v1 [cs.LG] 13 Dec 2026 40 50 60 70                                      
+
+> iS
+> D(i)
+> 40 50 60 70
+> D(S) (10  3 nats)  = 0.99
+> Qwen3-1.7B
+> 10.0 12.5 15.0 17.5
+> iS
+> D(i)
+> 810 12 14 16 18 = 0.95
+> Llama-3.1-8B
+> 10 20 30 40 50
+> iS
+> D(i)
+> 10 20 30 40 50 = 0.98
+> Qwen3-32B
+> 45 50
+> iS
+> D(i)
+> 8910 11 12
+> D(S) (10  3 nats)  = 0.68
+> OLMoE-1B-7B
+> 330 340 350 360
+> iS
+> D(i)
+> 8910 11 = 0.36
+> Qwen3-30B-A3B
+> 190 195 200
+> iS
+> D(i)
+> 1.45 1.50 1.55 1.60 1.65 =0.20
+> Qwen3.5-35B-A3B
+> 8910 11
+> iS
+> H(i)
+> 8910 11 12
+> D(S) (10  3 nats)  = 0.98
+> 28 29 30 31
+> iS
+> H(i)
+> 8910 11 = 0.95
+> 10.7 10.8 10.9
+> iS
+> H(i)
+> 1.45 1.50 1.55 1.60 1.65 = 0.61
+> (a) Dense models (b) MoE, natural routing (c) MoE, fixed route
+
+Figure 1: Summed single-unit distortions against joint distortion D(S), measured on 100 random assignments that quantize half of the units at INT4 with group size 128. All axes are in 10 −3 nats, and each panel is annotated with its Spearman correlation ρ. While summed single-unit distortions closely track D(S) in dense models (a, ρ ≥ 0.95), routing-aware single-expert measurements (under standard routing) rank joint allocations poorly in MoE models (b, ρ down to −0.20). Freezing expert selections to the original model (routing-frozen ) substantially restores the ranking across all three models (c, ρ = 0.61–0.98). ranks joint assignments accurately ( ρ ≥ 0.95; Figure 1(a)). Surprisingly, repeating the MoE measurement in a 
+
+routing-frozen regime that holds expert selections fixed to the original model raises these correlations to 0.95 and 0.61 (Figure 1(c)). 
+
+Motivating Finding and Research Question Finding. In MoE models, summing routing-aware single-expert distortions can rank joint allocations poorly, whereas 
+
+routing-frozen measurements substantially restore the ranking—a mismatch between how single-expert quantization distortion is best measured and how joint distortion is evaluated. 
+
+Research Question. Why does ignoring routing changes during single-expert measurement better predict joint distortion under standard routing, and what signal should guide mixed-precision allocation? 
+
+To answer this question, we introduce an analytical framework for MoE quantization distortion. Specifi-cally, we decompose the joint output distortion D under standard (unfrozen) routing into two components: the fixed-route distortion H along the original expert selections (reflecting quantized expert outputs and updated gate weights), and a signed routing residual R = D − H capturing changes in which experts are 2selected. While prior work seeks to prevent or repair routing changes [Chen et al., 2025, Deng et al., 2026, Park et al., 2026], few studies quantify their contribution under joint quantization. Analyzing H and R
+
+reveals two key properties: • Single-expert routing residuals largely cancel under joint quantization. Quantizing different experts repeatedly flips the same bounded pool of fragile routing decisions, whereas joint quantization pays for each flip only once (on Qwen3.5-35B-A3B, the joint routing residual is only 0.3% of the single-expert sum). Summing routing-aware scores ignores this cancellation and degrades allocation rankings. • Fixed-route distortion dominates at low precision. The relative dominance of H and R shifts with quantization precision: while R accounts for most of D at high precision, H grows much faster than R
+
+as precision drops. Consequently, when quantizing experts from full-precision checkpoints to ≤ 4 bits, 
+
+H accounts for most of D and closely preserves its ranking ( ρ > 0.97 across all analyzed models). These findings directly motivate our two-stage allocator. Because fixed-route distortion is the right low-precision target and is approximately additive, Stage 1 minimizes summed single-expert fixed-route sensitivities. Moreover, because discrete Top-K selection is piecewise constant and contributes no gradient, second-order (Hessian/Fisher) scores inherently target fixed-route rather than routing-aware distortion; a projected Fisher estimator scores all expert–precision pairs unbiasedly in one backward pass per calibration group. Stage 2 then jointly refines the allocation to compensate for omitted cross-expert interactions, using gradient-guided, budget-preserving precision transfers accepted only when they reduce standard-routing KL. Across Qwen3-30B-A3B, Qwen3.5-35B-A3B, and GPT-OSS-20B, this retains over 96% of original accuracy on math benchmarks at 2 bits per expert weight and reaches 2.47 × FP16 (1.56 × FP8 W8A8) serving throughput on Qwen3-30B-A3B. 
+
+# 2 Problem Setup and Empirical Finding 
+
+2.1 Expert-Wise Mixed-Precision Allocation 
+
+Let E denote the set of N = |E | routed experts across all MoE layers. We quantize expert weights and keep routers and all other weights unchanged. A precision assignment b = ( bi)i∈E with bi ∈ B replaces the weights θi of each expert i (the gate, up, and down projections of its MLP) by Qbi (θi), inducing the weight perturbation ∆θi(bi) = Qbi (θi) − θi, where Qb specifies the quantizer (group size, clipping rule, and scale representation) and bi = 0 sets expert i’s weights to zero. For a frozen token context x, let p0(· | x) and pb(· | x) be the next-token distributions of the original model and of the quantized model under assignment b, where both run with standard (unfrozen) routing, selecting experts from their own hidden states. Following standard practice for measuring quantization fidelity in language models [Xu et al., 2021, Fireworks AI, 2024, Model Optimizer Team, 2026], we measure the distortion of an assignment by the forward KL divergence between the two output distributions, 
+
+D(b) = Ex∼D [︂ KL (︁ p0(· | x)⃦⃦ pb(· | x))︁]︂ , (1) averaged over the evaluated next-token positions of a text distribution D with contexts shared across configurations. Because all routed experts within a model have equal size and non-expert weights are held fixed across allocations, expert-wise mixed-precision quantization minimizes distortion under an average bit budget ¯b:min  
+
+> b
+
+D(b) subject to bi ∈ B , ¯c(b) := 1
+
+N ∑
+
+> i∈E
+
+c(bi) ≤ ¯b, (2) where c(b) is the per-weight bit cost of precision b (in our experiments, the nominal precision c(b) = b, while reported serving memory also includes group-scale and zero-point metadata; Appendix C). 
+
+2.2 Freezing Routing Improves Additive Scoring 
+
+Additive scoring fails under routing-aware measurement. Since Eq. (2) has up to |B| N assignments, mixed-precision methods replace D(b) with an additive surrogate ∑i∈E Di(bi), where Di(b) is the routing-aware single-expert distortion of quantizing only expert i to precision b under standard routing. Prior work 3Table 1: How well each component’s summed single-expert value predicts its own measured joint value, over the 100 INT4 configurations of Figure 1. Across all three models, negative routing interactions cancel 93.7–99.7% of ∑i R(i) and destroy its ranking, whereas ∑i H(i) preserves the ranking of H(S) far better. 
+
+Spearman correlation Surviving fraction 
+
+ρ(︁ ∑i H(i), H(S))︁ ρ(︁ ∑i R(i), R(S))︁ ∑i H(i)+ IH   
+
+> ∑iH(i)
+> ∑iR(i)+ IR
+> ∑iR(i)
+
+OLMoE-1B-7B 0.99 0.51 84 .9% 6.3% Qwen3-30B-A3B 0.95 0.31 21 .5% 0.83% Qwen3.5-35B-A3B 0.60 −0.04 9.1% 0.29% 
+
+obtains Di(b) by direct measurement [Li et al., 2025, Model Optimizer Team, 2026] or gradient/curvature approximations [Dong et al., 2019, 2020, Kim et al., 2024, Li et al., 2023, Deng et al., 2026]. We test this surrogate on OLMoE-1B-7B, Qwen3-30B-A3B, and Qwen3.5-35B-A3B at uniform INT4 (group size 128), writing D(S) and D(i) for quantizing a subset S or a single expert i. Across 100 random half-expert subsets S (Appendix C), the additive surrogate ranks dense-model layer-MLP assignments accurately ( ρ ∈ [0.95, 0.99 ], Figure 1(a)), 1 yet degrades sharply on MoE models ( ρ = 0.68, 0.36, and −0.20; Figure 1(b))—even with exact single-expert measurements. 
+
+Freezing expert selection restores ranking. A key difference between dense and MoE models is discrete Top-K routing, whose expert selections can shift under quantization. To test whether these routing changes drive this degradation, we repeat the same single-expert measurements with every layer’s Top-K expert selection mask frozen to that of the original model (the routing-frozen regime; Appendix A), while still computing quantized hidden states, expert outputs, and renormalized gate coefficients. This defines the 
+
+fixed-route distortion H(b) = Ex∼D [︂ KL (︁ p0(· | x)⃦⃦ pfix  
+
+> b
+
+(· | x))︁]︂ , (3) with Hi(b), H(S), and H(i) defined analogously. Summing routing-frozen scores ∑i∈S H(i) raises Spearman correlation with true joint distortion D(S) to 0.98, 0.95, and 0.61 (Figure 1(c)), even though deployed models use unfrozen routing. 
+
+Takeaway 1: What to Measure in MoE 
+
+Conventional view: scoring allocations for a deployed MoE model requires routing-aware single-expert measurements under standard routing. Our finding: even exact routing-aware single-expert measurements can rank joint allocations poorly, whereas routing-frozen measurements restore strong rank correlation. 
+
+# 3 Understanding the Phenomenon: Exact Distortion Decomposition 
+
+Decomposing distortion into fixed-route and routing components. At the output level (per-layer split in Appendix A, Eq. (A1)), we decompose standard-routing distortion D(b) exactly into the fixed-route distortion H(b) of Eq. (3) and a signed routing residual R (b):
+
+D(b) = H(b) + R(b),
+
+H(b) := Ex∼D [︂ KL (︁ p0⃦⃦ pfix 
+
+> b
+
+)︁]︂ , R(b) := Ex∼D [︂ KL (︁ p0⃦⃦ pb)︁ − KL (︁ p0⃦⃦ pfix 
+
+> b
+
+)︁]︂ , (4) omitting (· | x) for brevity. Because R(b) is signed, rerouting can amplify or offset fixed-route error, and any upstream-to-router coupling falls into R. For a uniformly quantized subset S, splitting H(S) and R(S) into single-expert sums and omitted interactions yields 
+
+D(S) = ∑
+
+> i∈S
+
+H(i)
+
+⏞ ⏟⏟ ⏞
+
+> single-expert fixed-route
+
++ IH (S)
+
+⏞ ⏟⏟ ⏞ 
+
+> fixed-route interaction
+
++ ∑
+
+> i∈S
+
+R(i)
+
+⏞ ⏟⏟ ⏞
+
+> single-expert routing
+
++ IR(S)
+
+⏞ ⏟⏟ ⏞ 
+
+> routing interaction
+
+, (5) 
+
+> 1Because dense models lack experts, the quantization unit differs across architectures and this contrast is suggestive; the controlled comparison is the routing-frozen intervention on the same MoE units.
+
+4Table 2: Spearman correlation with the measured joint distortion D(S), over the same 100 configurations, as the additive baseline is rebuilt one term of Eq. (5) at a time. 
+
+Terms included Spearman ρ with D(S)
+
+∑i H(i) IH ∑i R(i) IR Score OLMoE Qwen3-30B Qwen3.5-35B 
+
+Baseline ✓ ✓ ∑i D(i) 0.684 0.363 −0.203 
+
+✓ ∑i H(i) 0.980 0.954 0.609 
+
+✓ ✓ H(S) 0.988 0.994 0.978 
+
+✓ ✓ ✓ H(S) + ∑i R(i) 0.696 0.379 −0.205 
+
+✓ ✓ ✓ ✓ D(S) 1.000 1.000 1.000 234567810 1    
+
+> 10 0
+> 10 1
+> 10 2
+> OLMoE-1B-7B Mean distortion (10  3 nats)
+> Magnitude
+> 23456780.0 0.2 0.4 0.6 0.8 1.0 Share of D(S)
+> Share of joint distortion
+> 23456780.0 0.2 0.4 0.6 0.8 1.0 Spearman with D(S)
+> Rank agreement with D(S)
+> 234567810 1
+> 10 0
+> 10 1
+> 10 2
+> Qwen3-30B-A3B Mean distortion (10  3 nats)
+> 23456780.0 0.2 0.4 0.6 0.8 1.0 Share of D(S)
+> 23456780.0 0.2 0.4 0.6 0.8 1.0 Spearman with D(S)
+> 2345678bits (INT, group 128) 10 2
+> 10 1
+> 10 0
+> 10 1
+> Qwen3.5-35B-A3B Mean distortion (10  3 nats)
+> 2345678bits (INT, group 128) 0.0 0.2 0.4 0.6 0.8 1.0 Share of D(S)
+> 2345678bits (INT, group 128) 0.0 0.2 0.4 0.6 0.8 1.0 Spearman with D(S)
+> Fixed-route term H Routing term R
+
+0 100 200 300 400 500 0200 400 
+
+OLMoE-1B-7B  
+
+> H
+
+= 1.00, R = 0.23 
+
+0 50 100 150 200 250 0100 200 
+
+Qwen3-30B-A3B  
+
+> H
+
+= 0.99, R = 0.57 
+
+0 10 20 30 40 50 60 
+
+D(b) (10 3 nats) 
+
+020 40 60 Qwen3.5-35B-A3B  
+
+> H
+
+= 0.99, R = 0.27 
+
+> Component  (10  3 nats)
+
+H(b) R(b) y = x
+
+2 410 5
+
+10 6
+
+> | (S)|
+
+Qw 
+
+2 4
+
+1248
+
+> (S)
+
+INT2 
+
+Figure 2: Fixed-route distortion H vs. routing residual R at low precision, one row per model. Left three columns: sweep from INT8 down to INT2 with half the experts quantized (mean magnitude in log scale, share of E[D] with dotted line at 0.5, and Spearman correlation with D(S)). Right column: H(b) and R(b)
+
+against D(b) over 100 random 3-bit-average heterogeneous allocations sharing the same bit histogram (dashed line: y = x). with IH (S) := H(S) − ∑i∈S H(i) and IR(S) := R(S) − ∑i∈S R(i). Here, the routing-aware additive score is 
+
+∑i∈S D(i) = ∑i∈S H(i) + ∑i∈S R(i), whereas the routing-frozen additive score ∑i∈S H(i) drops ∑i∈S R(i).
+
+Why routing-aware additive scoring breaks down. Measuring all four terms of Eq. (5) on the 100 half-expert INT4 configurations of Section 2.2 reveals two mechanisms. First (Table 1), the routing interaction 
+
+IR is strongly negative and cancels 93.7–99.7% of ∑i R(i) (leaving < 1% on the two larger models) while collapsing its rank correlation, whereas ∑i H(i) tracks H(S) far better. Second (Table 2), rebuilding D(S) term by term shows that H(S) = ∑i H(i) + IH already achieves ρ ≥ 0.978 with D(S) on all three models, carrying essentially all ranking information. Yet adding uncancelled ∑i R(i) onto H(S) immediately collapses ρ back to −0.205–0.696, matching the routing-aware baseline until IR cancels it. Including single-expert routing residuals without their cancelling interaction is therefore strictly worse than ignoring routing. 
+
+Fixed-route distortion dominates at low precision. To verify when H is a valid proxy for D, we sweep bit widths from INT8 down to INT2 on the same half-expert subsets (Figure 2, left). As precision falls, both components grow, but fixed-route distortion grows much faster: E[H]/E[D] rises monotonically from 4–11% at INT8 to over 90% at INT2 (crossing 50% around 4.6–5.5 bits), and ρ(H, D) exceeds 0.978 at 4 bits and below on every model. Thus, fixed-route distortion dominates specifically in the low-bit regime ( ≤ 4 bits), 510 5
+
+> 10 6
+> 10 7
+> Flip count  6.8 ×
+
+Qwen3-30B-A3B  
+
+> Numerator ∑
+> a
+> νa(S)Denominator | (S)|
+> 10 6
+> 10 7
+> 9.3 ×
+
+Qwen3.5-35B-A3B                        
+
+> 24816 32
+> Number of quantized experts | S|
+> 1248
+> Overcharge ratio ̄  ν(S)
+> Counted 1|(S)| ∑
+> a
+> νa(S)Measured ∑
+> i
+> R(i)/ R(S)
+> 24816 32
+> Number of quantized experts | S|
+> 124810 5
+> 10 6
+> 10 7
+> Flip count  6.8 ×
+> Numerator ∑
+> a
+> νa(S)Denominator | (S)|
+> 10 6
+> 10 7
+> 9.3 ×
+> 24816 32
+> Number of quantized experts | S|
+> 1248
+> Overcharge ratio ̄  ν(S)
+> Counted 1|(S)| ∑
+> a
+> νa(S)Measured ∑
+> i
+> R(i)/ R(S)
+> 24816 32
+> Number of quantized experts | S|
+> 124810 5
+> 10 6
+> 10 7
+> Flip count  6.8 ×
+
+Qwen3-30B-A3B  
+
+> Numerator ∑
+> a
+> νa(S)Denominator | (S)|
+> 10 6
+> 10 7
+> 9.3 ×
+
+Qwen3.5-35B-A3B            
+
+> 24816 32
+> Number of quantized experts | S|
+> 1248
+> Overcharge ratio ̄  ν(S)
+> Counted 1|(S)| ∑
+> a
+> νa(S)Measured ∑
+> i
+> R(i)/ R(S)
+> 24816 32
+> Number of quantized experts | S|
+> 124810 5
+> 10 6
+> 10 7
+> Flip count  6.8 ×
+
+Qwen3-30B-A3B  
+
+> Numerator ∑
+> a
+> νa(S)Denominator | (S)|
+> 10 6
+> 10 7
+> 9.3 ×
+
+Qwen3.5-35B-A3B            
+
+> 24816 32
+> Number of quantized experts | S|
+> 1248
+> Overcharge ratio ̄  ν(S)
+> Counted 1|(S)| ∑
+> a
+> νa(S)Measured ∑
+> i
+> R(i)/ R(S)
+> 24816 32
+> Number of quantized experts | S|
+> 1248
+
+Figure 3: Empirical validation of Eq. (7) on a 32-expert panel at INT4 (group size 128), each point averaging four nested chains. Top: the counted flip-multiplicity ratio (solid, RHS of Eq. (7)) closely tracks the measured KL overcharge ¯ ν(S) = ∑i∈S R(i)/R(S) (dashed, LHS). Bottom: decomposing this validated ratio shows that the numerator ∑a∈A (S) νa(S) grows roughly linearly with |S| while the denominator |A (S)| saturates, widening their ratio. where mixed-precision allocation is most needed to preserve accuracy. On 100 random 3-bit-average heterogeneous allocations with bi ∈ { 1, 2, 3, 4 } sharing the same bit histogram, the separation is even sharper (Figure 2, right): across all three models, H accounts for over 94% of mean distortion and ranks allocations almost exactly ( ρ(H, D) ≥ 0.99), while R contributes under 6% with weak rank correlation ( ρ(R, D) ≤ 0.57). At low precision, minimizing H is therefore closely aligned with minimizing D.
+
+Mechanism explanation: why routing residuals barely accumulate. Why does R(S) exhibit such strong negative interaction across experts, with ∑i∈S R(i) vastly exceeding R(S)? Because routers remain unquan-tized, a natural hypothesis is that Top-K selection flips concentrate in a limited, shared subset of routing decisions across experts: if quantizing different experts repeatedly flips the same decisions, then summing 
+
+R(i) counts each shared flip multiple times whereas joint quantization incurs it only once. To test this hypothesis quantitatively, let A(S) = {a1, . . . , an} be the token–layer routing decisions whose Top-K selec-tions change under joint quantization of S. Unfreezing these flips one by one from p(0) = pfix 
+
+S to p(n) = pS
+
+telescopes the routing residual exactly into per-flip increments, 
+
+R(S) = 
+
+n
+
+# ∑
+
+k=1
+
+rak (S), rak (S) := Ex[︂ KL (︁ p0 ∥ p(k))︁ − KL (︁ p0 ∥ p(k−1))︁]︂ . (6) Let νa(S) := ∑i∈S 1[a ∈ A (i)] count how many single-expert quantizations in S flip decision a. If the flipped sets roughly merge ( A(S) ≈⋃︁ i∈S A(i)) and each flip carries a roughly constant cost ( ra(S) ≈ ra(i) ≈ ra), then single-expert summation counts each a ∈ A (S) a total of νa(S) times while joint quantization counts it once, so their ratio satisfies 
+
+∑i∈S R(i)
+
+R(S) ≈ ∑a∈A (S) νa(S) ra
+
+∑a∈A (S) ra
+
+≈ 1
+
+|A (S)| ∑
+
+a∈A (S)
+
+νa(S)
+
+⏞ ⏟⏟ ⏞
+
+average number of times each flip is counted 
+
+, (7) where the second step assumes νa(S) and ra are roughly uncorrelated, turning the KL overcharge into a pure flip-counting ratio. On a 32-expert panel at INT4, Figure 3 (top) confirms that this approximation is 60.0 0.1 0.2 0.3 0.4                                  
+
+> Projected Fisher Hi(10 3)
+> 0.0 0.2 0.4 0.6
+> Measured KL (10  3 nats)
+> Fixed-route distortion Hi
+> = 0.908
+> y=x
+> 0.0 0.1 0.2 0.3 0.4
+> Projected Fisher Hi(10 3)
+> Standard-route distortion Di
+> = 0.522
+> 0.00 0.05 0.10 0.15 0.20 0.25
+> Projected Fisher Hi(10 3)
+> 0.0 0.2 0.4 0.6 0.8
+> Fixed-route distortion Hi
+> = 0.923
+> 0.00 0.05 0.10 0.15 0.20 0.25
+> Projected Fisher Hi(10 3)
+> Standard-route distortion Di
+> = 0.467
+> OLMoE-1B-7B Qwen3-30B-A3B
+
+Figure 4: Projected Fisher estimates ˜︁ Hi against measured fixed-route distortion Hi (blue) and standard-route distortion Di (orange) across all routed experts on OLMoE-1B-7B ( N = 1,024, INT4 group 128) and Qwen3-30B-A3B ( N = 6,144, INT2 group 16). Axes are clipped at the 99th percentile for readability; Spearman correlations ρ are computed over all experts. empirically accurate: the counted RHS closely tracks the measured KL overcharge ∑i∈S R(i)/R(S), matching the surviving fraction R(S)/ ∑i∈S R(i) within 0.035 MAE with no fitted parameters. Because Eq. (7) holds closely, the KL overcharge directly reflects overlap across single-expert flips: it equals 1 when quantizing different experts flips disjoint decisions, and grows large when different experts repeatedly flip the same decisions. Inspecting its numerator and denominator in Figure 3 (bottom) reveals why the overcharge becomes large: as |S| increases from 8 to 32, the summed single-expert flip count 
+
+∑a νa(S) nearly quadruples, whereas the number of distinct joint flips |A (S)| saturates. Together, these findings suggest that the strong negative routing interaction IR(S) is largely explained by repeated counting of overlapping flips across experts, turning single-expert routing residuals into overcounting noise when summed. 
+
+Takeaway 2: Why Routing Breaks Additive Scoring 
+
+Conventional view: routing shifts are viewed as errors that accumulate across experts and should be captured in sensitivity scores. Our finding: because quantizing different experts repeatedly flips the same bounded pool of fragile decisions, single-expert routing residuals strongly cancel under joint quantization, while at low precision fixed-route distortion dominates joint distortion and its ranking. Carrying uncancelled routing residuals into an additive score is worse than ignoring routing. 
+
+# 4 Method: Additive Initialization with Joint Refinement 
+
+Section 3 establishes two properties at low precision: fixed-route distortion H dominates D and its single-expert sum ∑i Hi provides a strong additive proxy for H, yet additive scoring still omits some terms, including fixed-route interactions IH and the routing residual R. This directly motivates our two-stage allocator (Algorithm 1): Stage 1 initializes the allocation via multiple-choice knapsack over the sum of single-expert fixed-route sensitivities ∑i Hi(bi), and Stage 2 iteratively refines it under standard (unfrozen) routing to correct the omitted terms. We next derive an efficient fixed-route sensitivity estimator (Section 4.1) and detail both stages (Section 4.2). 
+
+4.1 Estimating Fixed-Route Sensitivity via Projected Fisher 
+
+Directly measuring Hi(b) for all N|B| expert–precision pairs requires thousands of forward passes. We instead estimate all pairs simultaneously from gradients taken at the original weights θ0.
+
+Why Fisher scores target fixed-route distortion. Gradient-, Hessian-, and Fisher-based sensitivity scores are typically viewed as local approximations to routing-aware distortion Di [Dong et al., 2019, Kim et al., 2024, Deng et al., 2026]. In MoE models, however, discrete Top-K selection is piecewise constant and contributes no gradient, so derivatives at θ0 propagate strictly along the original expert selections: what second-order sensitivity scores actually estimate is the fixed-route distortion Hi—which Section 3 showed is the right 7scoring target at low precision. Expanding Hi(b) to second order around θ0, the first-order term vanishes because the expected score under p0 is zero, and the information-matrix identity replaces the expected Hessian with the Fisher matrix (Appendix B), giving 
+
+Hi(b) ≈ 12 ExEy∼p0(·| x)[︃(︂ ∇θi log pfix  
+
+> θ0
+
+(y | x)⊤∆θi(b))︂ 2]︃ . (8) Because the gradient does not depend on b, a single gradient sample can be projected onto ∆θi(b) for every expert and candidate precision without materializing Fisher matrices. 
+
+Projected aggregation. Computing one backward pass per token remains costly ( nseq T passes over nseq 
+
+calibration sequences of length T). We partition the calibration set into G groups Gg of B sequences, independently sample a label ys,t ∼ p0(· | xs,<t) at each evaluated position, and compute one aggregated fixed-route gradient per group at θ0:
+
+ℓg(θ) = 1
+
+√B ∑
+
+> s∈G g
+
+1
+
+√TsTs
+
+# ∑
+
+> t=1
+
+log pfix  
+
+> θ
+
+(ys,t | xs,<t),˜︁ g g,i = ∇θi ℓg(θ)⃓⃓ θ=θ0 .Averaging the squared projections across the G groups defines our projected Fisher estimate of Hi(b):˜︁ 
+
+Hi(b) = 12G
+
+> G
+
+# ∑
+
+> g=1
+
+(︂˜︁ 
+
+g ⊤
+
+> g,i
+
+∆θi(b))︂ 2
+
+. (9) Because each sampled token score has zero mean and labels are sampled independently across positions, all cross-token and cross-sequence terms vanish in expectation, making ˜︁ Hi(b) unbiased for the calibration-set Fisher quadratic form (Appendix B.1). Scoring all N|B| expert–precision pairs requires only G =
+
+nseq /B forward and backward passes (excluding computing p0), versus N|B| G forward passes for direct measurement and nseq T backward passes for token-wise Fisher. Figure 4 confirms empirically that ˜︁ Hi closely tracks measured fixed-route distortion Hi (ρ = 0.908 on OLMoE-1B-7B and 0.923 on Qwen3-30B-A3B), whereas its correlation with standard-route distortion Di drops to 0.522 and 0.467.         
+
+> Takeaway 3: What Second-Order Scores Measure in MoE
+> Conventional view: Fisher and Hessian scores are treated as approximations to directly measuring single-expert distortion Diunder standard routing. Our finding: because discrete Top-Kselection has zero gradient, these second-order scores inherently estimate fixed-route distortion Hi—the right target at low precision—rather than Di.
+
+4.2 Two-Stage Precision Allocation 
+
+Stage 1: Knapsack initialization. Given the G projected gradients computed at θ0 in Section 4.1, we evaluate Eq. (9) across all experts i ∈ E and candidate precisions b ∈ B (including pruning at b = 0) by projecting each perturbation ∆θi(b) = Qb(θ0, i) − θ0, i onto the cached gradients, yielding the full N × |B| 
+
+fixed-route sensitivity table without additional model passes. We then select one precision per expert by solving the multiple-choice knapsack problem under the average bit budget of Eq. (2): 
+
+b ∈ arg min  
+
+> b∈B N
+
+# ∑
+
+> i∈E
+
+˜︁ 
+
+Hi(bi) s.t. ¯c(b) ≤ ¯b. (10) Because all routed experts have identical parameter counts and c(b) = b takes small integer values, Eq. (10) is solved exactly in negligible CPU time (milliseconds via integer linear programming or dynamic program-ming) with no evaluations of complete quantized configurations. Guided by the fixed-route signal that dominates at low precision, Stage 1 already concentrates bits on sensitive experts and provides a strong initialization for joint refinement. 8Algorithm 1 Two-stage mixed-precision allocation   
+
+> Require: Candidate precisions
+
+B, average bit budget ¯b, projected Fisher scores ˜︁ Hi (b)    
+
+> Ensure: Precision allocation b
+> 1: b
+
+← arg min b∈B N , ¯ c(b)≤¯b ∑i∈E ˜︁ Hi (bi ) ▷ Stage 1: knapsack initialization   
+
+> 2: Dcur
+
+← D(b)    
+
+> 3: while true do
+
+▷ Stage 2: joint refinement under standard routing         
+
+> 4: Build local quadratic model at current allocation bvia Eq. (11)
+> 5: Propose top-32 deduplicated budget-preserving bit transfers b′across k
+
+∈ { 1, . . . , 4 }  
+
+> 6: ˜︁ b
+
+← arg min b′ D(b′) ▷ exact standard-routing KL, evaluated in parallel   
+
+> 7: if D
+
+(˜︁ b) ≥ Dcur then break   
+
+> 8: b
+
+←˜︁ b; Dcur ← D(˜︁ b)   
+
+> 9: end while
+> 10: return b
+
+Stage 2: Joint refinement under standard routing. To account for cross-expert interactions omitted by Stage 1, we run local search over complete allocations via budget-preserving bit transfers: raising expert i
+
+by k bits and lowering expert j by k bits (1 ≤ k ≤ 4). At each step t around the current quantized weights 
+
+θ(t), we separate proposal from acceptance (Algorithm 1). Along active expert selections, reusing P shared projected-gradient probes r(t) 
+
+> s,i
+
+yields u(k) 
+
+> s,i
+
+= ( r(t) 
+
+> s,i
+
+)⊤∆θ+ki and d(k) 
+
+> s,j
+
+= ( r(t) 
+
+> s,j
+
+)⊤∆θ−kj and a local quadratic score capturing both the non-zero first-order gradient g(t) 
+
+> i
+
+= ∇θi D(θ(t)) and pairwise curvature: ˆ︃ 
+
+∆D(k) 
+
+> i,j
+
+=(︁ g(t)
+
+> i
+
+)︁ ⊤∆θ+ki + 12P ∥u(k) 
+
+> i
+
+∥2 +(︁ g(t)
+
+> j
+
+)︁ ⊤∆θ−kj + 12P ∥d(k) 
+
+> j
+
+∥2 + 1
+
+> P
+
+(︁ u(k)
+
+> i
+
+)︁ ⊤d(k) 
+
+> j
+
+. (11) For each k, we shortlist the top 64 upward and downward experts, score pairs with Eq. (11), deduplicate across k to keep the top 32 candidates (Appendix B.2), evaluate them in parallel under exact standard-routing KL D, accept the best strictly improving move, and stop when no candidate improves D.
+
+# 5 Experiments 
+
+5.1 Setup 
+
+We evaluate Qwen3-30B-A3B, Qwen3.5-35B-A3B, and GPT-OSS-20B. We quantize the gate, up, and down projections of routed experts and keep routers and all other weights in their original precision. The candidate set is B = {0, 1, 2, 3, 4 } with group size 128. To isolate the effect of allocation, all allocation methods use the same RTN quantizer. The calibration set consists of 128 sequences of 2,048 tokens drawn from DAPO training prompts with reference-model responses. We report held-out output KL divergence under standard routing and avg@8 accuracy on MATH500, AMC23, and AIME25. Baselines are uniform precision with RTN and GPTQ [Frantar et al., 2023], and GEMQ [Deng et al., 2026]. 
+
+5.2 Main Results 
+
+Table 3 reports avg@8 accuracy across all three models. At an average of 2 bits per expert weight, our allocation loses only 2.10–3.42 percentage points relative to the original models (mean drop 2.96 points), whereas uniform 2-bit RTN collapses on every model. Even using plain RTN, expert-wise allocation beats uniform 2-bit GPTQ by 7.31, 12.07, and 15.76 percentage points across the three models, showing that allocation recovers most low-bit loss with the same quantizer. Under the same RTN quantizer and bit budgets, our method outperforms GEMQ in five of six model– budget settings and leads on AMC23 in every setting. At 2 bits, it beats GEMQ by 6.15 points on Qwen3-30B-A3B and 7.92 points on GPT-OSS-20B (including +14.59 on AIME25); the sole exception is Qwen3.5-35B-A3B at 2 bits, where GEMQ leads by 1.28 points overall. The advantage widens at tighter budgets: at 1.5 bits, our method leads GEMQ by 6.08 points on Qwen3-30B-A3B (still 5.84 points above uniform 2-bit GPTQ) and overtakes GEMQ on Qwen3.5-35B-A3B by 1.23 points, while on GPT-OSS-20B dropping from 2.5 to 2 bits leaves our average unchanged (87.18% → 87.62%) as GEMQ falls by 7.36 points. 9Table 3: Accuracy on three math benchmarks, averaging correctness over eight independent completions per question. Bits is the nominal average routed-expert weight precision; GEMQ and ours use RTN. Bold marks the best result per model and budget. Appendix C gives the scoring details.     
+
+> Model Method Bits Avg@8 accuracy (%)
+
+↑                                                                                                            
+
+> MATH500 AMC23 AIME25 Avg. Qwen3 30B-A3B FP16 16 96.85 98.44 74.17 89.82 Uniform + RTN 276.40 61.25 22.50 53.38 Uniform + GPTQ 290.60 90.00 56.67 79.09 GEMQ 286.89 89.69 64.17 80.25
+> Ours 296.50 96.88 65.83 86.40
+> GEMQ 1.5 86.44 89.69 60.42 78.85
+> Ours 1.5 92.48 95.63 66.67 84.93
+> Qwen3.5 35B-A3B FP16 16 95.98 99.06 84.17 93.07 Uniform + RTN 272.40 70.00 35.00 59.13 Uniform + GPTQ 281.50 91.88 63.33 78.90 GEMQ 293.32 98.44 85.00 92.25 Ours 291.78 99.06 82.08 90.97 GEMQ 1.5 80.48 92.50 81.67 84.88
+> Ours 1.5 86.03 94.38 77.92 86.11
+> GPT-OSS 20B Native MXFP4 495.90 98.75 78.33 90.99 GEMQ 2.5 94.73 96.88 69.58 87.06
+> Ours 2.5 95.18 97.19 69.17 87.18
+> Uniform + RTN 24.40 5.63 0.00 3.34 Uniform + GPTQ 286.40 87.50 41.67 71.86 GEMQ 291.70 92.81 54.58 79.70
+> Ours 296.50 97.19 69.17 87.62
+
+Table 4: Agreement with measured single-expert fixed-route distortion Hi on Qwen3-30B-A3B at INT2 (group size 16, FP16), over all 6,144 experts and 256 sampled responses. Time is measured on four H100 GPUs (excluding model loading).             
+
+> Method Time (min) Spearman Pearson Direct measurement 1040.00 1.000 1.000 Naive aggregated Fisher 3.65 0.902 0.462 Projected Fisher 3.60 0.923 0.935
+
+5.3 Ablations 
+
+Sensitivity target and stage breakdown. Figure 5 evaluates both stages across scoring targets and bit budgets. On OLMoE-1B-7B at 2.5 bits (Figure 5(a)), routing-aware ∑i Di increases held-out KL by 24% over routing-frozen ∑i Hi (0.0519 vs. 0.0417), confirming at the allocation level that uncancelled routing residuals degrade knapsack selection; Stage-1 projected Fisher closes most of the gap (0.0438), and Stage-2 refinement surpasses even exact ∑i Hi (0.0395). Across the 1.5–4-bit sweep (Figure 5(b–c)), Stage-1 projected Fisher outperforms GEMQ across 2–3 bits on OLMoE-1B-7B and at every budget ≤ 3 bits on GPT-OSS-20B, while Stage-2 refinement delivers the largest gains as budgets tighten—cutting KL by 29–33% over Stage 1 at 1.5–2 bits on OLMoE-1B-7B (0.2678 → 0.1900 and 0.1142 → 0.0768, 28–45% below GEMQ) and by 30% at 1.5 bits on GPT-OSS-20B (0.1528 → 0.1076, 48% below GEMQ). 
+
+Cost of estimating each expert’s sensitivity. Table 4 compares the projected Fisher estimator with direct measurement of Hi and with naive gradient aggregation without independent label sampling. Both aggre-gated estimators are nearly 290 × faster than direct single-expert measurement. Naive aggregation preserves ranks reasonably but distorts magnitudes (Pearson 0.462), because cross-token terms do not vanish; projected 10 i            
+
+> Di
+> (aware) i
+> Hi
+> (frozen) Proj. Fisher Ours (Stg 1+2)
+> 0.00 0.02 0.04 0.06
+> Held-out KL  D (nats)
+> 0.0519 0.0417 0.0438
+> 0.0395
+> (a) OLMoE-1B-7B
+> 1.5 2.0 2.5 3.0 3.5 4.0 Average expert bit budget 0.00 0.05 0.10 0.15 0.20 0.25
+> (b) OLMoE-1B-7B
+> GEMQ Proj. Fisher (Stage 1) Ours (Stage 1+2)
+> 1.5 2.0 2.5 3.0 3.5 4.0 Average expert bit budget 0.00 0.05 0.10 0.15 0.20
+> (c) GPT-OSS-20B
+> GEMQ Proj. Fisher (Stage 1) Ours (Stage 1+2)
+
+Figure 5: Ablation of Stage-1 scoring targets and Stage-2 refinement, measured as held-out standard-routing KL D (lower is better). (a) OLMoE-1B-7B at a 2.5-bit budget, comparing measured routing-aware ∑i Di,measured routing-frozen ∑i Hi (dashed line), Stage-1 projected Fisher ∑i˜︁ Hi, and Stage-1+2 refinement. (b–c) Budget sweep (1.5–4 bits) on OLMoE-1B-7B and GPT-OSS-20B comparing GEMQ, Stage-1 projected Fisher, and Stage-1+2 refinement. 0 8 16 24 32 
+
+> Iteration steps
+> 0.040 0.048 0.056 0.064
+> KL with the original model
+
+GPT-OSS-20B, 2-bit budget      
+
+> 0816 24 32 40
+> Iteration steps
+> 0.112 0.120 0.128 0.136 0.144
+
+Qwen3-30B-A3B, 1.5-bit budget 
+
+Figure 6: KL with the original model during refinement. Step 0 is the Stage-1 initialization; each iteration step evaluates at most 32 candidate allocations and leaves the curve flat when none of them improves on the incumbent. Left: GPT-OSS-20B at a 2-bit budget, calibration-panel KL 0.0691 → 0.0401 ( −42%) over 35 steps. Right: Qwen3-30B-A3B at a 1.5-bit budget, held-out KL 0.1443 → 0.1086 ( −25%), still improving at the 40-step cap (1,281 KL evaluations, 27.7 GPU-hours on H20). Fisher removes them in expectation and achieves a Pearson correlation of 0.935. Rank agreement is limited mainly by numerical noise in the FP16 measurement of Hi: on 48 experts, subtracting the measured noise floor raises the Spearman correlation from 0.92 to 0.985. 
+
+Effect of joint refinement. Figure 6 confirms that interactions omitted by Stage 1 remain substantial at low budgets: refinement cuts GPT-OSS-20B KL by 42%, mostly within ten steps. On Qwen3-30B-A3B, gains scale with budget tightness: at 2 bits Stage 1 is already near-optimal (0.0451 → 0.0446, −1.1% in 13 converged steps), whereas at 1.5 bits refinement removes 25% of held-out KL and is still improving at 40 steps. Refinement thus helps most where additive scoring is weakest. 
+
+5.4 Serving Throughput 
+
+We implement mixed-precision expert execution in vLLM with packed weights and the Marlin backend (W4A16 and mixed precision) on one H100 80 GB GPU under identical prompts, greedy decoding, FP16 KV cache, and equal total memory (Appendix C). Mixed precision reaches 1,254.6 output tokens/s—2.47 ×
+
+FP16, 1.56 × FP8 W8A8, and 1.12 × W4A16 (Table 5)—while its smaller footprint expands KV-cache capacity, eliminates preemptions, and lowers p95 latency by 7.3% over W4A16 (including memory-capacity and scheduling effects). Because residency and kernel dispatch depend only on the precision histogram rather 11 Table 5: Serving comparison on Qwen3-30B-A3B under an equal total GPU-memory budget, with 8,192 input tokens, 2,048 output tokens, and 60 concurrent requests. Both W4A16 and mixed precision execute with the Marlin backend in vLLM.                                         
+
+> Metric FP16 FP8 W8A8 W4A16 (Marlin) Mixed (avg. 2-bit) Model residency (GiB) 56.88 29.04 17.22 11.56
+> KV-cache capacity (GiB) 11.47 39.31 51.12 56.77
+> Output throughput (tokens/s) 508.9 ±5.7 804.0 ±3.4 1118.9 ±5.1 1254 .6±5.5
+> Throughput relative to FP16 1.00 ×1.58 ×2.20 ×2.47 ×
+> p95 time to first token (s) 204.59 105.17 19.49 19.14
+> p95 request latency (s) 240.88 153.01 105.94 98.25
+> Preemptions per cohort 11 10 60
+
+than which expert receives which precision, these timings hold for any allocation sharing the same bit distribution. 
+
+# 6 Related Work 
+
+Sensitivity estimation for mixed-precision quantization. Direct estimators quantize one module at a time to measure output change [Li et al., 2025]. Production toolkits treat gradient scores as faster substitutes: ModelOpt’s AutoQuantize contrasts 16-minute gradient scoring with 14-hour KL measurement on a 35B MoE model and notes cross-module interactions as open [Model Optimizer Team, 2026]. Prior scalable proxies use activation statistics [Lin et al., 2024], first-order or Taylor expansions [Li et al., 2023], Hessian spectra/traces [Dong et al., 2019, 2020], and Fisher information [Kim et al., 2024]; see also Nagel et al. [2021], Li et al. [2021]. Designed to approximate directly measured output change, these gradient scores in MoE actually estimate fixed-route distortion—a deviation that helps at low precision. 
+
+Quantization of MoE models. Granularity studies show MoE components require heterogeneous preci-sions [Li et al., 2025], and MoEQuant mitigates calibration–routing mismatch via expert-balanced sampling and affinity-guided quantization [Chen et al., 2025]. For mixed-precision allocation, MC-MoE uses linear programming [Huang et al., 2024], MxMoE balances sensitivity, activation frequency, and hardware cost [Du-anmu et al., 2025], GEMQ pairs global Fisher allocation with router fine-tuning [Deng et al., 2026], and Park et al. [2026] align quantized routing to the original model. Whereas prior work treats routing shifts as errors to prevent or repair, our decomposition shows that at low precision the joint routing residual is small because single-expert routing effects largely cancel. 
+
+# 7 Conclusion 
+
+We studied what sensitivity signal should guide mixed-precision allocation in MoE models. While summing single-expert distortions under standard routing can rank joint allocations poorly, freezing the original routing during single-expert measurement predicts joint distortion far better. Decomposing distortion into a fixed-route component and a routing residual explains why: single-expert routing residuals largely cancel across experts, whereas fixed-route distortion dominates at low precision. Guided by this insight, our two-stage allocator—combining Fisher-based fixed-route initialization with joint refinement—achieves strong low-bit accuracy and substantial serving throughput gains. 
+
+# References 
+
+Zhixuan Chen, Xing Hu, Dawei Yang, Zukang Xu, Xu Chen, Zhihang Yuan, Sifan Zhou, and Jiangyong Yu. MoEQuant: Enhancing quantization for mixture-of-experts large language models via expert-balanced sampling and affinity guidance. In Proceedings of the 42nd International Conference on Machine Learning ,volume 267 of Proceedings of Machine Learning Research , pages 8245–8260. PMLR, 2025. URL https: //proceedings.mlr.press/v267/chen25aa.html .12 Jianing Deng, Song Wang, Dongwei Wang, Zijie Liu, Tianlong Chen, Huanrui Yang, and Jingtong Hu. GEMQ: Global expert-level mixed-precision quantization for MoE LLMs. arXiv preprint arXiv:2605.23078 , 2026. URL https://arxiv.org/abs/2605.23078 . ICML 2026. Zhen Dong, Zhewei Yao, Amir Gholami, Michael W. Mahoney, and Kurt Keutzer. HAWQ: Hessian AWare quantization of neural networks with mixed-precision. In Proceedings of the IEEE/CVF International Conference on Computer Vision (ICCV) , pages 293–302, 2019. URL https: //openaccess.thecvf.com/content_ICCV_2019/html/Dong_HAWQ_Hessian_AWare_Quantization_of_ Neural_Networks_With_Mixed-Precision_ICCV_2019_paper.html .Zhen Dong, Zhewei Yao, Daiyaan Arfeen, Amir Gholami, Michael W. Mahoney, and Kurt Keutzer. HAWQ-V2: Hessian aware trace-weighted quantization of neural networks. In Advances in Neural Informa-tion Processing Systems , volume 33, 2020. URL https://proceedings.neurips.cc/paper/2020/hash/ d77c703536718b95308130ff2e5cf9ee-Abstract.html .Haojie Duanmu, Xiuhong Li, Zhihang Yuan, Size Zheng, Jiangfei Duan, Xingcheng Zhang, and Dahua Lin. MxMoE: Mixed-precision quantization for MoE with accuracy and performance co-design. In Proceedings of the 42nd International Conference on Machine Learning , volume 267 of Proceedings of Machine Learning Research ,pages 14793–14806. PMLR, 2025. URL https://proceedings.mlr.press/v267/duanmu25a.html .William Fedus, Barret Zoph, and Noam Shazeer. Switch transformers: Scaling to trillion parameter models with simple and efficient sparsity. Journal of Machine Learning Research , 23(120):1–39, 2022. URL https: //jmlr.org/papers/v23/21-0998.html .Fireworks AI. Measuring LLM quantization quality with KL divergence. Fireworks AI research blog, August 2024. URL https://fireworks.ai/research/llm-quantization-quality-kl-divergence . Accessed 2026-11-17. Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. GPTQ: Accurate post-training quantization for generative pre-trained transformers. In The Eleventh International Conference on Learning Representations ,2023. URL https://arxiv.org/abs/2210.17323 .Wei Huang, Yue Liao, Jianhui Liu, Ruifei He, Haoru Tan, Shiming Zhang, Hongsheng Li, Si Liu, and Xiaojuan Qi. MC-MoE: Mixture compressor for mixture-of-experts LLMs gains more. arXiv preprint arXiv:2410.06270 ,2024. URL https://arxiv.org/abs/2410.06270v1 .Sehoon Kim, Coleman Richard Charles Hooper, Amir Gholami, Zhen Dong, Xiuyu Li, Sheng Shen, Michael W. Mahoney, and Kurt Keutzer. SqueezeLLM: Dense-and-sparse quantization. In Proceedings of the 41st International Conference on Machine Learning , volume 235 of Proceedings of Machine Learning Research , pages 23901–23923. PMLR, 2024. URL https://proceedings.mlr.press/v235/kim24f.html .Pingzhi Li, Xiaolong Jin, Zhen Tan, Yu Cheng, and Tianlong Chen. QuantMoE-Bench: Examining post-training quantization for mixture-of-experts. arXiv preprint arXiv:2406.08155 , 2025. URL https://arxiv. org/abs/2406.08155v2 . Version 2, revised February 25, 2025; first submitted June 12, 2024. Shiyao Li, Xuefei Ning, Ke Hong, Tengxuan Liu, Luning Wang, Xiuhong Li, Kai Zhong, Guohao Dai, Huazhong Yang, and Yu Wang. LLM-MQ: Mixed-precision quantization for efficient LLM deployment. In 
+
+NeurIPS 2023 Third Workshop on Efficient Natural Language and Speech Processing (ENLSP-III) , 2023. URL 
+
+https://neurips2023-enlsp.github.io/papers/paper_4.pdf .Yuhang Li, Ruihao Gong, Xu Tan, Yang Yang, Peng Hu, Qi Zhang, Fengwei Yu, Wei Wang, and Shi Gu. BRECQ: Pushing the limit of post-training quantization by block reconstruction. In International Conference on Learning Representations , 2021. URL https://openreview.net/forum?id=POWv6hDd9XH .Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen Wang, Guangxuan Xiao, Xingyu Dang, Chuang Gan, and Song Han. AWQ: Activation-aware weight quantiza-tion for on-device LLM compression and acceleration. In Proceedings of Machine Learning and Systems , volume 6, 2024. URL https://proceedings.mlsys.org/paper_files/paper/2024/hash/ 42a452cbafa9dd64e9ba4aa95cc1ef21-Abstract-Conference.html .13 Model Optimizer Team. AutoQuantize: A fast automatic mixed-precision assignment. NVIDIA Model Optimizer technical announcement, August 2026. URL https://nvidia.github.io/Model-Optimizer/ announcements/20260824-autoquantize.html . Accessed 2026-11-17. Markus Nagel, Marios Fournarakis, Rana Ali Amjad, Yelysei Bondarenko, Mart van Baalen, and Tijmen Blankevoort. A white paper on neural network quantization. arXiv preprint arXiv:2106.08295 , 2021. URL 
+
+https://arxiv.org/abs/2106.08295 .Hancheol Park, Geonho Lee, Tairen Piao, and Tae-Ho Kim. Value-and-structure alignment for routing-consistent quantization of mixture-of-experts models. arXiv preprint arXiv:2606.05688 , 2026. URL https: //arxiv.org/abs/2606.05688 .Oliver Sieberling, Denis Kuznedelev, Eldar Kurtic, and Dan Alistarh. EvoPress: Accurate dynamic model compression via evolutionary search. In Proceedings of the 42nd International Conference on Machine Learning ,volume 267 of Proceedings of Machine Learning Research . PMLR, 2025. Kuan Wang, Zhijian Liu, Yujun Lin, Ji Lin, and Song Han. HAQ: Hardware-aware automated quantization with mixed precision. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR) , pages 8604–8612, 2019. Junhao Xu, Jianwei Yu, Shoukang Hu, Xunying Liu, and Helen Meng. Mixed precision low-bit quantization of neural network language models for speech recognition. arXiv preprint arXiv:2112.11438 , 2021. URL 
+
+https://arxiv.org/abs/2112.11438 .Junchen Zhao, Ali Derakhshan, Jayden Kana, Hyman Junhao Dong, Sangeetha Abdu Jyothi, and Ian Harris. CoopQ: Cooperative game inspired layerwise mixed precision quantization for LLMs. arXiv preprint arXiv:2509.15455 , 2025. 14 A MoE Layer Notation and Expansion of Interaction Terms 
+
+Effect of upstream quantization on an MoE layer’s output. Consider an MoE layer ℓ with Nℓ experts 
+
+{Eℓ,i}Nℓ 
+
+> i=1
+
+and a Top-K router. For an input hidden state h, the router computes logits Wℓh and selects experts through Iℓ,i(h) = 1[i ∈ TopK (Wℓh)] . Given an indicator vector I with K active entries, the gate coefficients and layer output are 
+
+αℓ,i(h; I) = Ii exp [( Wℓh)i]
+
+∑j Ij exp [( Wℓh)j] , Mℓ(h; I) = 
+
+> Nℓ
+
+# ∑
+
+> i=1
+
+αℓ,i(h; I) Eℓ,i(h)
+
+(for full-expert softmax routers, the denominator is ∑j exp [( Wℓh)j] and the same decomposition applies). Holding layer ℓ itself unquantized, upstream quantization perturbs its input hidden state from hℓ to ˆhℓ,changing the output from yℓ = Mℓ(︁ hℓ; Iℓ(hℓ))︁ to ˆ yℓ = Mℓ(︁ ˆhℓ; Iℓ( ˆhℓ))︁ . Freezing expert selections to the original mask Iℓ(hℓ) as in Section 2.2 and inserting that fixed-route output as an intermediate term splits the upstream-induced change exactly: ˆyℓ − yℓ = Mℓ(︁ ˆhℓ; Iℓ(hℓ))︁ − M ℓ(︁ hℓ; Iℓ(hℓ))︁ ⏞ ⏟⏟ ⏞
+
+> fixed-route effect
+
++ Mℓ(︁ ˆhℓ; Iℓ( ˆhℓ))︁ − M ℓ(︁ ˆhℓ; Iℓ(hℓ))︁ ⏞ ⏟⏟ ⏞
+
+> routing-induced effect
+
+. (A1) Applying this selection freezing at every layer defines the fixed-route model of Eq. (3). 
+
+Interaction orders. The aggregate interactions in Eq. (5) admit anchored expansions: 
+
+IH (S) = ∑
+
+> i<ji,j∈S
+
+Hij + ∑
+
+> i<j<ki,j,k∈S
+
+Hijk + · · · , IR(S) = ∑
+
+> i<ji,j∈S
+
+Rij + ∑
+
+> i<j<ki,j,k∈S
+
+Rijk + · · · ,where, for example, Hij = H({i, j}) − H(i) − H(j) and Rij = R({i, j}) − R(i) − R(j), and higher-order terms are defined by inclusion–exclusion. The expansions are exact and include every order up to |S|.
+
+# B Fisher Approximation of Fixed-Route Distortion 
+
+The single-expert fixed-route distortion is 
+
+Hi(b) = ExEy∼p0(·| x)[︂ log p0(y | x) − log pfix  
+
+> i,b
+
+(y | x)]︂ .Expanding log pfix  
+
+> i,b
+
+to second order around the original weights, where the fixed-route model coincides with 
+
+p0, gives 
+
+Hi(b) ≈ − ExEp0[︁ ∇θi log p0]︁ ⊤∆θi(b) − 12 ∆θi(b)⊤ ExEp0[︂ ∇2 
+
+> θi
+
+log p0]︂ ∆θi(b),where derivatives are taken through the fixed-route model. Normalization of p0 implies Ey∼p0 [∇θi log p0(y |
+
+x)] = 0, so the first-order term vanishes. Under standard regularity conditions, the information-matrix identity gives −Ep0 [∇2 log p0] = Ep0 [∇ log p0∇ log p⊤ 
+
+> 0
+
+], which yields Eq. (8). 
+
+B.1 Unbiasedness of the Projected Fisher Score 
+
+Fix the contexts and original selections, and write as,t = ∇θi log pfix  
+
+> θ0
+
+(ys,t | xs,<t)⊤∆θi(b). Then (︁˜︁ 
+
+g ⊤
+
+> g,i
+
+∆θi(b))︁ 2 = 1
+
+B ∑ 
+
+> s,s′∈G g
+
+1
+
+√Ts Ts′
+
+> Ts
+
+# ∑
+
+> t=1
+> Ts′
+
+# ∑ 
+
+> t′=1
+
+as,t as′,t′ .15 Since the fixed-route model equals p0 at θ0 and ys,t ∼ p0(· | xs,<t), each as,t has zero mean. Labels at different positions are sampled independently while the prefixes are held fixed, so E[as,t as′,t′ ] = 0 whenever 
+
+(s, t)̸ = ( s′, t′). Therefore 
+
+E[︂˜︁ Hi(b)]︂ = 12GB 
+
+> G
+
+# ∑
+
+> g=1
+
+# ∑
+
+> s∈G g
+
+1
+
+TsTs
+
+# ∑
+
+> t=1
+
+E[︂ a2
+
+> s,t
+
+]︂ = 12 ∆θi(b)⊤ ¯Fii ∆θi(b),where ¯ Fii is the calibration-set Fisher block, equally weighted per sequence and per token. 
+
+B.2 Local Quadratic Proposal for Joint Refinement 
+
+At refinement iteration t with current allocation b(t) and quantized weights θ(t), changing expert i by ±k bits (1 ≤ k ≤ kmax , restricted to B) perturbs its weights by ∆θ±ki = Qb(t) 
+
+> i±k
+
+(θ0, i) − Qb(t)
+
+> i
+
+(θ0, i ). Under the current expert selections, we approximate each single-expert change by a local quadratic: ˆ︃ 
+
+∆D±ki =(︁ g(t)
+
+> i
+
+)︁ ⊤∆θ±ki + 12(︁ ∆θ±ki)︁ ⊤ F(t) 
+
+> ii
+
+∆θ±ki , g(t) 
+
+> i
+
+= ∇θi D(θ)⃓⃓ θ=θ(t) ,where F(t) 
+
+> ii
+
+is the Fisher block at θ(t) and the first-order term generally does not vanish away from θ0. Using 
+
+P shared projected-gradient probes r(t) 
+
+> s,i
+
+, we write u(k) 
+
+> s,i
+
+= ( r(t) 
+
+> s,i
+
+)⊤∆θ+ki and d(k) 
+
+> s,j
+
+= ( r(t) 
+
+> s,j
+
+)⊤∆θ−kj , so that the quadratic terms evaluate as ∥u(k) 
+
+> i
+
+∥2/(2P) and ∥d(k) 
+
+> j
+
+∥2/(2P) without forming Fisher matrices. For each k, we shortlist the m increases and m decreases with the smallest predicted distortion changes, pair distinct experts 
+
+(i, j) with local cross-term ˆ︃ 
+
+∆D(k) 
+
+> i,j
+
+=ˆ︃ ∆D+ki +ˆ︃ ∆D−kj + 1
+
+> P
+
+(︁ u(k)
+
+> i
+
+)︁ ⊤d(k) 
+
+> j
+
+,merge and deduplicate across k ∈ { 1, . . . , kmax }, and evaluate the q best-scoring candidates in parallel under exact standard-routing KL D. All experiments use kmax = 4, m = 64, and q = 32. 
+
+# C Experimental Details 
+
+Analysis protocol. The analysis of Sections 2.2 and 3 quantizes the gate, up, and down projections of routed experts with row-wise asymmetric RTN, grouped along the input channels. OLMoE-1B-7B-0125-Instruct (64 experts, top-8), Qwen3-30B-A3B (128, top-8) and Qwen3.5-35B-A3B (256, top-8) use INT4 with group size 128 and FP16 activations; GPT-OSS-20B (32, top-4) runs in BF16 with natively MXFP4 experts, so we take the dequantized MXFP4 weights as the reference model and quantize at INT2 with group size 16. Distortions are token-level full-vocabulary KL divergences accumulated in FP64 over 256 model-generated responses, averaged within a response and then with equal weight across responses. We measure every single expert (1,024, 6,144, 10,240, and 768 respectively) and 100 joint configurations, each quantizing half of the experts, with configurations and contexts frozen across all measurements. Each run verifies bitwise agreement of a routing-frozen no-op pass, a suffix replay, and weight restoration. The dense counterparts in Figure 1(a) follow the same protocol with one layer’s complete MLP as the quantization unit: Qwen3-1.7B (28 layers), Llama-3.1-8B-Instruct (32) and Qwen3-32B (64) in FP16 at INT4 with group size 128, each scored on its own 256 greedily generated responses, every single layer measured plus 100 random configurations quantizing half of the layers. Dense models have no routing, so H and D coincide and only D is reported. For allocation budgets in Eq. (2), we use nominal bit widths 
+
+c(b) = b ∈ { 0, 1, 2, 3, 4 } so that ±k-bit transfers preserve the average budget exactly; for actual storage under group size 128, FP16 group scales and zero points add 0.25 effective bits per non-pruned weight, which is included in the model residency numbers of Table 5. 
+
+Evaluation and scoring. All methods and reference models use the same scoring rule: we extract the last complete \boxed or \fbox answer from the reasoning content followed by the response, and apply a math verifier. If no complete box exists, the original grade is retained; an empty complete box is graded incorrect. This rule also accepts boxed answers in unfinished reasoning. 16 Serving setup. We compare FP16, FP8 W8A8, uniform expert W4A16, and mixed-precision expert quanti-zation with a nominal average of 2 bits, using group-128 RTN for the mixed configuration. All configurations run sequentially on the same NVIDIA H100 80 GB GPU with vLLM 0.8.5 and tensor parallelism 1. Each repetition submits a cohort of 60 requests, each with 8,192 input tokens and exactly 2,048 generated tokens, using identical WikiText prompts, greedy decoding, FP16 KV cache, matched scheduling and CUDA Graph settings, and prefix caching disabled. Each configuration receives the same 90% device-memory budget with an additional 2 GiB safety reserve; the remaining memory is assigned to the KV cache through native profiling. We run one warm-up cohort followed by five measured cohorts; model residency counts model tensors and quantization metadata, and the preemption counts were identical across all five. Throughput is total generated tokens divided by cohort completion time, reported as mean and sample standard deviation; latency percentiles pool the 300 measured requests per configuration. Timing excludes model loading and HTTP transport. 17
