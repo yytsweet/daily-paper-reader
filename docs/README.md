@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-19</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-20</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 19 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-19 18:41:44 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-20 18:41:37 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,9 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日精选 19 篇 VLA 与机器人学习论文，精读 7 篇、速读 12 篇，聚焦动作分块与快速模仿学习。</p>
-<p>最值得关注两条：交互引导自适应动作分块（8.0）与分钟级真机模仿学习（8.0），另有 SAVER 示范异常诊断和 LLM-Agent 权重空间持续学习同为 8.0。</p>
-<p>普通读者可先读精读两篇，重点看动作分块策略和分钟级模仿学习，再按需查看速读。</p>
+<p>今日完成19篇论文筛选，其中精读7篇、速读12篇，涵盖世界动作模型、实时通用机器人智能体与灵巧操作等方向。最值得关注的是两篇8.0分精读：WorldMemory将回忆与预测统一到世界动作模型中，Lento 1.0借助极简完备接口实现实时通用机器人智能体；速读中Bri4Dge用4D点引导把推理与预测衔接起来。普通读者可先读这两篇精读以建立整体认知，再按兴趣选读速读中的多时间尺度协调与动作生成解耦思路。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -83,9 +81,9 @@
     <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="How Far Next: Interaction-Guided Adaptive Action Chunking for Vision-Language-Action Policies">How Far Next: Interaction-Guided Adaptive Action Chunking for Vision-Language-Action Policies</span></li><li><span class="dpr-home-dashboard-paper-title" title="Live Imitation: Robot Learning in Minutes">Live Imitation: Robot Learning in Minutes</span></li><li><span class="dpr-home-dashboard-paper-title" title="Visual State-Attention Stagnation for Detecting and Escaping VLA Failures">Visual State-Attention Stagnation for Detecting and Escaping VLA Failures</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="WorldMemory: Unifying Recall and Prediction in World Action Models">WorldMemory: Unifying Recall and Prediction in World Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="Lento 1.0: Unlocking Real-time Generalist Robot-Use Agents via Minimal-Complete Interfaces">Lento 1.0: Unlocking Real-time Generalist Robot-Use Agents via Minimal-Complete Interfaces</span></li><li><span class="dpr-home-dashboard-paper-title" title="Thinker-RSI: A Self-Improving Agentic Harness for Humanoid Robot">Thinker-RSI: A Self-Improving Agentic Harness for Humanoid Robot</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>4</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>3</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>6</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>1</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -96,7 +94,7 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="SAVER: Leveraging Successful Demonstrations for Anomaly Diagnosis and Factor-Guided VLA Execution Recovery">SAVER: Leveraging Successful Demonstrations for Anomaly Diagnosis and Factor-Guided VLA Execution Recovery</span></li><li><span class="dpr-home-dashboard-paper-title" title="Brain-VPA: A Unified Eight-Part Cortico-Cerebellar Architecture for Multi-Rate Embodied Control">Brain-VPA: A Unified Eight-Part Cortico-Cerebellar Architecture for Multi-Rate Embodied Control</span></li><li><span class="dpr-home-dashboard-paper-title" title="Learn, Then Edit: LLM-Agent Weight-Space Programming for Continual VLA Learning">Learn, Then Edit: LLM-Agent Weight-Space Programming for Continual VLA Learning</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Bri4Dge: Bridging Agent Reasoning with World Model Prediction through 4D Point Steering">Bri4Dge: Bridging Agent Reasoning with World Model Prediction through 4D Point Steering</span></li><li><span class="dpr-home-dashboard-paper-title" title="Beyond Temporal Compression: Accelerating Visuomotor Policy Execution through Multi-Timescale Coordination">Beyond Temporal Compression: Accelerating Visuomotor Policy Execution through Multi-Timescale Coordination</span></li><li><span class="dpr-home-dashboard-paper-title" title="Sys0.5: Decoupling Action Generation from Physical Execution for Dexterous Manipulation">Sys0.5: Decoupling Action Generation from Physical Execution for Dexterous Manipulation</span></li></ul>
   </div>
   <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>12</strong></span></div>
 </section>
