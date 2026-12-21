@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-20</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-21</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 19 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-20 18:41:37 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-21 19:19:00 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日完成19篇论文筛选，其中精读7篇、速读12篇，涵盖世界动作模型、实时通用机器人智能体与灵巧操作等方向。最值得关注的是两篇8.0分精读：WorldMemory将回忆与预测统一到世界动作模型中，Lento 1.0借助极简完备接口实现实时通用机器人智能体；速读中Bri4Dge用4D点引导把推理与预测衔接起来。普通读者可先读这两篇精读以建立整体认知，再按兴趣选读速读中的多时间尺度协调与动作生成解耦思路。</p>
+<p>今日共处理19篇论文，精读7篇、速读12篇，重点聚焦MoE量化校准与灵巧VLA两大高分方向。《No Expert Left Behind》从路由器本身出发校准MoE量化（9.0/10），《DexPrism》把示教未来解耦为潜在预期与流修正（9.0/10），两者并列今日最高分，值得优先精读。普通读者可先读这两篇的摘要与结论，再按需跟进速读中的在线目标重绑定与混合具身数据增强思路。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -81,9 +81,9 @@
     <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="WorldMemory: Unifying Recall and Prediction in World Action Models">WorldMemory: Unifying Recall and Prediction in World Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="Lento 1.0: Unlocking Real-time Generalist Robot-Use Agents via Minimal-Complete Interfaces">Lento 1.0: Unlocking Real-time Generalist Robot-Use Agents via Minimal-Complete Interfaces</span></li><li><span class="dpr-home-dashboard-paper-title" title="Thinker-RSI: A Self-Improving Agentic Harness for Humanoid Robot">Thinker-RSI: A Self-Improving Agentic Harness for Humanoid Robot</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="No Expert Left Behind: Calibrating MoE Quantization from the Router Itself">No Expert Left Behind: Calibrating MoE Quantization from the Router Itself</span></li><li><span class="dpr-home-dashboard-paper-title" title="DexPrism: Decoupling Demonstration Futures into Latent Anticipation and Flow Correction for Dexterous VLAs">DexPrism: Decoupling Demonstration Futures into Latent Anticipation and Flow Correction for Dexterous VLAs</span></li><li><span class="dpr-home-dashboard-paper-title" title="TacFRS: Plug-in Flow Reversal for High-Frequency Tactile Revision of VLA Models">TacFRS: Plug-in Flow Reversal for High-Frequency Tactile Revision of VLA Models</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>6</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>4</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>3</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,9 +94,9 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Bri4Dge: Bridging Agent Reasoning with World Model Prediction through 4D Point Steering">Bri4Dge: Bridging Agent Reasoning with World Model Prediction through 4D Point Steering</span></li><li><span class="dpr-home-dashboard-paper-title" title="Beyond Temporal Compression: Accelerating Visuomotor Policy Execution through Multi-Timescale Coordination">Beyond Temporal Compression: Accelerating Visuomotor Policy Execution through Multi-Timescale Coordination</span></li><li><span class="dpr-home-dashboard-paper-title" title="Sys0.5: Decoupling Action Generation from Physical Execution for Dexterous Manipulation">Sys0.5: Decoupling Action Generation from Physical Execution for Dexterous Manipulation</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="SemAct-VLA: Causal Mask-to-Action Tuning for Online Target Rebinding">SemAct-VLA: Causal Mask-to-Action Tuning for Online Target Rebinding</span></li><li><span class="dpr-home-dashboard-paper-title" title="Mix and Match: Amplifying Human Demonstrations with Mixed-Embodiment Data">Mix and Match: Amplifying Human Demonstrations with Mixed-Embodiment Data</span></li><li><span class="dpr-home-dashboard-paper-title" title="TATE: Teleoperation-Anchored Transformation of Egocentric Data for Robot Learning">TATE: Teleoperation-Anchored Transformation of Egocentric Data for Robot Learning</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>12</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>8</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>4</strong></span></div>
 </section>
 </div>
 
