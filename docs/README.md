@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-21</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-22</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 19 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 22 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>10</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-21 19:19:00 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-22 19:38:25 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日共处理19篇论文，精读7篇、速读12篇，重点聚焦MoE量化校准与灵巧VLA两大高分方向。《No Expert Left Behind》从路由器本身出发校准MoE量化（9.0/10），《DexPrism》把示教未来解耦为潜在预期与流修正（9.0/10），两者并列今日最高分，值得优先精读。普通读者可先读这两篇的摘要与结论，再按需跟进速读中的在线目标重绑定与混合具身数据增强思路。</p>
+<p>今日精选22篇论文，精读10篇，聚焦具身智能与机器人操作、低比特LLM量化两大前沿方向。最值得关注的是：Ego-LAM（9.0分）用第一人称人类视频学习动作潜空间，MirrorQuant（9.0分）用可学习Householder旋转改进低比特量化；速读中VLA动作对齐与闭环操作方向同样亮眼。普通读者可先精读这两篇高分论文，再关注VLA（视觉-语言-动作模型）在机器人操作上的通用化进展。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -78,12 +78,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">7 篇</strong>
+    <strong class="dpr-home-dashboard-count">10 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="No Expert Left Behind: Calibrating MoE Quantization from the Router Itself">No Expert Left Behind: Calibrating MoE Quantization from the Router Itself</span></li><li><span class="dpr-home-dashboard-paper-title" title="DexPrism: Decoupling Demonstration Futures into Latent Anticipation and Flow Correction for Dexterous VLAs">DexPrism: Decoupling Demonstration Futures into Latent Anticipation and Flow Correction for Dexterous VLAs</span></li><li><span class="dpr-home-dashboard-paper-title" title="TacFRS: Plug-in Flow Reversal for High-Frequency Tactile Revision of VLA Models">TacFRS: Plug-in Flow Reversal for High-Frequency Tactile Revision of VLA Models</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Ego-LAM: Learning Action-Grounded Latent Actions from Egocentric Human Videos for Robot Manipulation">Ego-LAM: Learning Action-Grounded Latent Actions from Egocentric Human Videos for Robot Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="MirrorQuant: Learnable Householder Rotations for Low-Bit LLM Quantization">MirrorQuant: Learnable Householder Rotations for Low-Bit LLM Quantization</span></li><li><span class="dpr-home-dashboard-paper-title" title="A2-VLA: Ambiguity-Awareness for Vision-Language-Action Policies">A2-VLA: Ambiguity-Awareness for Vision-Language-Action Policies</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>4</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>3</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>8</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>2</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,7 +94,7 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="SemAct-VLA: Causal Mask-to-Action Tuning for Online Target Rebinding">SemAct-VLA: Causal Mask-to-Action Tuning for Online Target Rebinding</span></li><li><span class="dpr-home-dashboard-paper-title" title="Mix and Match: Amplifying Human Demonstrations with Mixed-Embodiment Data">Mix and Match: Amplifying Human Demonstrations with Mixed-Embodiment Data</span></li><li><span class="dpr-home-dashboard-paper-title" title="TATE: Teleoperation-Anchored Transformation of Egocentric Data for Robot Learning">TATE: Teleoperation-Anchored Transformation of Egocentric Data for Robot Learning</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="ActAlign: Action-Aware Representation Alignment for Generalizable Vision-Language-Action Models">ActAlign: Action-Aware Representation Alignment for Generalizable Vision-Language-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="Antaedon - React Like a Human, Act One Step at a Time - From Next-Token Prediction to Closed-Loop Robot Manipulation">Antaedon - React Like a Human, Act One Step at a Time - From Next-Token Prediction to Closed-Loop Robot Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="Emerge-Harness: Harnessing Skill-Specialized VLA for Robot Use Agent System">Emerge-Harness: Harnessing Skill-Specialized VLA for Robot Use Agent System</span></li></ul>
   </div>
   <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>8</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>4</strong></span></div>
 </section>

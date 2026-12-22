@@ -1,0 +1,605 @@
+Title: MoE-Suika: Reusing Quantized Draft Weights for Lossless MoE Expert Offloading
+
+URL Source: https://arxiv.org/pdf/2612.32217v1
+
+Published Time: Tue, 22 Dec 2026 02:27:25 GMT
+
+Number of Pages: 16
+
+Markdown Content:
+# MoE-Suika: Reusing Quantized Draft Weights for Lossless MoE Expert Offloading 
+
+Peirui Liu 
+
+lpr2333@sjtu.edu.cn Shanghai Jiao Tong University Shanghai, China 
+
+Jiacheng Liu 
+
+liujiacheng@sjtu.edu.cn Shanghai Jiao Tong University Shanghai, China 
+
+Han Yang 
+
+yanghanyh@sjtu.edu.cn Shanghai Jiao Tong University Shanghai, China 
+
+Haozhe Wei 
+
+forgiving@sjtu.edu.cn Shanghai Jiao Tong University Shanghai, China 
+
+Wenfeng Wang 
+
+wangwenfeng@sjtu.edu.cn Shanghai Jiao Tong University Shanghai, China 
+
+Xiaofeng Hou *
+
+hou-xf@cs.sjtu.edu.cn Shanghai Jiao Tong University Shanghai, China 
+
+Abstract 
+
+Expert offloading lets a GPU serve a mixture-of-experts (MoE) model whose weights exceed device memory, but host-to-device (H2D) transfers over PCIe can limit throughput. Some speculative offloading systems already keep a quantized copy of the model on the GPU to predict expert activations. Independent lossless codecs ignore the information this copy provides about the target weights. We present MoE-Suika, a system that reuses the resident draft as side information .For each missing expert, the host sends only the residual in-formation needed to recover the original weights bit for bit. MoE-Suika uses each weight’s quantization code and group scale to predict its native representation. On Qwen3-30B-A3B, the compact layout uses 7.82 bits per target weight, excluding the resident draft. Cache hits avoid transfers but still require restoration. To reduce this cost, MoE-Suika pro-vides a block-parallel layout that reduces median restora-tion time per Qwen3 expert from 47.4 to 10.3 μs (4 .6×) on the RTX 5090. A startup probe selects a layout based on link bandwidth, cache capacity, and restoration cost. Across nine model–GPU combinations, MoE-Suika achieves 1 .07 ×–1.51 × the complete-request throughput of the fastest baseline in each comparison. 
+
+1 Introduction 
+
+Mixture-of-experts (MoE) models activate few experts per to-ken but require access to the entire expert bank. For instance, Mixtral-8x7B [15] and Qwen3-30B-A3B [30] store 84 GiB and 54 GiB of expert weights respectively, exceeding typical 24 to 40 GiB GPU capacities. Memory-constrained deploy-ments must therefore offload cold experts to host memory and cache only a hot working set on the GPU [7, 29]. Conse-quently, host-to-device (H2D) PCIe bandwidth bottlenecks token generation, as invoking an uncached expert stalls the GPU during weight transfer. To mitigate this, modern run-times predict expert routing to prefetch parameters [9, 14, 24], 
+
+> *
+
+Xiaofeng Hou is the corresponding author. Multi-step (Exact) 1-step Sync / Lossy Lookahead & exactness Low Medium High Effective GPU expert cache capacity Ideal: lookahead + high exact residency MoE-Suika (ours) Draft-conditioned offloading Specter  
+
+> Lookahead offload
+> W4 predictor uses VRAM Demand offload
+> (vLLM, SGLang)
+> Independent lossless
+> (DFloat11, ZipMoE) Lossy quant. offload
+> (MoE-APEX: inexact)
+
+(a) MoE offloading design space. Lookahead offload   
+
+> (16.0 bpw) W4 predictor
+> Expert cache
+> Target MLP
+> Independent lossless
+> (10.8 bpw) W4 predictor
+> Expert cache
+> Decompress
+> ignores predictor
+> Target MLP
+> MoE-Suika
+> Draft-conditioned (7.8 bpw) W4 predictor QS
+> Residual cache
+> Exact Restore Target MLP
+> Zero-copy reuse of live (Q, S)
+
+(b) Reusing the resident predictor as side information. 
+
+Figure 1: Highlight of MoE-Suika. (a) High lookahead ca-pability and effective GPU cache capacity generally con-flict. MoE-Suika breaks this trade-off to achieve both. (b) By reusing the resident W4 predictor as side information, MoE-Suika compresses exact target experts to just 7.8 bpw, significantly expanding cache capacity. overlapping PCIe transfers with computation. Two factors govern offloading performance: lookahead length and expert residency . Longer lookahead gives the run-time more time to prefetch experts. Speculative systems ex-tend this window by predicting future tokens [3, 27, 28]. Spec-MoEOff uses an EAGLE drafter [28], while SP-MoE exploits draft–target correspondence to predict routing [3]. We focus on the design used by Specter [27], which keeps a quantized copy of the target MoE on the GPU. This creates a tension (Figure 1): the draft extends lookahead but occupies memory that could otherwise cache target experts. Lower residency leads to more demand misses, making the cost of fetching each missing expert especially important. 1arXiv:2612.32217v1 [cs.AI] 19 Dec 2026 To alleviate this tension, an intuitive approach is to com-bine the resident predictor with independent lossless expert compression (e.g., DFloat11 [34], ZipMoE [32]) to pack more weights into available memory. However, this straightforward pairing is fundamentally flawed due to representation redun-dancy : independent codecs compress target weights using only intra-tensor statistics, completely oblivious to the fact that the GPU-resident predictor already retains a high-fidelity quantized approximation of those exact parameters. We resolve this tension with draft-conditioned offloading ,a cooperative paradigm that repurposes the GPU-resident draft model as shared side information for expert transport. Rather than treating speculative routing and weight offloading as decoupled tasks, our runtime unifies both around a single quantized base. For scheduling, the full-depth base executes speculative rollouts entirely on-device, forecasting multi-layer expert activations. For weight transport, the resident base serves as an aligned prior: because the GPU already holds a coarse parameter scaffold, the host only needs to stream compact conditional residuals to reconstruct native-precision targets during verification. With draft information D available at both ends, the coding limit for target weights W shifts to the conditional entropy H(W | D), saving up to the mutual information I(W ; D).Translating this information-theoretic potential into end-to-end serving acceleration exposes two fundamental system challenges. First, low-bit integer codes ( Q) represent only relative grid indices, whereas physical parameter magnitudes are governed by per-group scale tensors ( S). Because target weights reside in unquantized floating-point space, residual computation cannot operate on discrete indices alone; the decompression codec must anchor residual deltas to active floating-point baselines ( Q×S) and reconstruct native formats on-the-fly, all while querying live draft memory zero-copy. Second, retaining compressed residuals in device memory introduces a critical hit–miss restoration asymmetry : while compact payloads save PCIe bandwidth exclusively on cache misses, compressed experts must be materialized into native scratch buffers on every invocation, including cache hits. On wide interconnects (e.g., PCIe Gen5) or hit-dominated work-loads, the sequential decode latency of variable-length entropy streams on hits serializes GPU execution and easily eclipses the transfer savings achieved on misses, causing end-to-end throughput to regress. To overcome these challenges, we design MoE-Suika, an integrated speculative offloading system built upon active-scale conditional compression. To address scale divergence, MoE-Suika decomposes target weights into directly preserved mantissa fields and scale-anchored residual deltas, losslessly isolating zero-center bins and GPTQ [10] sign flips while reading live predictor buffers in-place. This compresses target experts down to 7.82 bpw on Qwen3-30B-A3B. To resolve ex-ecution asymmetry, MoE-Suika provides dual-mode sidecar formats driven by the same resident draft: a compact entropy 4K 8K 16K 24K 32K 
+
+> Context length (Qwen3-30B-A3B, RTX 5090)
+> 0816 24 32
+> GPU memory (GiB)  32 GiB device budget 18.4 GiB (W4 draft + target trunk)
+> 2,423 slots 2,125 slots 1,530 slots 962
+> 1.88 GiB weight arena (423 slots, 6.9% of bank)
+> 3.0G
+> W4 draft + target trunk Other allocations & headroom Draft KV mirror Expert weight arena (compact slots)
+
+Figure 2: Memory pressure across context lengths on RTX 5090 (32 GiB cap). As context scales from 4K to 32K on Qwen3-30B-A3B, the draft KV mirror and runtime alloca-tions squeeze the compact expert arena from 2,423 down to 423 slots. layout that minimizes PCIe bytes on narrow links, and a fixed-stride layout that reconstructs weights in parallel via hardware warp ballots. At startup, a lightweight profiler evaluates link bandwidth, cache capacity, and kernel restoration costs to pin only a single matched bank in host DRAM. Finally, to translate these codec primitives into full serving efficiency, MoE-Suika couples residual streaming with bounded looka-head prefetching, event-guarded scratch slot caching, and in-cremental KV mirroring across both PyTorch/Marlin [11] and native C++/ llama.cpp runtimes. Across nine combinations of three MoE families and three GPUs, MoE-Suika achieves 1 .07 ×–1 .51 × the throughput of the fastest baseline in each setting. We make three contribu-tions: • Lossless expert compression with a resident predic-tor (§3.2). We formulate active-scale conditional coding over the quantized codes and group scales held by an aligned resident predictor, guaranteeing bit-exact recov-ery of native expert weights from compact sidecars. • Dual-mode GPU restoration and startup profiling (§3.3, §3.4). We design two layouts for one conditional predictor. At startup, the system selects one based on the available cache capacity and the measured costs of transfer and restoration. • Integrated MoE offloading system (§4). We build an end-to-end offloading engine featuring bounded prefetch, event-guarded caching, incremental KV mirroring, and zero-copy backends across three GPU architectures. 22 Background and Motivation 2.1 Lookahead–Residency Tension 
+
+Autoregressive offloading caches frequently used experts on the GPU [7]. Once routing reveals a miss, the time left to overlap the transfer with computation can be short. In our models, a single native expert occupies 9–336 MiB and takes 0.4–14.6 ms to transfer at 22.4 GiB/s (Table 2). Speculative offloading extends the prefetch window by predicting future routes [3, 27]. In Specter [27], the GPU-resident quantized draft competes directly with the expert cache for memory. Figure 2 quantifies this residency squeeze on an RTX 5090 (32 GiB) serving Qwen3-30B-A3B. The W4 predictor and target trunk occupy 18.4 GiB. As context grows from 4K to 32K tokens, the expert pool shrinks from 11.06 to 4.88 GiB, of which the 32K draft KV mirror alone consumes 3.0 GiB. The remaining 1.88 GiB weight arena holds only 423 of 6,144 routed experts in the compact layout (6.9%), down from 2,423 slots at 4K. Serving the resident W4 predictor di-rectly degrades quality (e.g., Marlin GPTQ W4 drops Qwen3-30B-A3B HumanEval pass@1 by 2.4 points, from 58.5% to 56.1%). Independent codecs such as DFloat11 [34] and Zip-MoE [32] preserve native weights but do not use the resident draft. On the full Qwen3 expert bank, DFloat11 uses 10.81 bits per weight (Figure 7). With aligned draft codes and scales D = ( Q, S) already on the GPU, the host can encode target weights conditionally. We call this draft-conditioned offloading . The codec must satisfy restore f(︁ encode f (W ; D); D)︁ ≡ W, (1) where W denotes native 16-bit target weights and f is a con-ditional codec transmitting only fine-grained residuals. To implement this in a serving runtime, we next examine how the statistical structure of W depends on resident codes and scales (§2.2). 
+
+2.2 Scale-Anchored Side Information 
+
+We test whether the group scale provides information about native weight magnitudes beyond what the draft code alone re-veals. Fix the draft code at Q = 12. Across 24 sampled Qwen3 experts, the target weight magnitudes shift as the group scale moves from exponent bin −8 to bin −7 (Figure 3a). The code identifies a position on a quantization grid. Its group scale sg(i)
+
+sets the grid spacing and gives the estimate ˆ︁ Wi = ( qi − z)sg(i)
+
+for zero point z. Together these values carry information about the native sign, exponent, and high mantissa bits. The reduc-tion in entropy is the mutual information between the target 
+
+W and its resident codes and scales. 
+
+H(W | Q, S) = H(W ) − I(W ; Q, S). (2) Figure 3b estimates this effect using scale exponent bins 
+
+Sb = ⌊log 2 |s|⌋ . Empirical entropy falls from 10.49 bits per −6  −5  −4              
+
+> log 2|W|(Q= 12 )
+> 0.0
+> 0.3
+> 0.6
+> Density
+> shift
+> (a) Same code across scales
+> Sb= −8
+> Sb= −7
+> None QShuf. SQ+S
+> 0
+> 5
+> 10
+> Entropy (bits)  10.49
+> 8.06 8.05 7.81
+> −26%
+> (b) Empirical entropy
+
+Figure 3: Group scales anchor weight magnitudes. (a) Over 24 sampled Qwen3 experts, magnitudes at Q = 12 shift across scale bins; (b) Shuffling raises entropy from 7.81 to 8.05 bits per weight, nearly the code-only value of 8.06. Gen4 ×4 (6.65 GiB/s) Gen5 ×16 (22.4 GiB/s)      
+
+> 0510 15 20
+> Throughput (tok/s)
+> +27%
+> −8.5% +7.4%
+> (a) Link-width reversal
+> DF11 Comp. Par.
+> 020 40
+> Restore (μs / expert)
+> 21.5 47.4 10.3 4.6× faster
+> (b) Restore latency
+> DFloat11 Compact layout Parallel layout
+
+Figure 4: PCIe transfer and GPU restoration costs on Qwen3-30B-A3B (RTX 5090, 32 GiB cap). (a) End-to-end throughput on PCIe Gen4 ×4 and Gen5 ×16. (b) Median GPU latency to restore one expert. weight to 8.06 given Q, then to 7.81 given (Q, Sb). Shuffling scale bins within each projection preserves their distribution but breaks their association with individual weights. Entropy rises to 8.05 bits per weight, close to the code-only result. Section 3.3 reports the actual serialized rates for the full expert bank. Scale anchoring also concentrates residuals for GPU-parallel decoding. Without S, identical codes span multiple exponents across groups, inflating fixed-stride packets with wider fields or frequent escapes. With S, nearly all weights collapse into a narrow integer offset around ˆ Wi. This keeps packets compact while preserving fast fixed-stride parallel restoration (§3.2, Table 3). 
+
+2.3 Hit–Miss Asymmetry of Compressed Caching 
+
+Caching compressed experts increases residency but intro-duces execution asymmetry. Every invocation requires GPU restoration before the MLP runs, regardless of cache hits or misses. Conversely, PCIe uploads only occur for absent experts and can overlap with other tasks. Given layout f
+
+with packet size b f , restore latency t f , Uf absent uploads, and C invocations per token, total serial work scales as 
+
+Uf b f /BPCIe +Ct f . Therefore, a smaller b f reduces miss traf-fic, while a larger t f penalizes all C invocations. To evaluate when PCIe transfer savings outweigh com-pressed expert restoration costs, we vary only the PCIe band-3width from full Gen5 ×16 to Gen4 ×4 on a fixed RTX 5090, keeping the model (Qwen3) and memory cap (32 GiB) con-stant (Figure 4a). Compared to DFloat11 (10.81 bpw), the compact layout (7.82 bpw) reduces H2D traffic by 48% and increases throughput by 27% under the restricted Gen4 ×4
+
+link (8.8 to 11.2 tok/s). However, at full Gen5 ×16 band-width, the compact layout reduces throughput by 8.5% (15.7 to 14.4 tok/s) because its higher restoration cost negates the transfer savings. Single-expert microbenchmarks explain why (Figure 4b). Variable-length codewords force each thread lane to de-code one symbol’s length before finding the next bit offset. Restoration therefore takes 47.4 μs per expert (vs. 21.5 μs for DFloat11), accumulating across frequent hits. The parallel lay-out (9.25 bpw) cuts restore latency by 78% to 10.3 μs (4 .6×
+
+faster) and beats DFloat11 by 7.4% on Gen5 ×16 (16.9 tok/s). On the narrow link, reducing the bytes transferred per miss yields the highest throughput. On the wide link, reducing restoration time matters more because that cost is paid on every expert invocation, including cache hits. The choice of layout therefore depends on both the PCIe link and the work-load’s cache behavior. 
+
+2.4 Design Requirements 
+
+The measurements impose two requirements on draft-conditioned offloading. • R1: Reuse the resident predictor in place. Read its live codes and scales in their inference layout and recover every native target weight bit for bit. • R2: Support both transfer- and restoration-limited execution. From the same predictor, decode a compact layout that saves bytes on misses and a parallel layout that reduces restoration time on every invocation. At startup, MoE-Suika probes the compact layout to predict which layout will deliver higher throughput. It pins only the selected expert bank in host memory and overlaps transfers with computation. 
+
+3 MoE-Suika Design 3.1 Architecture Overview 
+
+Figure 5 follows an expert from draft prediction to target verification. The draft’s routing decisions tell the runtime which expert sidecars to prefetch. When the target invokes an expert, the runtime combines its sidecar with the same draft’s live codes and scales to recover the native weights. A cache hit skips the PCIe transfer but still requires reconstruction. MoE-Suika binds the sidecars to the draft offline, selects a layout at startup, and uses that layout during inference. Offline, MoE-Suika encodes each native expert against the aligned codes and scales (Q, S) of the resident W4 predictor Draft model Target model           
+
+> ······ Expert candidates
+> Token draft
+> Layer Layer Attention MoE MoE Router  Expert 1 Expert 2 Expert 3 Expert 4 ······
+> Bounded Prefetch Planner Expert IDs Target expert rebuilder
+> Compact Parallel
+> Target expert
+> Reusable scratch
+> Sidecar Cache Manager
+> Slot Allocator & LRU Transfer engine
+> on cache miss
+> mode selector
+> R io
+> Sidecar cache Draft W4 QSTarget trunk
+> GPU
+> Ready sidecar Live Q, S Zero-copy
+> smaller H2D larger H2D
+> Compact sidecar Parallel sidecar CPU Mem
+> Rᵢₒ ≥1Rᵢₒ < 1 Pin one bank
+> at startup
+> VRAM
+
+Figure 5: MoE-Suika system architecture. 
+
+and writes two candidate layouts to disk. The compact layout uses variable-length codes to reduce bytes transferred on a cache miss. The parallel layout uses fixed-stride blocks of 256 weights so that GPU threads can restore weights in parallel. We verify bit-exact recovery from both layouts against the native checkpoint. At server launch, the runtime loads the non-expert Target trunk and Draft W4 and reserves static KV pools within the GPU memory cap. The Sidecar Cache Manager then runs a lightweight startup profiler (§3.4): using remaining cache slots alongside probed PCIe bandwidth and restore latency (Rio ), it selects one format and pins only that bank in host DRAM, partitioning remaining GPU memory into uniform sidecar slots and a small reusable native-weight scratch 
+
+buffer. During online inference, the resident Draft model pro-poses multi-step candidate tokens and layer-wise Expert candidates . The Bounded Prefetch Planner checks the 
+
+Sidecar cache for each anticipated expert, enqueueing asyn-chronous H2D transfers on misses while skipping PCIe traffic on hits. Before a target layer executes, the Target expert rebuilder reads the cached sidecar and live (Q, S) tensors in-place from Draft W4 (R1, R2), reconstructs exact native weights into scratch , and invokes the unmodified vendor MLP; if target routing diverges from draft predictions, the runtime issues an immediate demand upload. 
+
+3.2 Zero-Copy Active-Scale Representation 
+
+Scale-anchored residual decomposition. Before any host-to-GPU transfer for expert e, GPU memory already holds symmetric W4 codes qi ∈ [0, 15 ] and per-group FP16 scales 
+
+sg(i) at every weight coordinate i. Because identical codes in different groups represent distinct magnitudes under xi =(qi − 8)sg(i), MoE-Suika anchors each prediction to its active group scale (Figure 6a). Across target floating-point types, each 16-bit native word W is partitioned into a 4-bit directly 4Dual-mode decoding Live W4 Q SConditional                                    
+
+> sidecar Feed Compact
+> 7.82 bpw Variable Decode Cursor
+> 2-level LUT Feed Parallel
+> 9.25 bpw Fixed Decode Ballot / popc
+> 256 weights / block Restore Exact 16-bit
+> weights
+> (a) Active-scale anchor
+> Normal BF16 path
+> W4 code
+> q
+> Group scale
+> S
+> A= upper12(RNEBF16(( q−8) s)) +ΔH = A + Δ
+> (b) Preserved 4-bit fields
+> 15 0
+> BF16 SExponent + high frac. 3:0 FP16 S14:7 6:3 2:0 Preserved bits Other bits
+> (c) Reconstruction examples
+> L0 · E0 · gate_proj | scale 0x20c4 | A(q=9) = 0x3c1
+> Normal q = 9 Δ= +1 · byte 0x89 0x3c29 Center q = 8 d = −2 · tag 12 0xbb59 Escape q = 9 Δ=−8 · marker 15 0x3b9b
+> raw literal
+
+Figure 6: Active-scale representation and dual-mode de-coding. Both layouts reconstruct weights from a conditional sidecar and the live W4 codes and scales (Q, S). (a) Determin-istic group-scale magnitude anchor. (b) Directly preserved 4-bit mantissa fields in BF16 (3:0) and FP16 (6:3). (c) Au-dited Qwen3 layer-0 expert-0 ( gate_proj ) reconstructions. preserved mantissa field ( kept : bits 3:0 in BF16, bits 6:3 in FP16; Figure 6b) and a 12-bit complementary field ( rest )predicted from (qi, sg(i)). Concretely, for a normal non-center BF16 weight ( qi̸ = 8), kept is L = W & 0xF and rest is 
+
+H = W ≫ 4. Let Amag denote the upper 11-bit magnitude field obtained by rounding |xi| to nearest-even in BF16, and let σi
+
+be the sign bit of xi (accounting for signed scales), forming the 12-bit predicted upper anchor A = ( σi ≪ 11 ) | Amag . On the matching-sign path, the sign bits cancel to leave a narrow integer residual: 
+
+∆ = H − A, (3) so whenever W lies near its scale-anchored prediction, the sidecar need only store small integer ∆ alongside kept (in FP16, kept holds bits 6:3—matching BF16’s 7-bit mantissa boundary where bits 2:0 are zero-padded for normal BF16-origin weights—while rest packs bits 15:7 with 2:0 against the FP16 anchor). 
+
+Center-bin and exception completeness. Enforcing Equa-tion 1 across all 2 16 bit patterns requires dedicated paths for two non-anchor cases. First, center codes (q i = 8) predict 
+
+xi = 0 for every scale, collapsing small positive and negative weights across multiple exponents into one bin; for these weights, the sidecar records target sign, mantissa, and the ex-ponent offset d = eW − es relative to the group scale (plus a code for ±0.0). Second, outliers and IEEE-754 specials —including large rounding excursions, GPTQ sign flips [10], subnormals, and non-finite values—take an explicit lossless escape path carrying verbatim target bits. 
+
+Layout-preserving backend aliasing. Quantized engines physically permute weights and scales in GPU memory, such as Marlin-packed GPTQ weights in groups of 128 [10, 11] or 32-weight GGUF Q4_0 blocks. Rather than reformatting the predictor online, our offline encoder applies each backend’s coordinate-to-storage map π(i), allowing online restoration kernels to read live (Q, S) buffers zero-copy without duplicat-ing or mutating predictor state (R1). 
+
+3.3 Dual-Mode GPU Sidecar Layouts 
+
+The two layouts encode the same active-scale residuals and recover the same native weights. They differ in how a GPU thread locates its next weight (Figure 6, top). In the compact layout, the decoder reads the current codeword before it can locate the next one. In the parallel layout, each weight has a fixed main-byte address, with separate indices for center tags and escapes. Figure 6c illustrates the parallel layout for three weights from a Qwen3 gate_proj tensor. 
+
+Compact layout. The compact layout stores the retained 4-bit nibbles contiguously and encodes each 12-bit residual symbol using one of 16 canonical Huffman tables. The group scale sg(i) determines the anchor A(qi, sg(i)), and the code qi
+
+selects the table. For qi = 8, the residual symbol also carries the target sign. In-table residuals emit variable-length code-words: normal BF16 weight 0x3c29 (q = 9, ∆ = + 1) stores 
+
+kept = 0x9 plus the short codeword for +1, whereas rare outliers emit table [q]’s escape symbol followed by raw 12-bit 
+
+rest (e.g., 0x3b9b at ∆ = −8). On the GPU, thread tiles start at stored tile bit-offsets; each lane advances a local bit cursor through a two-level shared-memory lookup table, adds ∆ to A,and splices kept back into its target bit positions. This min-imizes H2D bytes, but variable codeword lengths serialize per-lane cursor updates. 
+
+Parallel layout. The parallel layout assigns each weight in a 256-weight BF16 block a fixed one-byte slot in main[256] ,allowing each lane to locate its weight directly. Variable-length data moves to two compact block-local streams—4-bit 
+
+center[] tags and 16-bit literal[] escapes—entered via per-block header offsets (C0, X0):• Normal BF16 weights (q̸ = 8, matching sign, ∆ ∈ [−7, 7])pack (( ∆ + 7) ≪ 4) | L into one main byte (e.g., 0x3c29 
+
+→ 0x89 ), consuming zero auxiliary bits. • Center weights (q = 8, e.g., 0xbb59 at exponent −9, d =
+
+−2) store sign and 7-bit mantissa in main[i] and append nibble tag d + 14 = 12 to center[] (tags 0–13 cover 
+
+d ∈ [−14 , −1]; tag 14 encodes ±0.0; tag 15 marks an escape). • Outliers and specials (e.g., 0x3b9b , ∆ = −8) write es-cape marker 15 into the upper nibble (or center tag 5Algorithm 1: Warp-ballot restoration of a BF16 block                                                                                                                                             
+
+> Input : 256-weight BF16 block b; live (Qb,Sb); sidecar main[256] ,
+> center[] ,literal[] ; initial offsets (C,X)←(C0,X0).
+> Note : LANE RANK (M,j)≡__popc (M&(( 1u≪j)−1)) counts active lanes <j.
+> 1foreach quantization group g overlapping block b do
+> 2Precompute 16 BF16 upper anchors Ag[0.. 15 ]from Sb[g]
+> 3for round r =0to 7across warp lanes j∈[0,31 ]do
+> 4i←32 r+j;q←Qb[π(i)] ;u←main [i]
+> 5MC←__ballot_sync (FULL ,q=8)// Stage 1: center
+> 6if q=8then
+> 7tag ←center [C+LANE RANK (MC,j)]
+> 8esc ←(q=8)?(tag =15 ):(( u≫4) = 15 )
+> 9MX←__ballot_sync (FULL ,esc )// Stage 2: escapes
+> 10 if esc then
+> 11 w←literal [X+LANE RANK (MX,j)]
+> 12 else if q=8then
+> 13 w←REBUILD CENTER (u,tag ,Sb[g(i)])
+> 14 else
+> 15 w←(( Ag(i)[q] + (( u≫4)−7)) ≪4)|(u&0xF )
+> 16 scratch [i]←w;
+> 17 C+= __popc (MC);
+> 18 X+= __popc (MX)Indep. DFloat11
+> MoE-Suika
+> Parallel Code-only Compact
+> MoE-Suika
+> Compact
+> 0510
+> Packet bits / weight
+> 10.81 bpw 9.25 bpw 8.36 bpw 7.82 bpw
+> Main field Coded / aux. Escape + meta
+
+Figure 7: Serialized expert payloads across the full Qwen3 expert bank. 15) and append the verbatim 16-bit BF16 word to 
+
+literal[] .
+
+Two-stage warp-ballot restoration kernel. Algorithm 1 restores each 256-weight BF16 block in one warp over eight 32-lane SIMT rounds without inter-block dependencies. Af-ter precomputing the 16 group anchors Ag[0.. 15 ] in registers, every round executes two hardware warp votes: Stage 1 coa-lesces center[] reads across lanes with q = 8, and—because a center lane discovers an escape only after checking whether its fetched tag equals 15—Stage 2 runs next to coalesce 16-bit 
+
+literal[] reads across all escape lanes before writing native BF16 words in parallel. For a BF16 bank in the parallel layout of N weights with nc
+
+center positions, ne literal escapes (counting center escapes in both nc and ne), and Bm metadata bytes, the exact serialized rate is 
+
+rparallel = 8 + 4nc/N + 16 ne/N + 8Bm/N. (4) Figure 7 compares serialized payload sizes across all 6,144 Qwen3 experts. Adding the group scales to the draft codes reduces the compact payload from 8.36 to 7.82 bits per target weight. This is 27.7% smaller than DFloat11 at 10.81 bits per weight. The parallel layout uses 9.25 bits per weight: 8.00 for the main field, 0.72 for center tags, and 0.53 for escapes and metadata. 
+
+3.4 Profile-Guided Single-Bank Specialization 
+
+The compact layout reduces the bytes transferred on each miss. The parallel layout reduces restoration time on every invocation, but its wider slots leave room for fewer cached experts. At startup, MoE-Suika selects one layout using the measured PCIe bandwidth, restoration latency, and cache ca-pacity remaining after KV allocation. It pins the selected bank in host memory. 
+
+Miss–restore service cost model. Let X ∈ { C, P} index the compact ( C) and parallel ( P) layouts. For layout X, let bX
+
+denote the mean payload per miss, hX the demand hit rate, 
+
+tX the restoration latency, and B the link bandwidth. Under serialized service, per-invocation cost is tX + ( 1 − hX )bX /B,so the parallel layout has lower per-invocation cost when its restore speedup outweighs its extra miss traffic: 
+
+B(tC − tP) > (1 − hP)bP − (1 − hC)bC. (5) Both sides measure bytes per invocation. The right-hand penalty splits into larger payloads on shared misses, (1 −
+
+hC)( bP − bC), plus extra misses caused by the wider slots of the parallel layout, (hC − hP)bP.
+
+Capacity-aware startup probing and pinning. Equation 5 characterizes when the two layouts cross over, yet cannot be evaluated directly at cold launch because future hit rates 
+
+(hC, hP) are unknown and probing both full banks would de-feat single-bank loading. Instead, MoE-Suika uses a startup heuristic that compares estimated transfer time on misses with measured restoration time for the compact layout. At launch, the profiler counts the per-layer slots nℓ remaining after reserving the trunk, Draft W4 , static KV pools, tables, and scratch , estimating baseline hit share under a truncated Zipf (1) prior over L layers of E experts: 
+
+G(k) = 
+
+> k
+
+# ∑
+
+> i=1
+
+1/i, G(0) = 0,ˆ︁ h0 = 1
+
+L
+
+> L
+
+# ∑
+
+> ℓ=1
+
+G(min (nℓ, E)) 
+
+G(E) .
+
+(6) A sub-second probe measures one representative expert’s compact payload bC, warmed restore latency tC, and pinned H2D bandwidth BPCIe to form the dimensionless transfer-to-restore ratio 
+
+Rio = (1 −ˆ︁ h0)bC
+
+BPCIe tC
+
+. (7) 6A score of one means that, for the compact layout, estimated transfer time per expert invocation equals measured restora-tion time. At startup, MoE-Suika selects the compact layout when Rio ≥ 1 and the parallel layout otherwise. It pins only the selected bank in host memory. Longer contexts can change this decision by reducing the space available for cached ex-perts. Section 5.4 evaluates selection accuracy, and Figure 14 shows how longer contexts shift the preferred layout from parallel to compact. 
+
+4 Implementation 
+
+In both the PyTorch/Marlin and native C++/ llama.cpp back-ends, a cache miss fetches a sidecar, and each invocation restores native weights into scratch for the target MLP. These two buffers have different lifetimes. The runtime can reuse the sidecar slot as soon as restoration finishes, even while the MLP is still reading the restored weights. It can reuse the scratch slice only after that read completes. 
+
+Transient native materialization. When consecutive ex-perts e and f map to the same slot, the copy stream uploads e’s exact packet bytes and records slot_ready ; on the compute stream, the restore kernel waits on slot_ready , material-izes e into a scratch slice, and records slot_free before the unmodified vendor MLP consumes scratch and records 
+
+mlp_done . Because slot_free fires as soon as restoration finishes reading e’s sidecar, the copy stream can immediately overwrite that slot with f while the MLP is still computing with e. Conversely, any subsequent restoration targeting the same scratch slice waits on mlp_done after the MLP’s final read completes, preventing in-use native weights from being overwritten across the pre-accounted ring of Kbuf ∈ { 1, 4}
+
+scratch slices (9–36 MiB on Qwen3). 
+
+Bounded lookahead prefetch and O(1) slot cache. During verification, each needed expert is a resident hit (no wait), an 
+
+in-flight prefetch (waiting on slot_ready ), or a demand miss 
+
+(issuing an immediate upload). Within each layer’s lookahead window, the prefetch planner deduplicates candidate IDs and caps in-flight H2D bytes so speculative traffic never starves demand misses. Because compact sidecars fit thousands of uniform-stride slots in GPU memory, each layer tracks resi-dency with an O(1) hash-indexed doubly linked LRU table. Resident hits execute first to hide in-flight uploads, while outputs accumulate in canonical router order to preserve de-terministic floating-point reductions. 
+
+Incremental mixed-precision KV mirroring. In our mixed-precision deployment, target attention stores BF16 KV states whereas draft attention consumes an FP16 mirror. Re-casting the entire committed prefix nctx every round would Round KV 0 Token position Commit 1 ⋯ Commit 3 1 Target BF16 Draft FP16 Pre fi x Δ             
+
+> Cast & sync Mirror ΔTail
+> 3 Target BF16 Draft FP16 Pre fi xΔ
+> Cast & sync Mirror ΔTail
+> Avoid O(nctx) re-cast
+> BF16 pre fi xFP16 mirror New ΔSynced ΔReusable tail
+
+Figure 8: Incremental mixed-precision draft KV mirror-ing. Each verification round casts and syncs only the m newly committed BF16 KV positions ( ∆) into the pre-allocated FP16 draft mirror after nctx , avoiding O(nctx ) re-casting while reusing the provisional tail. Table 1: Evaluated GPU platforms.              
+
+> GPU (Arch) Host Link (H2D BW) RTX 5090 (SM120) i9-14900KF (1 ×32 GiB) Gen5 ×16 (22.4 GiB/s) RTX 4090 (SM89) 2×Xeon (4 ×, 251 GiB RAM) Gen4 ×16 (23.4 GiB/s/GPU) A100 40 GiB (SM80) 2×Xeon (1 ×40 GiB) Gen4 ×16 (23.5 GiB/s)
+
+incur O(nctx ) device-memory traffic. Instead, MoE-Suika pre-allocates an accounted FP16 draft mirror (96 KiB per token at batch 1 on Qwen3) paired with a reusable provisional tail (Fig-ure 8): when verification commits m new positions, a fused kernel casts and appends only those m positions in O(m) time and crops rejected tail entries in-place. 
+
+Multi-backend integration and verification. Cross-backend exactness hinges on matching (Q, S) coordinates at every (layer , expert , projection , i). In PyTorch/Marlin, the encoder applies the verified Marlin packing permutation for group-128 GPTQ while CUDA kernels alias the live repacked tensors; in C++/ llama.cpp , ggml-cuda kernels directly index 32-weight GGUF Q4_0 blocks. Supporting another backend packing layout requires only updating its address map π(i). Offline readback checks bit-exact equality across all encoded experts, and online single-token and batched runs are verified against native operators (Table 4). 
+
+5 Evaluation 5.1 Experimental Setup 
+
+Platforms and models. We evaluate Mixtral-8x7B [15], DeepSeek-V2-Lite [5], and Qwen3-30B-A3B [30]. Table 2 summarizes their routed expert banks at native 16-bit preci-sion. For DeepSeek-V2-Lite, shared experts remain on the GPU [4, 5]. Table 1 lists our three GPU platforms: RTX 5090 (SM120), an RTX 4090 server (SM89, two 24 GiB and two 48 GiB cards, 251 GiB host DRAM, 93.6 GiB/s aggregate H2D), and server A100 40 GiB (SM80). To isolate host-to-device bandwidth as a controlled variable while holding GPU compute fixed, we additionally restrict the RTX 5090’s PCIe 70246810                      
+
+> RTX 5090 tok/s  1.34×
+> (a) Mixtral-8x7B
+> 010 20 30 40
+> 1.17×
+> (b) DeepSeek-V2-Lite
+> 0510 15 20 1.07×
+> (c) Qwen3-30B-A3B
+> 0246810
+> RTX 4090 tok/s  1.29×
+> 010 20 30 40
+> 1.12×
+> 0510 15 20
+> 1.51×
+> GK WT HE GP C4 AVG
+> 0246810
+> A100 tok/s  1.28×
+> GK WT HE GP C4 AVG
+> 010 20 30 40
+> 1.11×
+> GK WT HE GP C4 AVG
+> 0510 15 20
+> 1.27×
+> SGLang vLLM llama.cpp Specter DFloat11 MoE-Suika (ours)
+
+Figure 9: Complete-request throughput across three MoE models and three GPUs. Labels above AVG compare against the fastest baseline in each panel. For Mixtral on the RTX 4090, all methods used one 48 GiB card capped at 32,607 MiB. Table 2: Routed expert sizes and single-expert transfer times. L is the number of MoE layers, E the routed experts per layer, and k the active routed experts per token. H2D times use measured bandwidths of 6.65 and 22.4 GiB/s on the ×4and ×16 links, respectively.                        
+
+> Model L×E(k)Expert (MiB) Bank (GiB) H2D (ms)
+> ×4 / ×16 Mixtral-8x7B 32 ×8 (2) 336.0 84.0 49.3 / 14.6 DeepSeek-V2-Lite 26 ×64 (6) 16.5 26.8 2.4 / 0.7 Qwen3-30B-A3B 48 ×128 (8) 9.0 54.0 1.3 / 0.4
+
+link to Gen4 ×4 (6.65 GiB/s) in our bandwidth-sensitivity experiments. 
+
+Baselines. We compare MoE-Suika with three standalone serving engines under matched GPU memory caps: vLLM [17], 
+
+SGLang [39], and llama.cpp with CUDA offloading. To iso-late the effect of expert representation, we also compare con-figurations within the same lookahead runtime. Specter uses uncompressed native experts, Specter with DFloat11 [34] compresses experts independently, and an independent par-allel layout serves as the fixed-stride control in Table 3. For each configuration, we size the expert cache from the same NVML budget after accounting for the model trunk, resident predictor, static KV pools, decoding tables, and restoration scratch as applicable. 
+
+Datasets. We use GSM8K (GK), WikiText-2 (WT), Hu-manEval (HE), GPQA (GP), and AllenAI C4 (C4). Request timing includes prefill and decoding but excludes model load-ing and warmup. Controlled tests use stratified prompts, and long-context tests use C4 documents up to 32K tokens. 
+
+5.2 End-to-End Performance 
+
+Each panel in Figure 9 reports throughput for one model on one GPU under a common memory budget. We compute AVG 
+
+by dividing total committed tokens by total request wall time across all runs. Across the nine configurations, MoE-Suika achieves 1 .07 ×–1 .51 × the aggregate throughput of the fastest baseline in each panel. The gains are most pronounced in two settings. When ex-pert transfers dominate, reducing the payload of each miss directly improves throughput. On Mixtral, where a native ex-pert occupies 336 MiB, MoE-Suika reaches 7.72 tok/s on the RTX 5090, 1 .34 × the throughput of Specter with DFloat11 compression. The gain persists on the RTX 4090 and A100 (1 .29 × and 1 .28 ×, respectively). On DeepSeek, the improve-ment over the same baseline ranges from 1 .11 × to 1 .17 ×.The largest gains occur under tight memory caps: on Qwen3, MoE-Suika’s native C++ backend raises throughput over stock llama.cpp from 8.58 to 12.96 tok/s on the RTX 4090 at 24 GiB (1 .51 ×) and from 8.21 to 10.42 tok/s on the A100 at a 22 GiB cap (1 .27 ×); same-runtime PyTorch sweeps across 22–40 GiB appear in §5.3–§5.4. Even at 32 GiB on the RTX 5090, where high residency narrows transfer stalls, MoE-Suika’s parallel layout still outperforms Specter with DFloat11 (16.90 vs. 15.74 tok/s, 1 .07 ×). Across these de-8050 100     
+
+> H2D (% Specter)
+> -27% -31% -30% -45% -50% -54%
+> (a) Expert H2D traffic (cut vs. DFloat11)
+> DS 18G Mix 32G Qw3 22G Qw3 28G Qw3 32G Qw3 4K 32G
+> 025 50 75
+> Demand hit (%)
+> +2.4pp
+> <0.2% (omitted)
+> +3.9pp +12.1pp +8.7pp +16.3pp
+> (b) GPU expert cache hit rate (gain vs. DFloat11)
+> Specter DFloat11
+> MoE-Suika (parallel) MoE-Suika (compact)
+
+Figure 10: Expert transfers and cache residency in the shared A100 runtime. (a) Expert H2D bytes per committed token, normalized to Specter. Labels give the compact layout’s reduction relative to DFloat11. (b) Demand hit rate. Labels give the gain over DFloat11 in percentage points. At 32 GiB, Mixtral’s hit rate is below 0.2% for every layout. Table 3: Expert representation size, restoration latency, and serving throughput on Qwen3-30B-A3B. Restore gives median latency per expert on A100 / 5090. Within each throughput pair, the first value is for the regular workload at 22 GiB and the second for the 4K-context workload at 32 GiB.                             
+
+> Format bpw Restore ( μs) A100 (tok/s) 5090 (tok/s)
+> DFloat11 10.81 43.9 / 22.27 6.41 / 4.02 10.47 / 5.87
+> Independent (parallel) 11.63 13.6 / 6.58 6.31 / 3.73 9.75 / 5.30 MoE-Suika (compact) 7.82 72.9 / 49.05 7.14 / 3.54 12.47 / 6.57 MoE-Suika (parallel) 9.25 29.0 / 10.83 6.93 / 4.31 11.25 / 7.01
+> Parallel ratio (conditioned / independent) 1.10 ×/ 1.16 ×1.15 ×/ 1.32 ×
+
+ployments, MoE-Suika improves complete-request through-put both when large experts are costly to transfer and when a tight device budget limits expert residency. 
+
+5.3 Efficacy of Predictor-Conditioned Com-pression 
+
+To measure how predictor conditioning affects expert transfers and cache residency, we vary the expert representation within the same A100 runtime while holding routing lookahead, verification, LRU eviction, and prefetching fixed. Figure 10a reports expert H2D bytes per committed token, normalized to uncompressed Specter. The labels above the bars give the additional traffic reduction of the compact MoE-Suika layout relative to DFloat11. Across the six configurations, this reduction ranges from 27% to 54%. Figure 10b shows why the reduction can exceed the savings on an individual transfer: smaller payloads also allow more experts to stay resident. On Qwen3 with a 32 GiB cap and a 4K context, the demand hit rate rises by 16.3 percentage points over DFloat11, and expert H2D bytes per committed token fall by 54%. Conditioning thus reduces both the bytes transferred on a miss and the frequency of misses. To isolate the contribution of the predictor within a single layout, we compare two fixed-stride implementations that use the same warp-ballot decoder structure. One encodes weights independently, while the other uses the resident codes and scales (Q, S). Table 3 reports results across all 6,144 Qwen3 experts. Conditioning reduces the payload from 11.63 to 9.25 bpw and increases A100 restoration latency from 13.6 to 29.0 μs per expert. Across the four A100 and RTX 5090 settings, the conditioned layout delivers 1 .10 ×–1 .32 × the complete-request throughput of its independent counterpart. The savings in expert traffic therefore outweigh the additional restoration time in all four settings. We vary lookahead depth on Mixtral (8/16/32), DeepSeek (8/16/24), and Qwen3 (4/6/8/12). For each depth, the paired 95% confidence interval for the throughput ratio of MoE-Suika to same-runtime DFloat11 lies above 1.0 ( n = 10 per setting). 
+
+5.4 Dual-Mode Restoration and Runtime Spe-cialization 
+
+When does the preferred layout change? We run Qwen3-30B-A3B in our PyTorch runtime with each layout fixed and vary the GPU memory cap. Figure 11 reports complete-request throughput. Within each panel, compare the two lay-outs at the same cap; across the two RTX 5090 panels, re-stricting the PCIe link from Gen5 ×16 to Gen4 ×4 isolates transfer bandwidth while holding the GPU fixed. Under the restricted Gen4 ×4 link, the compact layout leads throughout the 22–32 GiB sweep because each cache miss requires a transfer over the narrow link. At full Gen5 ×16 bandwidth and on A100, the parallel layout takes the lead above 28 GiB. At 32 GiB on the unrestricted RTX 5090, it delivers 17.4% more throughput than the compact layout. As more experts fit in the cache, fewer invocations require a transfer, while every invocation still incurs restoration. Across all three sweeps, MoE-Suika at 22 GiB matches or exceeds the throughput of uncompressed Specter at 32 GiB. 
+
+Startup selection accuracy. We compare the startup choice with the faster of the two measured layouts across 11 Qwen3 deployments on three GPUs. In Figure 12, the horizontal axis is the startup score Rio , and the vertical axis is compact-layout throughput divided by parallel-layout throughput. A ratio above one means the compact layout was faster. At the default threshold of one, the selector chooses the measured winner in all 11 deployments. Every threshold in [0.88 , 1.30 ]
+
+yields the same decisions on these measurements. At the 922 28 32          
+
+> GPU memory cap (GiB)
+> 46810 12
+> Throughput (tok/s)
+> −10 GiB cap
+> (a) RTX 5090 (capped Gen4 ×4, 6.65 GiB/s)
+> 22 28 32
+> GPU memory cap (GiB)
+> 810 12 14 16 18
+> −10 GiB cap
+> Parallel +17.4% vs. compact
+> (b) RTX 5090 (full Gen5 ×16, 22.4 GiB/s)
+> 22 28 32 40
+> GPU memory cap (GiB)
+> 678
+> −10 GiB
+> (c) A100 (Gen4 ×16, 23.5 GiB/s)
+> Specter DFloat11 MoE-Suika (parallel) MoE-Suika (compact) Startup-selected
+
+Figure 11: Qwen3-30B-A3B throughput across GPU memory budgets. Blue diamonds in (b) and (c) show live startup selection. 0.15 0.5 1 2 4      
+
+> Measured startup score Rio
+> 0.8 0.9 1.0 1.1 1.2 1.3 1.4
+> Compact / parallel throughput
+> Select parallel (Rio < 1 )Select compact (Rio ≥ 1 )
+> 0/11 errors ( τ∈ [0.88, 1.30] )32G 32G·4K 28G 22G 22G·4K 40G 32G 28G 22G 24G 24G·4K
+> startup decision threshold
+> RTX 5090 RTX 4090 A100
+
+Figure 12: Layout classification accuracy of the startup profiler. The analytical metric Rio achieves 100% selection accuracy across 11 Qwen3 deployments. 0 20 40 60 80 100     
+
+> Share of Nsight captured decode window (%)
+> MoE-Suika (parallel) MoE-Suika (compact)
+> DFloat11
+> 12.0% 13.5% 14.5%
+> 38.0% 51.7% 36.0%
+> 39.8% 35.0% 36.0%
+> Qwen3-30B-A3B on RTX 5090 (32 GiB, Gen5 ×16)
+> H2D only H2D+kernel Kernel only Neither
+
+Figure 13: Nsight Systems timeline breakdown for Qwen3-30B-A3B on RTX 5090 (32 GiB, Gen5 ×16). The cate-gories partition the captured decode window. Kernel only 
+
+denotes kernel execution without an overlapping H2D transfer. 
+
+Neither denotes intervals with no recorded kernel or H2D activity. seven live points in Figure 11b–c, startup-selected throughput was at most 1.1% below that of the faster fixed layout. 
+
+Transfer and compute time. To explain why the preferred layout flips at high bandwidth, Figure 13 breaks down Nsight Systems decode windows for Qwen3-30B-A3B on RTX 5090 at 32 GiB (Gen5 ×16) into H2D transfers alone, GPU ker-nels alone, overlapped transfers and kernels, and non-GPU-active intervals. Compared with DFloat11, the compact layout shrinks H2D-only time from 13.5% to 4.8% but pushes the kernel-only share to 51.7%. Switching to the parallel lay-out cuts the kernel-only share down to 38.0%, explaining its throughput advantage at 32 GiB. By contrast, under the re-stricted Gen4 ×4 link (or on Mixtral, where H2D-only time remains 55.8%–84.5% on both links), transfers dominate and the compact layout stays ahead. 
+
+5.5 Memory Efficiency and Scalability 
+
+Long-context scaling. We test whether the loss of expert-cache capacity at long contexts (Figure 2) reverses which layout wins on the same GPU and link. Holding the Qwen3-30B-A3B device budget at 32 GiB on the RTX 5090, we scale context length from 4K to 32K tokens with matched expert-pool budgets across all configurations. As compact residency shrinks from 2,423 to 423 slots, the demand hit rate drops from 70.8% to 12.5%. Figure 14a shows the resulting crossover. At 4K, high residency keeps transfer stalls small and the parallel layout leads compact by 7.7% (1 .19 × vs. 1 .11 × over DFloat11). By 8K the two layouts converge, and from 16K to 32K the compact layout overtakes parallel by 18.1%–20.8% (1 .33 ×–1.41 × over DFloat11). Figure 14b explains why: as context grows from 4K to 32K, expert H2D traffic under DFloat11 surges from 2.8 to 59.8 GiB per committed token, whereas the compact layout cuts H2D traffic by 30%–53% across all five lengths (saving 18.1 GiB/tok over DFloat11 and 8.8 GiB/tok over parallel at 32K). Thus, even with the same GPU and PCIe link, longer contexts reverse the preferred layout by eroding expert residency. 
+
+C++ portability and multi-request concurrency. Fig-ure 15a evaluates single-request CLI inference on RTX 5090 across three llama.cpp configurations: uncompressed Stock BF16 offloading, +Demand (conditional compression without speculative lookahead), and full MoE-Suika ( +Shared-Q4 ,reusing resident Q4_0 blocks for both restoration and multi-step prefetch). While compressed demand fetching alone im-proves narrow-link throughput, pairing it with shared-Q4_0 
+
+lookahead delivers 1 .32 ×–1 .68 × the throughput of stock 10 4K 8K 16K 24K 32K   
+
+> 1.0 1.2 1.4
+> Speedup vs. DF11  Parallel leads Compact leads (+18%–21%)
+> 1.19× 1.41× 1.39× 1.33×
+
+(a) Throughput vs. DFloat11 (32 GiB Qwen3, RTX 5090)       
+
+> MoE-Suika (parallel) MoE-Suika (compact)
+> 4K 8K 16K 24K 32K
+> Context length (Qwen3-30B-A3B, RTX 5090, 32 GiB cap)
+> 020 40 60
+> H2D (GiB / tok)
+> −53% −52% −41% −35% −30%
+
+(b) Expert H2D traffic per committed token (cut vs. DF11)   
+
+> DFloat11 Parallel Compact
+
+Figure 14: Effect of context length on layout choice for Qwen3-30B-A3B on RTX 5090 (32 GiB cap). (a) Complete-request throughput of both layouts relative to DFloat11 from 4K to 32K tokens (paired 95% confidence intervals). (b) Ex-pert H2D traffic per committed token; labels show the com-pact layout’s reduction relative to DFloat11. Capped ×4 22 GiB Capped ×4 32 GiB Full ×16 22 GiB Full ×16 32 GiB  
+
+> 010 20
+> Request tok/s
+> 1.68× 1.51× 1.48× 1.32×
+
+(a) Single-request C++ on RTX 5090 (Qwen3)       
+
+> Stock BF16 +Demand +Shared-Q4
+> B=1 B=2 B=4
+> 10 15 20
+> Agg. tok/s
+> 1.14×
+> A100 (32 GiB)
+> B=1 B=2 B=4
+> 1.27× RTX 5090 (32 GiB)
+
+(b) Multi-batch C++ concurrency (aggregate tok/s)   
+
+> Stock A100 +MoE-Suika 5090 +MoE-Suika
+
+Figure 15: Native C++ inference on Qwen3-30B-A3B. 
+
+(a) Single-request throughput on RTX 5090 across PCIe link widths and GPU memory caps. (b) Aggregate throughput at one, two, and four concurrent requests on 32 GiB A100 and RTX 5090 deployments. 
+
+llama.cpp across all four link and budget settings (e.g., 1.68 × on capped ×4 and 1 .48 × on full ×16 at 22 GiB). Figure 15b evaluates multi-request concurrency ( B ∈{1, 2, 4}) in the multi-batch server harness under a 32 GiB cap, which pre-allocates concurrent KV and scheduling slots across requests. As higher concurrency intensifies expert transfer contention, MoE-Suika’s aggregate speedup widens from B = 1 to B = 4, reaching 1 .14 × over stock llama.cpp 
+
+on A100 and 1 .27 × on RTX 5090. 
+
+Host memory and multi-GPU scaling. We first measure how many GPU workers fit on a single host when each worker pins its own expert bank. The server has four RTX 4090 GPUs, a 24 GiB device budget per worker, and 251 GiB of host RAM. Figure 16a plots peak node RAM as the number of PyTorch workers K increases. With uncompressed Qwen3 experts, Specter fails NUMA-local memory admission on socket 0 at K = 2 and exceeds the 251 GiB node capacity at K = 4. With the compact layout, MoE-Suika runs all four workers using 149 GiB of peak host RAM, 49 GiB less than DFloat11. PyTorch throughput rises from 7.6 tok/s with one worker to 30.3 tok/s with four. Reducing the pinned bank size therefore allows all four GPUs to serve requests within the host memory budget. We then measure aggregate throughput on the native C++ backend. Figure 16b compares MoE-Suika with stock 
+
+llama.cpp at the same worker count K and per-worker batch size B. We count tokens from all workers over a common mea-surement window. At B = 1, throughput rises from 13.0 tok/s on one GPU to 25.6 on two and 51.2 on four. At K = 4 and K=1 K=2 K=4 0100 200 
+
+> Peak RAM (GiB)
+> RAM cap RAM cap
+> 251 GiB host RAM limit
+> -18% (57G) -22% (88G) -25% (149G)
+
+(a) Node host RAM & admission (PyTorch)      
+
+> Specter DFloat11 MoE-Suika (compact)
+> K=1, B=1 K=2, B=1 K=4, B=1 K=4, B=4
+> 020 40 60 80
+> Window tok/s
+> 1.51× (13.0) 1.50× (25.6) 1.50× (51.2) 1.64× (67.8)
+
+(b) C++ 4-GPU scaling (paired per (K, B))  
+
+> Stock llama.cpp MoE-Suika
+
+Figure 16: Host memory and multi-GPU throughput for Qwen3 on a four-GPU RTX 4090 server. (a) Peak host RAM for K PyTorch workers. The dashed line marks the 251 GiB host capacity. (b) Aggregate C++ throughput over a common measurement window for K GPU workers and per-worker batch size B.11 Table 4: Per-model verification, restoration overhead, and H2D traffic reduction. Restore is the median time to restore one compact-layout expert on A100. Scratch is per active slot. H2D cut is the reduction in expert bytes transferred per committed token relative to DFloat11 on A100. For Qwen3, we report the regular workload at the 32 GiB cap.               
+
+> Model Exact experts Restore (μs) Scratch (MiB) H2D cut Mixtral-8x7B 256/256 1,915 336.0 31% DeepSeek-V2-Lite 1,664/1,664 86.5 16.5 27% Qwen3-30B-A3B 6,144/6,144 72.9 9.0 50%
+
+B = 4, MoE-Suika reaches 67.8 tok/s, or 1 .64 × the through-put of stock llama.cpp , with 59% less H2D traffic. 
+
+5.6 Exactness and System Overheads 
+
+Exactness verification. CPU and GPU readbacks match all 8,064 native routed experts bit for bit (Table 4). Output tokens match the native reference on over 4,200 PyTorch trajectories, 40 C++ demand-only runs, and 45 C++ batched runs. We also ran 10 paired tests per setting: 512-token generation on each of the A100 and RTX 5090, and sampling at T = 0.6and 0 .8 on the RTX 5090. Each pair differed only in expert representation, with identical lookahead depth, speculative schedule, and random draws. Tokens, acceptance counts, and commit boundaries matched in every pair. 
+
+Runtime overheads. At startup, MoE-Suika runs a sub-second probe to select a layout and pins one expert bank. During serving on RTX 5090, restoring one expert takes 10.3– 10.8 μs (parallel) or 47.4–49.1 μs (compact), reusing a native scratch ring of 9 MiB (1 slot) to 36 MiB (4 slots) on Qwen3. 
+
+KV synchronization traffic. As Figure 8 illustrates, com-mitting m new tokens casts and appends only those m posi-tions to the draft’s FP16 KV mirror rather than recasting the full prefix. On 4K-context Qwen3, incremental updates cut cumulative draft-mirror writes from 464.4 GiB to 3.75 GiB (123 .9×). 
+
+6 Related Work 
+
+MoE offloading and route lookahead. Expert caches use different signals to decide what to fetch. Pre-gated MoE looks one layer ahead [14], MoE-Infinity exploits cross-layer acti-vation patterns [29], and ProMoE and Fate predict upcoming expert use from intermediate activations and adjacent-layer gate inputs, respectively [9, 24]. MoE-APEX executes se-lected cache-miss experts at lower precision [26]. EdgeMoE fetches active experts from external storage on mobile de-vices [33]. Fiddler and DAOP execute selected experts on the CPU [16, 36], while MoE-Lightning and Klotski pipeline transfers and computation across batches [1, 8]. In distributed serving, Director uses a cascaded predictor or a low-bit replica to guide expert placement across GPUs [21]. Speculative decoding [2, 18] extends the prefetch win-dow across candidate tokens. SpecMoEOff uses an EAGLE drafter [19, 28], Specter uses an aligned quantized draft [27], and SP-MoE uses draft–target correspondence to prefetch ex-perts ahead of verification [3]. Feature-based heads and multi-token prediction offer other drafting choices [6, 19, 20], while CCAMoE couples prediction to the cached expert set [35]. MoE-Suika also reuses the draft to restore expert weights. 
+
+Lossless weight compression. DFloat11, ZipNN, NeuZip, and tile-aligned ANS compress native weight tensors [12, 13, 25, 34]. ZipMoE combines lossless expert compression with cache-affinity scheduling [32]. On sampled Qwen3 experts, MoE-Suika’s conditional sidecars serialize to 8.04 bpw versus 11.00 bpw for ZipMoE’s standalone Zstd compression, cut-ting per-miss transfer payloads by 27%. Conditional lossless coding from a lossy reconstruction has been studied [22]. 
+
+Nested and shared precision representations. Any-Precision LLM [23] overlays integer bitplanes from a single quantization pass; QSpec [37] shares quantized views and KV state; BitNest [31] refines a W4 base into a W8 quan-tized target; and SPEQ [38] shares bit-level prefixes across custom floating-point formats (FP4/BSFP) during speculative verification. Unlike SPEQ’s custom bit-aligned floating-point formats or BitNest’s W8 target, MoE-Suika operates directly on existing integer W4 formats (Marlin group-128 GPTQ and GGUF Q4_0 group-32) whose bits do not align with IEEE BF16/FP16 fields, recovering unmodified native 16-bit target weight bits exactly. 
+
+7 Conclusion 
+
+MoE-Suika reuses quantized draft weights to restore native experts bit for bit. A startup probe selects a layout that bal-ances transfer and restoration costs. Across six A100 config-urations, the compact layout reduced expert H2D bytes per committed token by 27%–54% relative to DFloat11. Across nine model–GPU combinations, MoE-Suika achieved 1 .07 ×–1.51 × the complete-request throughput of the fastest baseline in each comparison. 12 References 
+
+[1] Shiyi Cao, Shu Liu, Tyler Griggs, Peter Schafhal-ter, Xiaoxuan Liu, Ying Sheng, Joseph E. Gonzalez, Matei Zaharia, and Ion Stoica. MoE-Lightning: High-Throughput MoE Inference on Memory-constrained GPUs. In Proceedings of the 30th ACM International Conference on Architectural Support for Programming Languages and Operating Systems, Volume 1 , ASPLOS ’25, pages 715–730. Association for Computing Machin-ery, 2025. [2] Charlie Chen, Sebastian Borgeaud, Geoffrey Irving, Jean-Baptiste Lespiau, Laurent Sifre, and John Jumper. Accelerating Large Language Model Decoding with Speculative Sampling. arXiv:2302.01318, 2023. [3] Liangkun Chen, Zijian Wen, Tian Wu, Chuan Wu, Ennan Zhai, Xu Chen, and Xiaoxi Zhang. SP-MoE: Speculative Decoding and Prefetching for Accelerating MoE-based Model Inference. arXiv:2510.10302v3, 2026. [4] Damai Dai, Chengqi Deng, Chenggang Zhao, R.X. Xu, Huazuo Gao, Deli Chen, Jiashi Li, Wangding Zeng, Xingkai Yu, Y. Wu, Zhenda Xie, Y.K. Li, Panpan Huang, Fuli Luo, Chong Ruan, Zhifang Sui, and Wenfeng Liang. DeepSeekMoE: Towards Ultimate Expert Specialization in Mixture-of-Experts Language Models. In Proceed-ings of the 62nd Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) ,pages 1280–1297. Association for Computational Lin-guistics, 2024. [5] DeepSeek-AI, Aixin Liu, Bei Feng, Bin Wang, Bingx-uan Wang, Bo Liu, Chenggang Zhao, Chengqi Deng, Chong Ruan, Damai Dai, Daya Guo, Dejian Yang, Deli Chen, Dongjie Ji, Erhang Li, Fangyun Lin, Fuli Luo, Guangbo Hao, Guanting Chen, Guowei Li, H. Zhang, Hanwei Xu, Hao Yang, Haowei Zhang, Honghui Ding, Huajian Xin, Huazuo Gao, Hui Li, Hui Qu, J. L. Cai, Jian Liang, Jianzhong Guo, Jiaqi Ni, Jiashi Li, Jin Chen, Jingyang Yuan, Junjie Qiu, Junxiao Song, Kai Dong, Kaige Gao, Kang Guan, Lean Wang, Lecong Zhang, Lei Xu, Leyi Xia, Liang Zhao, Liyue Zhang, Meng Li, Miao-jun Wang, Mingchuan Zhang, Minghua Zhang, Minghui Tang, Mingming Li, Ning Tian, Panpan Huang, Peiyi Wang, Peng Zhang, Qihao Zhu, Qinyu Chen, Qiushi Du, R. J. Chen, R. L. Jin, Ruiqi Ge, Ruizhe Pan, Runxin Xu, Ruyi Chen, S. S. Li, Shanghao Lu, Shangyan Zhou, Shanhuang Chen, Shaoqing Wu, Shengfeng Ye, Shirong Ma, Shiyu Wang, Shuang Zhou, Shuiping Yu, Shunfeng Zhou, Size Zheng, T. Wang, Tian Pei, Tian Yuan, Tianyu Sun, W. L. Xiao, Wangding Zeng, Wei An, Wen Liu, Wenfeng Liang, Wenjun Gao, Wentao Zhang, X. Q. Li, Xiangyue Jin, Xianzu Wang, Xiao Bi, Xiaodong Liu, Xiaohan Wang, Xiaojin Shen, Xiaokang Chen, Xiaosha Chen, Xiaotao Nie, Xiaowen Sun, Xiaoxiang Wang, Xin Liu, Xin Xie, Xingkai Yu, Xinnan Song, Xinyi Zhou, Xinyu Yang, Xuan Lu, Xuecheng Su, Y. Wu, Y. K. Li, Y. X. Wei, Y. X. Zhu, Yanhong Xu, Yanping Huang, Yao Li, Yao Zhao, Yaofeng Sun, Yaohui Li, Yaohui Wang, Yi Zheng, Yichao Zhang, Yiliang Xiong, Yilong Zhao, Ying He, Ying Tang, Yishi Piao, Yixin Dong, Yixuan Tan, Yiyuan Liu, Yongji Wang, Yongqiang Guo, Yuchen Zhu, Yuduan Wang, Yuheng Zou, Yukun Zha, Yunxian Ma, Yuting Yan, Yuxiang You, Yuxuan Liu, Z. Z. Ren, Zehui Ren, Zhangli Sha, Zhe Fu, Zhen Huang, Zhen Zhang, Zhenda Xie, Zhewen Hao, Zhihong Shao, Zhiniu Wen, Zhipeng Xu, Zhongyu Zhang, Zhuoshu Li, Zihan Wang, Zihui Gu, Zilin Li, and Ziwei Xie. DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model. arXiv:2405.04434, 2024. [6] DeepSeek-AI, Aixin Liu, Bei Feng, Bing Xue, Bingx-uan Wang, Bochao Wu, Chengda Lu, Chenggang Zhao, Chengqi Deng, Chenyu Zhang, Chong Ruan, Damai Dai, Daya Guo, Dejian Yang, Deli Chen, Dongjie Ji, Erhang Li, Fangyun Lin, Fucong Dai, Fuli Luo, Guangbo Hao, Guanting Chen, Guowei Li, H. Zhang, Han Bao, Han-wei Xu, Haocheng Wang, Haowei Zhang, Honghui Ding, Huajian Xin, Huazuo Gao, Hui Li, Hui Qu, J. L. Cai, Jian Liang, Jianzhong Guo, Jiaqi Ni, Jiashi Li, Jiawei Wang, Jin Chen, Jingchang Chen, Jingyang Yuan, Junjie Qiu, Junlong Li, Junxiao Song, Kai Dong, Kai Hu, Kaige Gao, Kang Guan, Kexin Huang, Kuai Yu, Lean Wang, Lecong Zhang, Lei Xu, Leyi Xia, Liang Zhao, Litong Wang, Liyue Zhang, Meng Li, Miaojun Wang, Mingchuan Zhang, Minghua Zhang, Minghui Tang, Mingming Li, Ning Tian, Panpan Huang, Peiyi Wang, Peng Zhang, Qiancheng Wang, Qihao Zhu, Qinyu Chen, Qiushi Du, R. J. Chen, R. L. Jin, Ruiqi Ge, Ruisong Zhang, Ruizhe Pan, Runji Wang, Runxin Xu, Ruoyu Zhang, Ruyi Chen, S. S. Li, Shanghao Lu, Shangyan Zhou, Shanhuang Chen, Shaoqing Wu, Shengfeng Ye, Shengfeng Ye, Shi-rong Ma, Shiyu Wang, Shuang Zhou, Shuiping Yu, Shun-feng Zhou, Shuting Pan, T. Wang, Tao Yun, Tian Pei, Tianyu Sun, W. L. Xiao, Wangding Zeng, Wanjia Zhao, Wei An, Wen Liu, Wenfeng Liang, Wenjun Gao, Wen-qin Yu, Wentao Zhang, X. Q. Li, Xiangyue Jin, Xianzu Wang, Xiao Bi, Xiaodong Liu, Xiaohan Wang, Xiao-jin Shen, Xiaokang Chen, Xiaokang Zhang, Xiaosha Chen, Xiaotao Nie, Xiaowen Sun, Xiaoxiang Wang, Xin Cheng, Xin Liu, Xin Xie, Xingchao Liu, Xingkai Yu, Xinnan Song, Xinxia Shan, Xinyi Zhou, Xinyu Yang, Xinyuan Li, Xuecheng Su, Xuheng Lin, Y. K. Li, Y. Q. Wang, Y. X. Wei, Y. X. Zhu, Yang Zhang, Yanhong Xu, Yanhong Xu, Yanping Huang, Yao Li, Yao Zhao, Yaofeng Sun, Yaohui Li, Yaohui Wang, Yi Yu, Yi Zheng, Yichao Zhang, Yifan Shi, Yiliang Xiong, Ying He, Ying Tang, Yishi Piao, Yisong Wang, Yixuan Tan, Yiyang 13 Ma, Yiyuan Liu, Yongqiang Guo, Yu Wu, Yuan Ou, Yuchen Zhu, Yuduan Wang, Yue Gong, Yuheng Zou, Yu-jia He, Yukun Zha, Yunfan Xiong, Yunxian Ma, Yuting Yan, Yuxiang Luo, Yuxiang You, Yuxuan Liu, Yuyang Zhou, Z. F. Wu, Z. Z. Ren, Zehui Ren, Zhangli Sha, Zhe Fu, Zhean Xu, Zhen Huang, Zhen Zhang, Zhenda Xie, Zhengyan Zhang, Zhewen Hao, Zhibin Gou, Zhicheng Ma, Zhigang Yan, Zhihong Shao, Zhipeng Xu, Zhiyu Wu, Zhongyu Zhang, Zhuoshu Li, Zihui Gu, Zijia Zhu, Zijun Liu, Zilin Li, Ziwei Xie, Ziyang Song, Ziyi Gao, and Zizheng Pan. DeepSeek-V3 Technical Report. arXiv:2412.19437, 2025. [7] Artyom Eliseev and Denis Mazur. Fast Inference of Mixture-of-Experts Language Models with Offloading. arXiv:2312.17238, 2023. [8] Zhiyuan Fang, Yuegui Huang, Zicong Hong, Yufeng Lyu, Wuhui Chen, Yue Yu, Fan Yu, and Zibin Zheng. Klotski: Efficient Mixture-of-Expert Inference via Expert-Aware Multi-Batch Pipeline. In Proceedings of the 30th ACM International Conference on Architec-tural Support for Programming Languages and Oper-ating Systems, Volume 2 , ASPLOS ’25, pages 574–588. Association for Computing Machinery, 2025. [9] Zhiyuan Fang, Xingfan Yu, Yuegui Huang, Zicong Hong, Yufeng Lyu, Wuhui Chen, Yue Yu, and Fan Yu. Fate: Fast Edge Inference of Mixture-of-Experts Models via Cross-Layer Gate. In Proceedings of the ACM Web Conference 2026 , WWW ’26, pages 5537–5546. Asso-ciation for Computing Machinery, 2026. [10] Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. OPTQ: Accurate Post-Training Quantiza-tion for Generative Pre-trained Transformers. In The Eleventh International Conference on Learning Repre-sentations , 2023. [11] Elias Frantar, Roberto L. Castro, Jiale Chen, Torsten Hoefler, and Dan Alistarh. MARLIN: Mixed-Precision Auto-Regressive Parallel Inference on Large Language Models. In Proceedings of the 30th ACM SIGPLAN An-nual Symposium on Principles and Practice of Parallel Programming , PPoPP ’25, pages 239–251. Association for Computing Machinery, 2025. [12] Yongchang Hao, Yanshuai Cao, and Lili Mou. NeuZip: Memory-Efficient Training and Inference with Dynamic Compression of Neural Networks. arXiv:2410.20650, 2024. [13] Moshik Hershcovitch, Andrew Wood, Leshem Choshen, Guy Girmonsky, Roy Leibovitz, Or Ozeri, Ilias Enn-mouri, Michal Malka, Peter Chin, Swaminathan Sun-dararaman, and Danny Harnik. ZipNN: Lossless Com-pression for AI Models. In 2025 IEEE 18th Inter-national Conference on Cloud Computing (CLOUD) ,pages 186–198, 2025. [14] Ranggi Hwang, Jianyu Wei, Shijie Cao, Changho Hwang, Xiaohu Tang, Ting Cao, and Mao Yang. Pre-gated MoE: An Algorithm-System Co-Design for Fast and Scalable Mixture-of-Expert Inference. In 2024 ACM/IEEE 51st Annual International Symposium on Computer Architecture (ISCA) , pages 1018–1031, 2024. [15] Albert Q. Jiang, Alexandre Sablayrolles, Antoine Roux, Arthur Mensch, Blanche Savary, Chris Bamford, De-vendra Singh Chaplot, Diego de las Casas, Emma Bou Hanna, Florian Bressand, Gianna Lengyel, Guil-laume Bour, Guillaume Lample, Lélio Renard Lavaud, Lucile Saulnier, Marie-Anne Lachaux, Pierre Stock, Sandeep Subramanian, Sophia Yang, Szymon Anto-niak, Teven Le Scao, Théophile Gervet, Thibaut Lavril, Thomas Wang, Timothée Lacroix, and William El Sayed. Mixtral of Experts. arXiv:2401.04088, 2024. [16] Keisuke Kamahori, Tian Tang, Yile Gu, Kan Zhu, and Baris Kasikci. Fiddler: CPU-GPU Orchestration for Fast Inference of Mixture-of-Experts Models. In In-ternational Conference on Learning Representations ,pages 56099–56115, 2025. [17] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph Gonzalez, Hao Zhang, and Ion Stoica. Efficient Memory Man-agement for Large Language Model Serving with Page-dAttention. In Proceedings of the 29th Symposium on Operating Systems Principles , SOSP ’23, pages 611– 626. Association for Computing Machinery, 2023. [18] Yaniv Leviathan, Matan Kalman, and Yossi Matias. Fast Inference from Transformers via Speculative Decoding. In Proceedings of the 40th International Conference on Machine Learning , volume 202 of Proceedings of Ma-chine Learning Research , pages 19274–19286. PMLR, 2023. [19] Yuhui Li, Fangyun Wei, Chao Zhang, and Hongyang Zhang. EAGLE: Speculative Sampling Requires Re-thinking Feature Uncertainty. In Proceedings of the 41st International Conference on Machine Learning , vol-ume 235 of Proceedings of Machine Learning Research ,pages 28935–28948. PMLR, 2024. [20] Yuhui Li, Fangyun Wei, Chao Zhang, and Hongyang Zhang. EAGLE-3: Scaling up Inference Acceleration of Large Language Models via Training-Time Test. In 
+
+Advances in Neural Information Processing Systems ,volume 38, pages 136737–136756. Curran Associates, Inc., 2025. 14 [21] Qianli Liu, Kaibin Guo, Zicong Hong, Peng Li, Fahao Chen, Haodong Wang, Jian Lin, and Song Guo. Direc-tor: Accelerating Distributed MoE Serving via Online Proactive Expert Placement. In IEEE INFOCOM 2026 -IEEE Conference on Computer Communications , pages 1–10, 2026. [22] Fabian Mentzer, Luc Van Gool, and Michael Tschan-nen. Learning Better Lossless Compression Using Lossy Compression. In 2020 IEEE/CVF Conference on Com-puter Vision and Pattern Recognition (CVPR) , pages 6637–6646, 2020. [23] Yeonhong Park, Jake Hyun, Sanglyul Cho, Bonggeun Sim, and Jae W. Lee. Any-Precision LLM: Low-Cost Deployment of Multiple, Different-Sized LLMs. In Pro-ceedings of the 41st International Conference on Ma-chine Learning , volume 235 of Proceedings of Machine Learning Research , pages 39682–39701. PMLR, 2024. [24] Xiaoniu Song, Zihang Zhong, Rong Chen, and Haibo Chen. ProMoE: Fast MoE-based LLM Serving using Proactive Caching. arXiv:2410.22134v3, 2025. [25] Hongshi Tan, Yao Chen, Gustavo Alonso, Weng-Fai Wong, and Bingsheng He. Approaching Shannon Bound with Lossless LLM Weight Compression. In 2026 ACM/IEEE 53rd Annual International Symposium on Computer Architecture (ISCA) , pages 116–130, 2026. [26] Peng Tang, Jiacheng Liu, Xiaofeng Hou, Yifei Pu, Jing Wang, Pheng-Ann Heng, Chao Li, and Minyi Guo. MoE-APEX: An Efficient MoE Inference System with Adap-tive Precision Expert Offloading. In Proceedings of the 31st ACM International Conference on Architectural Support for Programming Languages and Operating Systems, Volume 2 , ASPLOS ’26, pages 1185–1200. As-sociation for Computing Machinery, 2026. [27] Wenfeng Wang, Xiaofeng Hou, Xinfeng Xia, Xinkai Wang, Mingxuan Zhang, Peng Tang, Jiacheng Liu, and Chao Li. Specter: Fast MoE Inference via Quantization-Enabled Multi-Step Speculative Offloading. In Pro-ceedings of the 32nd ACM International Conference on Architectural Support for Programming Languages and Operating Systems, Volume 1 , ASPLOS ’27. Association for Computing Machinery, 2027. [28] Zhibin Wang, Zhonghui Zhang, Yuhang Zhou, Zibo Wang, Mo Zhou, Peng Jiang, Weilin Cai, Chengy-ing Huan, Rong Gu, Sheng Zhong, and Chen Tian. Accelerating Mixture-of-Experts Inference by Hid-ing Offloading Latency with Speculative Decoding. arXiv:2508.21706, 2025. [29] Leyang Xue, Yao Fu, Zhan Lu, Chuanhao Sun, Luo Mai, and Mahesh Marina. MoE-Infinity: Efficient MoE Inference on Personal Machines with Sparsity-Aware Expert Cache. arXiv:2401.14361v3, 2025. [30] An Yang, Anfeng Li, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen Yu, Chang Gao, Chen-gen Huang, Chenxu Lv, Chujie Zheng, Dayiheng Liu, Fan Zhou, Fei Huang, Feng Hu, Hao Ge, Haoran Wei, Huan Lin, Jialong Tang, Jian Yang, Jianhong Tu, Jian-wei Zhang, Jianxin Yang, Jiaxi Yang, Jing Zhou, Jingren Zhou, Junyang Lin, Kai Dang, Keqin Bao, Kexin Yang, Le Yu, Lianghao Deng, Mei Li, Mingfeng Xue, Mingze Li, Pei Zhang, Peng Wang, Qin Zhu, Rui Men, Ruize Gao, Shixuan Liu, Shuang Luo, Tianhao Li, Tianyi Tang, Wenbiao Yin, Xingzhang Ren, Xinyu Wang, Xinyu Zhang, Xuancheng Ren, Yang Fan, Yang Su, Yichang Zhang, Yinger Zhang, Yu Wan, Yuqiong Liu, Zekun Wang, Zeyu Cui, Zhenru Zhang, Zhipeng Zhou, and Zi-han Qiu. Qwen3 Technical Report. arXiv:2505.09388, 2025. [31] Chence Yang, Ningxi Cheng, Arash Akbari, Qitao Tan, Qingchan Zhu, Ci Zhang, Changdi Yang, Yanzhi Wang, Wei Niu, Jinhui Wang, Jin Lu, and Geng Yuan. BitNest: Bit-Nested Speculative Decoding for Memory-Efficient LLM Inference Acceleration. arXiv:2610.02800v2, 2026. [32] Yuchen Yang, Yaru Zhao, Pu Yang, Shaowei Wang, and Zhi-Hua Zhou. ZipMoE: Efficient On-Device MoE Serving via Lossless Compression and Cache-Affinity Scheduling. In Proceedings of the 43rd International Conference on Machine Learning , volume 306 of Pro-ceedings of Machine Learning Research , pages 147261– 147284. PMLR, 2026. [33] Rongjie Yi, Liwei Guo, Shiyun Wei, Ao Zhou, Shang-guang Wang, and Mengwei Xu. EdgeMoE: Empower-ing Sparse Large Language Models on Mobile Devices. 
+
+IEEE Transactions on Mobile Computing , 24(8):7059– 7073, 2025. [34] Tianyi Zhang, Mohsen Hariri, Shaochen (Henry) Zhong, Vipin Chaudhary, Yang Sui, Xia Hu, and Anshumali Shrivastava. 70% Size, 100% Accuracy: Lossless LLM Compression for Efficient GPU Inference via Dynamic-Length Float (DFloat11). In Advances in Neural Infor-mation Processing Systems , volume 38, pages 98966– 98994. Curran Associates, Inc., 2025. [35] Xuan Zhang, Haisheng Tan, Han Tian, Jialiang Huang, and Yuteng Wang. CCAMoE: Cache-Conditioned Adap-tive Inference for Offloaded MoE. arXiv:2611.28550, 2026. [36] Yujie Zhang, Shivam Aggarwal, and Tulika Mitra. DAOP: Data-Aware Offloading and Predictive Pre-Calculation for Efficient MoE Inference. In 2025 Design, 
+
+15 Automation & Test in Europe Conference (DATE) , pages 1–7, 2025. [37] Juntao Zhao, Wenhao Lu, Sheng Wang, Lingpeng Kong, and Chuan Wu. QSpec: Speculative Decoding with Complementary Quantization Schemes. In Proceed-ings of the 2025 Conference on Empirical Methods in Natural Language Processing , pages 4779–4795. Asso-ciation for Computational Linguistics, 2025. [38] Yushu Zhao, Yubin Qin, Yang Wang, Xiaolong Yang, Huiming Han, Shaojun Wei, Yang Hu, and Shouyi Yin. From Quarter to All: Accelerating Speculative LLM Decoding via Floating-Point Exponent Remapping and Parameter Sharing. arXiv:2510.18525, 2025. [39] Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang, Cody Hao Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E. Gonzalez, Clark Bar-rett, and Ying Sheng. SGLang: Efficient execution of structured language model programs. In Advances in Neural Information Processing Systems , volume 37, pages 62557–62583, 2024. 16

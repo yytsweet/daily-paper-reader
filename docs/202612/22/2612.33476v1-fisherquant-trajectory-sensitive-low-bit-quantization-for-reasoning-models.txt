@@ -1,0 +1,963 @@
+Title: FisherQuant: Trajectory-Sensitive Low-Bit Quantization for Reasoning Models
+
+URL Source: https://arxiv.org/pdf/2612.33476v1
+
+Published Time: Tue, 22 Dec 2026 04:37:15 GMT
+
+Number of Pages: 20
+
+Markdown Content:
+# FisherQuant: Trajectory-Sensitive Low-Bit Quantization for Reasoning Models 
+
+Qihong Lin Zongzuo Wang Huabing Yan ∗
+
+Huawei Technologies Co., Ltd. 
+
+{linqihong1, wangzongzuo, yanhuabing}@huawei.com 
+
+Abstract 
+
+When reasoning models are quantized to low bit-widths, long chains of thought can collapse even when overall weight error is small: tiny rounding errors on a handful of critical weights can redirect decisions at reasoning forks. Existing methods focus on local numerical error and cannot separate harmless perturbations from errors that steer reasoning trajectories off course. We propose FisherQuant (FQ), an offline, rotation-free quantization framework that requires neither answer labels nor long target-domain calibration traces. Sampling multiple short responses per easy prompt and observing which weight perturbations cause competing solutions to trade probability mass yields the prompt-centered trajectory Fisher sensitivity, identifying the weights that govern reasoning forks. Whereas fixed, uncompen-sated online rotations (such as RHT) smear large and ordinary weights together and degrade long-chain closure rates, we adjust block scales before packing according to trajectory sensitivity, prioritizing critical weights rather than rounding small sensitive weights to zero to accommodate isolated outliers. Across identical affine 3-bit grids with zero BF16 retention, FisherQuant improves AIME accuracy over unweighted MSE search by 28.1 percentage points on Qwen3-8B and 15.0 percent-age points on Qwen3.5-35B-A3B, while shortening mean response length by about 18%. Under W4A4, adding our mixed-precision extension (FQ-H) to retain 2% of linear weights in BF16 based on trajectory sensitivity lifts coarse single-level MXFP4 by another 6.5 percentage points. In contrast, three-level HiFloat4 with fine nested scaling requires no mixed precision: pure 4-bit alignment alone restores cross-domain accuracy close to BF16. 
+
+1 Introduction 
+
+Compressing a reasoning model [DeepSeek-AI, 2025, Kimi Team, 2025, Yang et al., 2025a] to 3 bits readily collapses long chains of thought. On Qwen3.5-35B-A3B, naive symmetric 3-bit quantization causes AIME accuracy to fall sharply from 84.2% to 21.7%, with most responses hitting the 32K length cap before finishing. If we keep roughly 4% of weights in BF16, squared weight error favors the sparsely activated routed experts, which contain the vast majority of model parameters and error energy. Yet restoring that budget inside routed experts (even selected element-wise) barely helps. Restoring the small shared backbone traversed by every token (attention and shared-expert layers) recovers nearly the full BF16 baseline (Figure 2(a); exact shares and truncation rates in Section 4.3). Why does squared error miss the weights that matter? Consider two candidate solutions to the same problem. If quantization shifts both log-probabilities by +0 .2, the model’s preference is unchanged. If one rises by 0.2 and the other falls by 0.2, their relative log-odds shifts by 0.4, which can redirect the model at a reasoning fork. Identifying which weights drive such divergence requires no ground-truth answers, because our goal is to preserve the model’s own relative preferences: sample multiple responses per prompt and check whether a weight perturbation shifts their log-probabilities together 
+
+> ∗Corresponding author. Preprint. arXiv:2612.33476v1 [cs.LG] 20 Dec 2026
+
+Figure 1: Why prompt centering separates harmless from critical weights. Given one prompt (|2x − 3| > 5) and two unlabeled candidate paths sampled from the model itself, both panels apply quantization error to two different weights. (a) Quantizing w1 pushes both paths up together (Quant. + ), keeping the balance level and relative preference unchanged (low sensitivity). (b) Quantizing w2 pushes one path up ( Quant. + ) and the other down ( Quant. −), tilting the balance at the reasoning fork (critical weight to protect). or pushes them apart. Subtracting the prompt mean removes the shared shift, so the remaining within-problem variance of those log-probability changes measures how strongly a weight can redirect reasoning choices; this is the prompt-centered empirical trajectory Fisher [Lin et al., 2026a] (Figure 1). Weighting the 3-bit error of Qwen3.5-35B-A3B by this signal flips the ranking: the always-active shared backbone (hereafter the resident dense core ) accounts for roughly 4% of parameters yet carries over 90% of the weighted error, explaining the causal rescue above (Figure 2(a)). This also raises a sharper question: can we align the low-bit grid to trajectory sensitivity before packing and eliminate BF16 fallback weights entirely? 
+
+FisherQuant (FQ) and its mixed-precision extension FisherQuant-H (FQ-H) run entirely offline without online rotations, sequential Hessian inversion, or custom kernels, applying the trajectory signal in two steps (Figures 2(b) and 3): 1. Pre-pack grid alignment (FQ): Hardware blocks share a single scale across dozens of weights [Micikevicius et al., 2022, Rouhani et al., 2023, Luo et al., 2026]. Widening a scale to accommodate isolated outliers frequently rounds small critical weights to zero. FQ folds covariant channel rescaling into RMSNorm prior to packing and selects shared block scales in parallel to preserve critical weights. 2. Selective projection protection under W4A4 (FQ-H): When both weights and activations are compressed to 4 bits, both quantization errors compound at each projection’s output. A single backward pass per trajectory measures how each projection’s output residual perturbs candidate solutions, targeting the BF16 protection list strictly to the few modules where hardware scaling still leaves concentrated residuals (Section 5.1, Figure 4(a)). Existing post-training quantizers fail to separate harmless numerical errors from trajectory-steering errors. Schemes driven by input-activation Hessians, activation magnitudes, or uncentered gradi-ents [Frantar et al., 2023, Kim et al., 2024, Lin et al., 2024, Xiao et al., 2023] inspect only local statistics and ignore multi-path competition over full responses. Fixed, uncompensated online rota-tions (e.g., QuaRot, RHT-32 [Ashkboos et al., 2024, Castro et al., 2025, Shao et al., 2026]) require custom kernels and degrade long-chain closure rates (Figure 4(b)), while learned transforms or rotated-space inversions (FlatQuant, MR-GPTQ [Egiazarian et al., 2026, Sun et al., 2025]) recover accuracy at the cost of online transforms or hour-scale offline solvers. The empirical trajectory Fisher needs only valid, loop-free short responses rather than difficulty- or length-matched traces. Calibrat-ing 8B models on elementary math prompts (avoiding repetition loops on hard problems [Lin et al., 2GDN Proj. Full Attn. Shared Exp. Routed 256E           
+
+> 020 40 60 80 100
+> Share of Total (%)
+> 2.9% 0.8% 0.4%
+> 15.9× 39.8× 28.7× 0.10×
+> Dense Core (4.07% → 90.8% curv., 225×)
+> Localization (34.7B MoE, INT3-Sym)
+> LM Param % Unwt. ‖Δ Q‖2%Rank-3 Fisher %
+> INT3 Sym. +3.9% Routed +4.1% Core
+> 020 40 60 80 100
+> AIME 32K Pass@1 (%)
+> BF16 84.2%
+> 21.7% (77% T) 25.8% (75% T)
+> 82.1% (15% T)
+> +56.25 pp (p< 10 −4 )
+> Causal BF16 Test (T = Trunc.)
+> Qwen3-8B (MATH L1–2) 35B-A3B (no-think)
+> 020 40 60 80 100
+> AIME 32K Pass@1 (%)
+> 34.2%
+> 62.3% +28.1 pp 65.4%
+> 80.4% +15.0 pp
+> Decision 1: Align Grid (0% BF16)
+> MSE-Clip (4.00 bpw) FQ Grid (4.00 bpw, 0% BF16)
+> MXFP4 (1-lvl ceil) 4.25 → 4.48 bpw HiFloat4 (3-lvl sim.) 4.50 → 4.73 bpw
+> 30 40 50 60 70 80 90 100
+> AIME 32K Pass@1 (%)
+> 56.3%
+> 62.7% 65.0% 64.8%
+> +6.5 pp (p=0.012)
+> -0.2 pp (n.s.)
+> Gain contrast: +6.7 pp [0.6, 12.9]
+> Decision 2: +2% BF16 (W4A4)
+> 0% BF16 (Pure 4b FQ) +2% BF16 (FQ-H, gain) +2% BF16 (FQ-H, n.s.)
+> (a) 35B MoE Error Reversal & Causal BF16 Test (b) Two-Decision Preview (0%-AIME Calibration)
+
+Figure 2: Qwen3.5-35B-A3B error reversal and two-decision overview. (a) Left: under symmetric 3-bit quantization (INT3-Sym), the 4.07% resident dense core concentrates 90.8% of rank-3 trajectory curvature ( 225 × routed-expert density). Right: restoring that 4.07% core to BF16 recovers 82.1% AIME Pass@1 (95% bootstrap CIs; truncation T drops from 76.7% to 15.0%), whereas restoring 3.87% of routed weights reaches 25.8%. (b) Zero-AIME-calibration preview: parallel grid alignment (0% BF16) lifts 3-bit AIME accuracy by +28.1 pp on Qwen3-8B and +15.0 pp on 35B-A3B; under W4A4, keeping 2% BF16 boosts MXFP4 (ceil) by +6.5 pp ( p = 0 .012 ) while HiFloat4 gains nothing (−0.2 pp; contrast +6.7 pp). 2026b]) and 35B MoE on short non-thinking (no-think) responses transfers cleanly to competition math, science, coding, and general knowledge. Across four models and three low-bit formats, our findings follow one principle: align low-bit grids to trajectory sensitivity first, then allocate BF16 exceptions only where hardware scaling granularity leaves concentrated residual hotspots. Our main contributions are: • Rotation-free 3-bit grid alignment (Sections 2–4): On identical affine 3-bit grids with zero BF16 weights, switching solely to the trajectory Fisher objective raises AIME accuracy by 28.1 pp on Qwen3-8B ( 34 .2% → 62 .3% ) and 15.0 pp on Qwen3.5-35B-A3B ( 65 .4% → 80 .4% , within 3.8 pp of BF16), packing over 30,000 MoE expert matrices in under 11 minutes. • Format-dependent mixed precision (Section 5): Under W4A4, retaining 2% of linear weights in BF16 lifts coarse single-level OCP MXFP4 by 6.5 pp ( 56 .3% → 62 .7% ), matching FlatQuant under matched ceil scaling (62.7% vs. 64.0%, p = 0 .67 ) without online rotations, custom kernels, or FlatQuant’s +1 .42 ms/tok decode overhead, while keeping truncation at 6.0%. Three-level HiFloat4 requires no mixed precision, restoring near-BF16 cross-domain accuracy with pure 4-bit alignment alone. • Domain transfer, rollout diagnostics, and native speed (Section 6): Curvature from 135 elementary math prompts transfers directly to science, coding, general knowledge, and DeepSeek-R1-Distill-Llama-8B. Layerwise interventions separate recognizing a stopping point on a clean prefix from reaching it in free generation. On Apple M5 Pro with stock MLX kernels, the 2% BF16 MXFP4 layout beats uniform W4A4 in both prefill and decode, reaching 2.63 × BF16 decode throughput. 
+
+2 Preliminaries: Trajectory Sensitivity 
+
+To make quantization aware of multi-step reasoning choices, we measure how weight perturba-tions alter the relative probabilities of complete responses to the same prompt. Let pθ (y | x) = ∏︁ 
+
+|y|
+
+t=1 pθ (yt | x, y <t ) denote the autoregressive distribution over complete responses (including sequences terminated at a finite length cap Lmax < ∞). For prompt xq and sampled response yqm ,the sequence score vector gqm = ∇θ log pθ (yqm | xq ) sums token log-probability gradients along the full trajectory. Following the prompt-centered trajectory Fisher [Lin et al., 2026a], across Q prompts 3with M rollouts each ( N = QM ), the empirical trajectory Fisher is: 
+
+F0 = 1
+
+N
+
+> Q
+
+∑︂ 
+
+> q=1
+> M
+
+∑︂ 
+
+> m=1
+
+(gqm − ¯gq )( gqm − ¯gq )⊤, ¯gq = 1
+
+M
+
+> M
+
+∑︂ 
+
+> m=1
+
+gqm . (1) For any weight perturbation d =ˆ︁ θ−θ, let aqm = g⊤
+
+> qm
+
+d denote the first-order change in log-probability of response yqm . Within each prompt q, the variance of aqm satisfies the pairwise identity: 
+
+d⊤F0d = 1
+
+Q
+
+> Q
+
+∑︂ 
+
+> q=1
+
+[︄ 
+
+1
+
+M
+
+> M
+
+∑︂ 
+
+> m=1
+
+(aqm − ¯aq )2]︄ = 1
+
+Q
+
+> Q
+
+∑︂ 
+
+> q=1
+
+[︄ 
+
+12M 2
+
+> M
+
+∑︂ 
+
+> m=1
+> M
+
+∑︂ 
+
+> n=1
+
+(aqm − aqn )2]︄ . (2) Equation (2) links prompt centering directly to reasoning choices: each term (aqm − aqn )2 equals the squared first-order shift in relative log-odds between two candidate solutions yqm and yqn to the same problem. Subtracting the prompt mean ¯gq strips out global shifts affecting all solutions equally and isolates sensitivity to trade-offs among competing paths (hence M ≥ 2 is required, as M = 1 gives 
+
+F0 = 0 ). Unlike uncentered token gradients [Kim et al., 2024] or input-activation Hessians [Frantar et al., 2023], F0 specifically captures within-problem competition. Because responses are sampled directly from the model’s own distribution pθ (· | x) without ground-truth labels, the population matrix Fpop (θ) equals the exact sequence Fisher matrix [Amari, 1998], avoiding the label-based empirical Fisher mismatch [Kunstner et al., 2019]. 
+
+Proposition 1 (Local trajectory KL expansion and policy bound) . Under a finite length cap Lmax <
+
+∞ and local smoothness, for any weight perturbation d and bounded trajectory functional ϕ(x, y ) ∈
+
+[0 , 1] , the population trajectory Fisher Fpop (θ) = Ex[Cov y|x(g)] satisfies (proof in Appendix A.1): 
+
+Ex DKL (pθ (· | x) ∥ pθ+d(· | x)) = 12 d⊤Fpop (θ) d + O(∥d∥32), (3) ⃓⃓ 
+
+Ex,p θ [ϕ(x, y )] − Ex,p θ+d [ϕ(x, y )] ⃓⃓ ≤ 12√︂ d⊤Fpop (θ) d + O(∥d∥3/22 ). (4) At multi-billion-parameter scale, explicitly forming or inverting F0 is intractable. For block-parallel grid search, we extract the top-K eigenpairs (μk, u k) of F0 and form a diagonal per-parameter importance proxy Ii (all 8B and 35B main experiments use K = 3 ; rank ablation in Appendix C.3): 
+
+Ii =
+
+> K
+
+∑︂ 
+
+> k=1
+
+μku2
+
+> k,i
+
+, C(A) = ∑︂ 
+
+> i∈A
+
+Iid2 
+
+> i
+
+. (5) Dropping cross-parameter couplings decouples every hardware quantization block for embarrassingly parallel optimization. Equations (3)–(4) bound local distributional drift; below we evaluate their effect on reasoning accuracy directly under full-length free generation. 
+
+3 FisherQuant Method 
+
+Given a pretrained BF16 model and unlabeled short trajectories sampled from it, FisherQuant runs two offline decisions to produce a quantized model and an optional BF16 exception list (Figure 3): Decision 1 determines the low-bit representation before packing (Section 3.1, Steps 1–2), while Deci-sion 2 runs only under W4A4 after weight fitting to select projections to retain in BF16 (Section 3.2, Step 3). The same extracted eigenvectors can be reused across all low-bit formats (implementation details and spectral weights in Appendix B). A key projection matrix W in grouped-query attention (GQA) illustrates the pipeline: multiplying column j of W by sj while dividing input activation channel j by sj leaves the full-precision matrix multiply unchanged, yet lifts small critical weights above the 4-bit rounding floor. After channel rescaling, each hardware block in W independently chooses the shared scale that best preserves critical weights. Under W4A4, we then measure how the output residual of W impacts trajectories to decide whether it merits BF16 retention. 
+
+3.1 Decision 1: Choosing the Low-Bit Representation Step 1: Covariant channel smoothing (W4A4 only). SmoothQuant [Xiao et al., 2023] balances channels solely by activation and weight magnitudes, leaving small-magnitude yet sensitive channels 4(a) Shared Offline Sensitivity & Format-Adaptive Routing zero labels · extracted once, reused across formats     
+
+> Short Trajectories
+> yqm ∼pθ(⋅ ∣ xq), M≥2
+> MATH L1–2 / no-think
+> Traj. Fisher Proxy
+
+Ii = K
+
+∑ 
+
+> k= 1
+
+μku2 
+
+> k,i
+> prompt-centered · Eq. (5)
+
+(b) Decision 1: Pre-Pack Grid Alignment 0% BF16 · no Hessian inv.                       
+
+> |w|
+> Raw row wi,B
+> high-Ijcrushed
+> ×sj
+> sj>1
+> Scaled  ̃ wi,B
+> lifted above floor ̃
+> W=WS ,̃X=XS −1
+> Fold S−1 →RMSNorm
+> exact FP · 0 runtime cost ̃
+> Iij =Iij /s2
+> j
+> MSE (wide c) 0
+> both high-Ij→ 0 outlier kept
+> FQ (tight c⋆)0
+> preserved on nonzero ticks mild clip
+
+(c) Decision 2: 1-Bwd Projection Selector ̃
+
+Xl
+
+−
+
++       
+
+> ΔYl
+> ∇Yllog p
+> (1 bwd)
+> zqm ,l(Eq. 8)
+> Rank ρl=El/| Wl|all projections
+
+⋯                              
+
+> 8B: 3.9 min · 35B: 11.8 min
+> INT3 (3.59 / 4.00 bpw)
+> blk-32 · weight-only s, zp/b 32×3b Step 2 | 0% BF16
+> HiFloat4 (4.50 bpw)
+> blk-64 · 3-lvl, no hotspots 32b meta 64×4b Steps 1+2 | 0% BF16
+> MXFP4 (4.25 bpw)
+> blk-32 · 1-lvl, hotspots E8M0 32×4b Steps 1+2+3 | +2% BF16
+> Step 1 Covariant Channel Smoothing (W4A4 only, Eq. 6)
+> Step 2 Parallel Shared Block-Scale Search (all formats, Eq. 7)
+> c⋆
+> B= arg min
+> c∈B
+> ∑
+> i∈B
+> (̃Ii+ 0.05̄ I) [ Rc(̃wi) − ̃wi]2
+> Step 3 no ∇W· ~1 min / 8 cards ̃
+> W⊤
+> l
+> BF16
+> AQW(̃Wl)⊤
+> 4-bit
+> El= Var m∣q(zqm ,l)(Eq. 9)
+> within-problem variance · cancels global shift
+> Top 2% → BF16
+> ignore_layers
+> e.g., 8B: 30 attn.
+
+Σ ⟨ ⋅ , ⋅ ⟩  
+
+> Steps 1–2 (all formats, 0% BF16) Step 3 (MXFP4 only)
+> 4b floor
+
+Figure 3: FisherQuant two-decision pipeline. (a) Reusable eigenvectors from unlabeled short trajectories ( M ≥ 2; 8B: 3.9 min MATH L1–2; 35B: 11.8 min no-think) yield curvature proxy Ii
+
+(Eq. 5) and route across INT3 (Step 2 only, 0% BF16), HiFloat4 (Steps 1–2, 0% BF16), and MXFP4 (Steps 1–3, +2% BF16). (b) Decision 1 folds inverse channel scales S−1 into RMSNorm (Eq. 6) and selects tight shared block scales in parallel (Eq. 7). (c) Decision 2 contracts output gradients with joint weight–activation residuals (Eqs. 8–9) in one backward pass to emit a native ignore_layers 
+
+list. buried beneath 4-bit rounding noise. Scaling column j of W by sj > 0 and input channel j
+
+by s−1
+
+j (˜︂ W = W S ,˜︁ X = XS −1, S = diag( s)) preserves full-precision outputs while lifting sensitive channels ( sj > 1) onto finer discrete levels inside the shared block. By the chain rule 
+
+∇˜︂ W ℓ = ( ∇W ℓ)S−1, the diagonal importance scales covariantly as ˜︁ Iij = Iij /s 2
+
+j (Appendix A.2). Although amplification leaves the continuous quadratic cost (I/s 2)( sd )2 = Id 2 unchanged, its real benefit lies in shifting critical weights onto nonzero discrete grid points before rounding. Let aj be the calibrated peak activation, wj the effective weight magnitude (blending peak magnitude with curvature-weighted RMS; Appendix B), fj = ( ∑︁ i Iij )1/2 the channel curvature norm, and 
+
+GB the geometric mean of fj across a shared input-channel block (32 channels for MXFP4, 64 for HiFloat4). We set: 
+
+s(0) 
+
+j =√︃ aj
+
+wj
+
+clip (︄(︃ fj
+
+GB)︃ 
+
+1/4
+
+, 14 , 4)︄ . (6) Step 1 is applied jointly across projection groups sharing the same RMSNorm input (QKV and Gate/Up). The inverse scales S−1 are folded offline into BF16 RMSNorm weights for zero runtime overhead, updating ˜︁ Iij by the exact BF16 rounding ratio. Weight-only quantization skips Step 1 (s ≡ 1). 
+
+Step 2: Parallel shared block-scale search (all formats). Hardware shares a single scale c ∈ C B
+
+across dozens of weights: widening c avoids clipping isolated outliers but rounds many critical small weights to zero; conversely, when small weights strongly affect relative solution probabilities, modest outlier clipping preserves decision-critical precision. Adding mild damping 0.05 ¯I to prevent zero-curvature weights from drifting, each block independently solves for its legal scale metadata in parallel, with no sequential Cholesky inversion as in GPTQ [Frantar et al., 2023] or MR-GPTQ [Egiazarian et al., 2026]: 
+
+c⋆B = arg min 
+
+c∈C B∑︂ i∈B(︂˜︁ 
+
+Ii + 0 .05 ¯I)︂ [Rc(˜︁ w i) −˜︁ w i]2 , (7) where Rc rounds to the discrete grid defined by scale c. One parallel operator (Eq. (7)) directly supports three hardware formats (specifications in Appendix B): 5• 3-bit asymmetric weight-only (group-32): evaluates 64 candidates for INT3-Int (3-bit integer zero-point, 3.59 bpw) and 24 candidates for INT3-FP16 (FP16 bias, 4.00 bpw; vs. 3.50 bpw symmetric), packing over 30,000 expert matrices of Qwen3.5-35B-A3B in under 11 minutes on one card. • Single-level OCP MXFP4 (4.25 bpw, block-32): searches 5 adjacent E8M0 shared exponents 
+
+around the default exponent per block. Because activation block exponents are computed dynami-cally at runtime, the exact same packed weights run unchanged under floor, Apple MLX ceil, and AMD midmax scaling rules [Frumkin et al., 2026]. • Three-level Ascend 960 HiFloat4 (4.50 bpw, block-64) [Luo et al., 2026]: equips each 64-weight block with three-level nested scaling metadata. Standard rounding after Step 1 yields 
+
+FQ-Smooth in 92 s; exact two-level dynamic programming over 7 adjacent legal base codes yields full FQ in 140 s. 
+
+3.2 Decision 2 (Step 3): Selective BF16 Allocation (FQ-H) 
+
+When both weights and activations drop to 4 bits, a natural mixed-precision heuristic retains the layers with largest output-error norm in BF16. Large output norm, however, does not necessarily steer reasoning: some layers shift all candidate solutions uniformly, whereas a few sensitive layers rewrite choices at reasoning forks. To quantify how quantizing layer l alone reshapes relative solution probabilities, we apply the same logic from Section 2 to output perturbations rather than weight perturbations. Let ∆Yl be the output shift of layer l when both weights and input activations are quantized to 4 bits. For each sampled trajectory, contracting the output log-probability gradient with ∆Yl gives the first-order log-probability shift zqm,l (Figure 3(c)): 
+
+zqm,l = ⟨∇ Yl log pθ (yqm | xq ), ∆Yl⟩ , ∆Yl = QA(˜︁ Xl)QW (˜︂ Wl)⊤ −˜︁ Xl˜︂ W ⊤ 
+
+> l
+
+. (8) As in Equation (2), taking the within-problem variance of zqm,l cancels global shifts shared across candidate solutions. Appendix A.1 shows that El estimates the exact local trajectory Fisher curvature along ∆Yl, preserving cross-coordinate interactions inside projection l. Given a BF16 budget fraction 
+
+p of total linear parameters Plin , whole-projection selection solves: 
+
+El = 1
+
+N∑︂ q,m 
+
+(zqm,l − ¯zq,l )2, max 
+
+> S
+
+∑︂ l∈S 
+
+El subject to ∑︂ 
+
+> l∈S
+
+|Wl| ≤ pP lin . (9) Because no parameter gradients are computed, a single backward pass per trajectory scores every projection simultaneously ( ∼1 minute). Greedy ranking by curvature density ρl = El/|Wl| maps directly to native inference-engine ignore_layers , while all remaining projections execute on native FP4 kernels. 
+
+4 Does the Search Objective Matter? 
+
+Weight-only 3-bit quantization removes activation noise and isolates Decision 1: does scoring identical candidate grids by trajectory Fisher rescue reasoning and scale cleanly to a 35B MoE? 
+
+4.1 Experimental Setup Models and benchmarks. We evaluate four reasoning models across three families: Qwen3-8B [Yang et al., 2025a], DeepSeek-R1-Distill-Llama-8B [DeepSeek-AI, 2025, Grattafiori et al., 2024], Qwen3.5-35B-A3B [Qwen Team, 2026] (hybrid MoE with 30 Gated DeltaNet linear-attention blocks, 10 full-attention blocks, shared experts, and 256 routed experts per layer [Yang et al., 2025b]), and the small-capacity control Qwen3-0.6B (Appendix C.3). Main evaluation covers all 60 AIME 2024 + 2025 problems at the native 32,768 context window (8 rollouts/problem for Qwen3-8B, 4 for Llama-8B and 35B-A3B; temperature 0.6, top-p 0.95, top-k 20). Cross-domain 16K benchmarks cover MATH-500 (500 × 2) [Hendrycks et al., 2021b, Lightman et al., 2024], GPQA-Diamond 
+
+(198 × 4) [Rein et al., 2024], LiveCodeBench (200 × 2) [Jain et al., 2025], and MMLU-512 
+
+(512 × 2) [Hendrycks et al., 2021a]. 6Table 1: Zero-BF16 weight-only 3-bit quantization on identical affine INT3 grids (native 32K AIME). Bit-widths include group-32 scale and zero-point/bias metadata (3.50/3.59/4.00 bpw). Paired 95% CIs: 8B FQ vs. MSE +28 .12 pp [20 .00 , 36 .46] (p < 10 −4); 35B FQ vs. MSE +15 .00 pp 
+
+[6 .67 , 23 .75] (p = 0 .0016 ).                                                                       
+
+> Model Grid & Objective Calibration bpw (Size) Pass@1 ↑Vote@ k↑Mean Len Trunc. (%) ↓
+> Qwen3-8B BF16 Base Full precision 16.00 (16.4 GB) 71.25 80.0 16,450 11.3 Qwen3-8B Affine INT3, unweighted MSE None 4.00 (5.96 GB) 34.17 45.0 21,912 44.2 Qwen3-8B Affine INT3, traj. Fisher (FQ, K= 3 )MATH (no AIME) 4.00 (5.96 GB) 62.29 75.0 17,937 12.9
+> Qwen3.5-35B-A3B BF16 Base Full precision 16.00 (71.9 GB) 84.17 88.3 18,553 14.6 Qwen3.5-35B-A3B Symmetric INT3 None 3.50 (19.4 GB) 21.67 31.7 29,172 76.7 Qwen3.5-35B-A3B FQ, integer zero-point (INT3-Int) Short no-think 3.59 (19.8 GB) 66.67 85.0 21,656 30.4 Qwen3.5-35B-A3B Affine INT3, unweighted MSE None 4.00 (21.5 GB) 65.42 80.0 24,514 34.6 Qwen3.5-35B-A3B Affine INT3, traj. Fisher (FQ, K= 3 )Short no-think 4.00 (21.5 GB) 80.42 85.0 19,923 17.1
+
+Metrics and calibration. We report single-sample accuracy Pass@1 ( ↑), majority-vote accuracy Vote@ k (↑), mean response length, truncation rate (fraction hitting the 32K cap, ↓), and closure rate (fraction emitting </think> , ↑). Prefix KL ( ↓) measures token-wise teacher-forced forward KL against BF16 across 80 AIME response prefixes (up to 4,096 tokens each, ∼314K positions). Effective bit-width (bpw) includes linear weights, scale/bias metadata, and BF16 exceptions. Paired 95% CIs and two-sided permutation p-values follow Appendix B. For unlabeled offline calibration, the sole requirement is loop-free, multi-path short rollouts from the base policy: 8B models sample 4 short responses on each of 135 disjoint elementary math problems (MATH Level 1–2, avoiding hard-problem loops [Lin et al., 2026b]; 3.9 min on 8 cards), while Qwen3.5-35B-A3B samples short no-think traces on held-out MATH prompts (11.8 min on 8 cards). 
+
+Formats and hardware. Dynamic OCP MXFP4 activation blocks support floor, MLX-native ceil, and AMD midmax [Frumkin et al., 2026] E8M0 scaling rules (formulas in Appendix B). Because E2M1 peaks at 6.0, conservative floor scaling wastes up to one bit of dynamic range below the block peak a; ceil and midmax map a closer to 6.0, trading slight peak clipping for higher resolution on smaller activations. Unless noted otherwise, W4A4 baselines run under fixed floor. All W4A4 baselines share the same Qwen3-8B elementary math calibration set (RHT-32, QuaRot, SmoothQuant, FlatQuant, and MR-GPTQ; Appendix B). Native FP4 throughput is measured on Apple M5 Pro (MLX 0.32.5, mx.qqmm ). HiFloat4 is evaluated via fake quantization [Luo et al., 2026]. 
+
+4.2 Equal-Grid 3-Bit Quantization 
+
+Table 1 compares unweighted MSE against trajectory Fisher search on the exact same 4.00 bpw 
+
+affine INT3 grid with zero BF16 exceptions, alongside the compact 3.59 bpw integer-zero-point format (INT3-Int). Unweighted MSE widens group scales to accommodate isolated outlier weights, rounding decision-critical small weights to zero and causing responses to stall without closing before hitting the 32K cap (44.2% truncation on Qwen3-8B, 34.6% on 35B-A3B). Holding the grid and memory footprint fixed, replacing only the search objective boosts AIME Pass@1 by 28.1 pp on Qwen3-8B and 15.0 pp on Qwen3.5-35B-A3B, roughly halving truncation on both (Table 1). On the 35B MoE, zero-BF16 FQ lands within 3.8 pp of BF16 and removes nearly all post-answer rambling (extra tokens after first hitting the reference answer drop from +48 .9% to 
+
++0 .9% ; Appendix Table C.3). The two integer formats form a clean size–accuracy trade-off: INT3-Int beats unweighted MSE at a smaller footprint, and switching to an FP16 bias (INT3-FP16) closes most of the remaining gap to BF16. When calibrated on target-domain AIME traces (Appendix Table C.2), prompt-centered weighting likewise outperforms uncentered gradients. 
+
+4.3 Where Precision Actually Matters in MoEs 
+
+Tables 2 and 3 decompose the symmetric 3-bit error of Qwen3.5-35B-A3B (Figure 2(a)) and test causality via BF16 restoration. The 256 routed experts per layer dominate parameter count and unweighted squared error, yet carry under a tenth of the rank-3 trajectory curvature (Eq. 5). In contrast, the resident dense core (Gated DeltaNet, full-attention, and shared-expert layers) accounts for roughly 4% of parameters yet absorbs over 90% of trajectory-weighted error. Because the dense core executes on every token while each routed expert fires sparsely, its per-parameter sensitivity is two orders of magnitude higher (Table 2). 7Table 2: Rank-3 trajectory curvature decomposition of Qwen3.5-35B-A3B (34.7B LM parame-ters) under group-32 symmetric 3-bit quantization. Rel. Density normalizes by quantized linear parameter share (97.0% of LM parameters). 
+
+Architecture Group LM Param Share Unweighted Err. Share Rank-3 Curv. Share Rel. Curv. Density (vs. Quant Mean) Gated DeltaNet projections (30L) 2.92% 8.44% 47.75% 15.89 ×
+
+Full-attention projections (10L) 0.79% 1.90% 32.29% 39.82 × (vs. routed 414 ×)
+
+Shared expert 0.36% 0.41% 10.75% 28.73 ×
+
+Resident dense core subtotal 4.07% 10.75% 90.79% 21.66 × (vs. routed 225 ×)
+
+Routed MoE experts (256/layer) 92.94% 89.25% 9.21% 0.096 ×
+
+Table 3: Causal ∼4% BF16 restoration from the same collapsed INT3-Sym checkpoint (21.67% Pass@1, 76.7% truncation; native 32K AIME, 60 × 4). S-U (solved-uncommitted) is the fraction that derives the reference answer but fails to commit it. Dense core vs. routed weights: +56 .25 pp 
+
+[45 .83 , 66 .25] (p < 10 −4). 
+
+Causal Branch bpw AIME Pass@1 (Vote@4) ↑ Mean Len Trunc. ↓ / Close ↑ S-U (%) ↓
+
+Control: restore top 3.87% routed ( Iid2
+
+i , element-wise) 4.01 25.83% (36.7%) 28,682 75.0% / 25.8% 41.5% 
+
+Test: restore 4.07% dense core (whole projection) 4.03 82.08% (88.3%) 19,943 15.0% / 86.3% 7.5% v_proj (2.2%) k_proj (2.2%)                 
+
+> o_proj (8.7%) q_proj (8.7%) down (26%) up (26%) gate (26%)
+> L14.v (peak 11.7×)
+> L35.down (4.1×)
+> Single-Level OCP MXFP4 + FQ (ceil; k/v/q hot → +2% BF16)
+> L0 L5 L10 L15 L20 L25 L30 L35
+> Transformer Layer Depth (Qwen3-8B, 36 Layers × 7 Projections = 252 Modules)
+> v_proj (2.2%) k_proj (2.2%)
+> o_proj (8.7%) q_proj (8.7%) down (26%) up (26%) gate (26%)
+> 3-Level Ascend 960 HiFloat4 (sim.) + FQ (Pure 4-bit)
+> 0× 1× 2× 4× 6× 9× 12×
+> Per-Param Curvature Error (× MXFP4 ceil avg)
+> 0.02 0.04 0.06 0.08 0.10 0.12 0.14 0.16 0.18
+> Prefix Forward KL Divergence (80 AIME prefixes) [← lower]
+> 40 50 60 70
+> Qwen3-8B AIME24+25 32K Pass@1 (%)
+> BF16 Base (AIME 71.3%)
+> Block-rot. backfire (KL ↓, AIME −1.9 pp, closure −23 pp)
+> Off-scale: QuaRot KL=0.326, AIME=10.8%
+> Fixed Rot. / Collapse (RHT-32) FlatQuant (hollow=floor, solid=ceil) MR-GPTQ (rot. + 1.8h) Zero-Rot. Baselines (RTN / SQ) Ours: FisherQuant (1-Lvl MXFP4) Ours: FisherQuant (3-Lvl HiFloat4, sim.)
+> RHT-32 (ICML'26)
+> MR-GPTQ (Rot.+1.8h) FlatQuant (floor)
+> FlatQuant (ceil) 64.0%
+> RTN MXFP4 SmoothQuant RTN HiF4 (0-cal)
+> FQ MXFP4 (Pure 4-bit) FQ+Midmax (Pure 4-bit)
+> FQ-H MXFP4 (+2% BF16, ceil) AIME 62.7% · 2.58× FQ HiF4 (Pure 4-bit, 3-dom) FQ-Smooth HiF4 (sim., 0% BF16) AIME 66.9% · 92s
+> (a) Where Curvature Lives: All 252 Modules (Same Scale) (b) Rotation Backfire vs. Cross-Generation Native FP4
+
+Figure 4: Network-wide residual curvature and rotation overhead (Qwen3-8B). (a) Joint output-residual curvature per parameter across all 252 linear modules on a shared scale (MXFP4 ceil mean = 1 .0×). Three-level HiFloat4 cuts total curvature by 58% and lowers the peak from 11 .7×
+
+(L14.v_proj ) to 3.4×. (b) Prefix KL versus native 32K AIME accuracy: block rotation RHT-32 lowers KL yet hurts free generation, rotation-free FQ-H (+2% BF16, ceil) matches FlatQuant (ceil) with zero online overhead, and pure 4-bit HiFloat4 reaches 66.9%. Starting from the same collapsed INT3-Sym checkpoint, element-wise trajectory selection inside routed experts barely moves accuracy or truncation (Table 3). Restoring the resident dense core at whole-projection granularity recovers 56.25 pp over the routed control, lifting majority vote and closure rates together. Because the failure stems from scale distortion inside these resident modules, aligning block scales to trajectory curvature before packing recovers nearly the same accuracy with zero BF16 exceptions (Table 1). 
+
+5 When Does Mixed Precision Actually Help? 
+
+Section 4 removed activation error to isolate grid alignment. Under W4A4, dynamic activation quantization injects a second source of error at every projection output. We now ask how much accuracy a small BF16 budget buys after weight fitting, and why that payoff diverges sharply between single-level OCP MXFP4 and three-level HiFloat4. 
+
+5.1 MXFP4 vs. HiFloat4 Near 4.5 bpw 
+
+Near 4.5 bpw on Qwen3-8B, roughly 0.25 extra bpw can be spent two ways: subsidizing 4.25-bpw single-level MXFP4 with 2% BF16 weights (4.48 bpw), or upgrading to three-level hardware microscaling (4.50 bpw HiFloat4, 0% BF16). Figure 4 contrasts residual maps and free-generation accuracy, Table 4 sweeps the BF16 budget, Table 5 and Figure 5 check three-domain fidelity, and Appendix Table D.3 compares projection-ranking criteria at a fixed 4% budget. 8Table 4: Cross-format BF16 budget sweep on Qwen3-8B (native 32K AIME). MXFP4 uses MLX-native ceil; the last five rows use Ascend 960 HiFloat4. 
+
+Configuration BF16 bpw Prefix KL ↓ AIME Pass@1 (Vote@8) ↑ Mean Len (Trunc. %) BF16 Base 100% 16.00 0.0000 71.25 (80.0) 16,450 (11.3) MXFP4 FQ (ceil) 0% 4.25 0.0958 56.25 (66.7) 17,244 (6.9) 
+
+MXFP4 FQ-H (rec., ceil) 2% 4.48 0.0852 62.71 (71.7) 16,737 (6.0) 
+
+MXFP4 FQ-H (ceil) 4% 4.72 0.0745 62.50 (75.0) 17,023 (9.2) MXFP4 FQ-H (ceil) 6% 4.95 0.0699 62.92 (76.7) 17,273 (9.8) HiFloat4 RTN 0% 4.50 0.0583 66.04 (78.3) 17,724 (12.5) 
+
+HiFloat4 FQ-Smooth 0% 4.50 0.0441 66.88 (75.0) 16,066 (6.7) HiFloat4 FQ 0% 4.50 0.0372 65.00 ( 78.3 ) 16,517 (9.6) HiFloat4 FQ-H 2% 4.73 0.0328 64.79 (75.0) 16,612 (11.0) HiFloat4 FQ-H 4% 4.96 0.0296 62.29 (76.7) 17,247 (11.5) 
+
+Paired 95% CIs (AIME Pass@1): MXFP4 2% vs. 0% +6 .46 pp [1 .88 , 11 .26] (p = 0 .0121 ); HiFloat4 2% vs. 0% −0.21 pp 
+
+[−3.33 , 2.92] ; cross-format contrast +6 .67 pp [0 .63 , 12 .92] .
+
+Table 5: Cross-format three-domain fidelity on Qwen3-8B (32K AIME + 16K GPQA-Diamond and MMLU-512). High-entropy ∆H is mean entropy shift at fork steps ( H ≥ 2.0 nats; closer to 0 is better). 8-g Rep. denotes the fraction of responses containing any repeated 8-gram (reflecting question/option echo even at BF16). 
+
+Configuration BF16 / bpw High-Ent. ∆H AIME Pass@1 ↑ GPQA (Trunc. %) ↑ MMLU (8-g Rep. %) ↑
+
+BF16 Base 100% / 16.00 0.000 71.25 55.9 (6.8) 83.5 (45.3) MXFP4 RTN (floor) 0% / 4.25 −0.193 45.00 44.8 (12.6) 79.7 (56.8) MXFP4 FQ-H (2%, ceil, rec.) 2% / 4.48 —† 62.71 50.5 (4.8) 79.3 (49.7) MXFP4 FQ-H (4%, ceil) 4% / 4.72 −0.032 62.50 53.8 (5.9) 80.0 (47.2) HiFloat4 RTN 0% / 4.50 −0.140 66.04 51.3 (11.5) 81.4 (52.5) 
+
+HiFloat4 FQ-Smooth 0% / 4.50 −0.065 66.88 56.9 (4.0) 80.8 (48.2) 
+
+HiFloat4 FQ 0% / 4.50 −0.049 65.00 54.3 (6.7) 82.0 (47.8) 
+
+HiFloat4 FQ-H 2% / 4.73 −0.055 64.79 54.3 (7.6) 81.6 (47.6) 
+
+Paired tests: HiFloat4 RTN vs. BF16 adds +1 ,274 AIME tokens ( p = 0 .0014 ) and drops GPQA by −4.6 pp ( p = 0 .0062 ); FQ-Smooth vs. RTN lifts GPQA by +5 .7 pp ( p = 0 .0012 , trunc. −7.5 pp, p < 10 −4) and cuts MMLU repetition by 
+
+−4.3 pp ( p = 0 .0031 ); FQ vs. RTN cuts MMLU repetition by −4.7 pp ( p = 0 .0017 ). †Measured under the FP32 32-trace reference as −0.0396 (Appendix Table D.2). AIME 32K (Math) GPQA-Diamond (Science) MMLU-512 (Non-Math) 40 50 60 70 80 90  
+
+> Accuracy pass@1 (%)
+> BF16 71.3% BF16 55.9% BF16 83.5%
+> 45.0 44.8 66.0 51.3
+> 66.9%
+> FQ-Smooth 56.9% (>BF16) 80.8%
+
+(a) ~4.5 bpw Three-Domain Accuracy (Qwen3-8B)          
+
+> FQ-Smooth HiFloat4 (sim., 92s, 0% BF16) FlatQuant MXFP4 (ceil, rot.): 64.0% RTN MXFP4 (floor, 4.25, 0% BF16) FQ-H MXFP4 (ceil, 2% AIME / 4% GPQA, MMLU) RTN HiFloat4 (sim., 4.50, 0% BF16) FQ HiFloat4 (sim., 4.50, 0% BF16, 140s)
+> 79.7 62.7 53.8 80.0 81.4 65.0 54.3 82.0
+> 0.000 0.025 0.050 0.075 0.100 0.125 0.150 0.175 0.200
+> Prefix Forward KL Divergence (80 AIME prefixes) [← lower]
+> −0.20 −0.15 −0.10 −0.05 0.00
+> High-Entropy Fork Shift  ΔH (nats) [↑ closer to 0]
+> High-Fidelity Safe Zone (Low KL, Mild ΔH)
+> RTN MXFP4 (4.25, 0%) FlatQuant MXFP4 (floor, rot.)
+> FQ-H MXFP4 (ceil, 2% BF16)
+> RTN HiFloat4 (4.50, 0%)
+> FQ-Smooth HiF4 (92s, 0% BF16) FQ HiFloat4 (140s, 0% BF16)
+
+(b) Distortion & Fork-Collapse Recovery 
+
+Figure 5: Cross-format comparison near 4.5 bpw (Qwen3-8B). (a) Three-domain accuracy: pure 4-bit HiFloat4 (FQ and 92 s FQ-Smooth) matches or exceeds single-level MXFP4 and FlatQuant (ceil). (b) Prefix KL versus high-entropy fork shift ∆H (FlatQuant shown under floor). On single-level MXFP4, nearly all single-sample accuracy gain arrives in the first 2% of BF16 weights. Under ceil scaling, retaining 2% of linear weights lifts AIME Pass@1 by 6.5 pp ( p = 0 .0121 ; Table 4) and matches FlatQuant under both floor and matched ceil scaling ( −1.25 pp, p = 0 .674 ) with zero online rotations and stock native kernels. Under floor as well, 2% FQ-H captures the full Pass@1 gain of 4%. Expanding ceil to 4% or 6% plateaus Pass@1 near 63% while continuing to lift Vote@8, making 2% the clear sweet spot. At a fixed 4% budget (Appendix Table D.3), joint output-residual ranking also outperforms diagonal weight-error ranking under both activation rules. 9Table 6: Qwen3-8B single-level OCP MXFP4 comparison under floor, midmax, and matched ceil scaling (native 32K AIME). Online decode overhead is measured relative to native W4A4 on Apple M5 Pro (Metal); mean response length is 17,997 tokens for FlatQuant (floor) and 16,257 for FlatQuant (ceil). 
+
+Method bpw Online Decode Overhead Prefix KL ↓ Pass@1 ↑ Vote@8 ↑ Trunc. ↓
+
+BF16 Base 16.00 Baseline (64.1 ms/tok) 0.0000 71.25 80.0 11.3 
+
+Pure 4-bit (0% BF16, floor) 
+
+Round-to-nearest (RTN) 4.25 Native kernel (0 ms) 0.1712 45.00 55.0 10.8 QuaRot [Ashkboos et al., 2024] 4.25 Custom kernel (+0.94 ms) 0.3258 10.83 18.3 63.8 RHT-32 [Castro et al., 2025, Shao et al., 2026] 4.25 Custom kernel (+0.76 ms) 0.1419 43.12 58.3 34.0 SmoothQuant (SQ) [Xiao et al., 2023] 4.25 Native kernel (0 ms) 0.1366 53.33 63.3 6.5 SQ + unweighted 5-exp search 4.25 Native kernel (0 ms) 0.1225 57.29 68.3 8.3 
+
+FQ (ours, floor) 4.25 Native kernel (0 ms) 0.1048 56.88 71.7 9.6 MR-GPTQ (+1.8h offline) [Egiazarian et al., 2026] 4.25 Custom kernel (+0.76 ms) 0.0618 59.58 73.3 12.3 FlatQuant [Sun et al., 2025] 4.25 Custom kernel (+1.42 ms) 0.0654 62.29 70.0 13.5 
+
+Zero-repack activation-rule reuse (0% BF16, midmax) 
+
+FQ + Midmax [Frumkin et al., 2026] 4.25 Native kernel (0 ms) 0.0942 59.79 70.0 7.3 
+
+Rotation-free mixed precision (2%–4% BF16, floor) 
+
+FQ-H (2%, floor) 4.47 Native kernel 0.0992 59.58 73.3 12.5 SQ + activation mag. (ActMag) 4.72 Native kernel ( +0 .91 ms) 0.1301 52.71 63.3 11.3 
+
+FQ-H (4%, floor) 4.72 Native kernel ( +0 .91 ms) 0.0912 59.38 76.7 12.1 
+
+Matched MLX-native ceil scaling 
+
+FlatQuant (ceil) [Sun et al., 2025] 4.25 Custom kernel (+1.42 ms) 0.0544 63.96 73.3 6.7 
+
+FQ-H (2%, ceil, rec.) 4.48 Native kernel ( −0.34 ms) 0.0852 62.71 71.7 6.0 QuaRot RHT-32 RTN SQ+ActMag (4%) SmoothQuant FQ (Pure 4b) MR-GPTQ (1.8h) FQ-H (2%, floor) FlatQuant (floor) FlatQuant (ceil) FQ-H (2%, ceil)             
+
+> 010 20 30 40 50 60 70 80 90
+> Qwen3-8B AIME 32K Pass@1 (%)  Closure −23 pp (trunc 34%) Matched ceil
+> (a) Single-Level OCP MXFP4 vs. Baselines
+> BF16 Base (71.3%)
+> 10.8 43.1 45.0 52.7 53.3 56.9 59.6 59.6 62.3 64.0 62.7
+> 400 450 500 550 600 650
+> Est. Per-Problem Decode Time on Apple M5 Pro (s) [← faster]
+> 10 20 30 40 50 60 70 80
+> Qwen3-8B AIME 32K Pass@1 (%)
+> BF16 Base (71.3%, 1055 s)
+> SmoothQuant RTN MXFP4 MR-GPTQ (ICLR'26)
+> RHT-32 (ICML'26)
+> QuaRot (NeurIPS'24) FlatQuant (floor)
+> FlatQuant (ceil) 64.0%, 425 s
+> FQ + Midmax (0% BF16)
+> FQ-H 2% (ceil, Zero-Rot.) 62.7%, 408 s
+> (b) Native FP4 Accuracy–Latency Frontier
+
+Figure 6: Single-level OCP MXFP4 comparison and accuracy–latency frontier (Qwen3-8B). 
+
+(a) Native 32K AIME accuracy with 95% bootstrap CIs across floor and matched ceil rules. (b) Estimated per-problem decode time ( mean length × M5 Pro L=512 step latency) versus accuracy. On three-level HiFloat4, extra BF16 weights deliver zero benefit. Allocating 2% BF16 lowers Prefix KL slightly yet leaves AIME Pass@1 unchanged ( −0.2 pp, p = 1 .000 ) and brings no gain on GPQA or MMLU; the same 2% budget buys 6.7 pp more on MXFP4 than on HiFloat4 (Table 4). Raising the budget to 4% saturates outright (Pass@1 65 .0% → 62 .3% , Vote@8 78 .3% → 76 .7% ). As Figure 4(a) explains, three-level microscaling cuts total output-residual curvature by 58% and compresses the hotspot peak from 11 .7× to 3.4× (Appendix B), eliminating the bottlenecks that otherwise require BF16 rescue. Even on HiFloat4, pure 4-bit FQ remains essential for cross-domain fidelity. Uncalibrated HiFloat4 RTN masks substantial distortion if evaluated on AIME alone (Table 5, Figure 5(b)): it contracts high-entropy forks, lengthens AIME outputs, lowers GPQA accuracy, and raises MMLU repetition. The 92 s FQ-Smooth variant leads on AIME and GPQA, while the 140 s full FQ (exact two-level DP) delivers the lowest Prefix KL, least fork contraction, and best MMLU score, both at zero BF16 cost. 
+
+5.2 Baseline Comparison Under Fixed floor and Matched ceil Scaling 
+
+Table 6 and Figure 6 benchmark FisherQuant against online-rotation and Hessian-inversion baselines under both fixed OCP floor and matched MLX-native ceil activation scaling (plus zero-repack Midmax reuse). All baselines share the exact same 135 elementary math calibration prompts. 10 Table 7: Four-domain transfer on Qwen3-8B under W4A4 OCP MXFP4 (floor, 16K context). 
+
+Entries report Pass@1 (%) with mean token length in parentheses.                                                
+
+> OCP MXFP4 Config bpw / BF16 MATH-500 ( 500 ×2)GPQA ( 198 ×4)LiveCodeBench ( 200 ×2)MMLU ( 512 ×2)BF16 Base 16.00 / 100% 89.5 (4,994) 55.9 (8,598) 54.3 (11,396) 83.5 (2,008) RTN (floor) 4.25 / 0% 85.2 (5,418) 44.8 (9,111) 37.5 (12,885) 79.7 (2,159) SmoothQuant (floor) 4.25 / 0% 87.2 ( 4,830 )46.7 (8,296) 47.8 (12,121) 78.9 (1,931)
+> FQ (floor) 4.25 / 0% 88.6 (5,066) 48.5 (8,404) 46.0 (12,063) 80.3 (2,028)
+> FQ-H (4%, floor) 4.72 / 4% 87.6 (4,939) 49.6 (8,263) 47.5 ( 11,647 )80.4 (1,889 )
+> FQ-H (2%, ceil, rec.) 4.48 / 2% 89.1 (4,904) 50.5 (7,874 )48.0 (11,896) 79.3 (1,942)
+
+Table 8: Three-domain weight-only 3-bit transfer on Qwen3-8B (16K context). Entries report Pass@1 (%) with mean length in parentheses.                                
+
+> W3A16 3-Bit Config Format / Outlier MATH-500 GPQA LiveCodeBench
+> (500 ×2)(198 ×4)(200 ×2)
+> BF16 Base 16.00 bpw / 100% 89.5 (4,994) 55.9 (8,598) 54.3 (11,396) INT3-Sym 3.50 bpw / 0% 51.6 (12,342) 20.8 (11,237) 2.8 (16,112) INT3 + 1% outlier (SqueezeLLM-style) 3.82 bpw / 1% 85.1 (5,977) 48.2 (8,836) 44.0 (12,695)
+> FQ Affine INT3 4.00 bpw / 0% 87.5 (5,228) 51.0 (8,658) 46.8 (12,011)
+
+Table 6 and Figure 6 cleanly separate three regimes. Fixed online rotations degrade free generation: QuaRot collapses outright, and while RHT-32 lowers Prefix KL relative to RTN, it triples truncation and cuts closure by 23.1 pp at 32K. Learned transforms (FlatQuant) and rotated-space Cholesky inversion (MR-GPTQ) compress average Prefix KL effectively, but require custom online kernels (+1 .42 ms/tok decode overhead for FlatQuant) or 1.8 hours of offline solving. Pure 4-bit FQ improves fidelity over SQ with unweighted 5-exp search on Prefix KL ( −14 .4% ), Vote@8 ( +3 .4 pp), and high-entropy fork preservation ( −0.012 vs. −0.120 nats; Appendix Ta-ble D.2), with single-sample Pass@1 differing by only 0.4 pp within sampling noise. Switching only the runtime activation rule to AMD midmax (leaving packed weights completely untouched) lifts FQ to 59.79% on stock kernels, matching 1.8-hour MR-GPTQ. Adding trajectory-guided BF16 protection captures its main gain at 2% under both activation rules. Under floor, 4% FQ-H outperforms activation-magnitude selection (ActMag) at identical 4.72 bpw by 6.7 pp in Pass@1 (59.38% vs. 52.71%) and 13.4 pp in Vote@8 (76.7% vs. 63.3%), while 2% FQ-H matches 4% FQ-H (59.58% vs. 59.38%). Switching to MLX-native ceil lifts both FlatQuant and FQ-H; rotation-free 2% FQ-H matches FlatQuant in AIME accuracy (62.7% vs. 64.0%, p = 0 .674 ) with lower truncation (6.0% vs. 6.7%), native-kernel speedup ( −0.34 ms/tok vs. uniform W4A4; Table 9), and no online transforms, placing it squarely on the accuracy–latency Pareto frontier (Figure 6(b)). 
+
+6 Generalization, Reasoning Behavior, and Efficiency 
+
+6.1 Cross-Domain and Cross-Family Transfer 
+
+Curvature estimated from just 135 elementary math prompts transfers without target-domain tuning to math, science, coding, and general knowledge (Tables 7–8), and across model families to DeepSeek-R1-Distill-Llama-8B (Appendix Table C.1). Under Qwen3-8B W4A4 (floor), pure 4-bit FQ beats RTN on all four benchmarks; 4% FQ-H achieves the best GPQA (49.6%) and MMLU (80.4%) scores with shorter outputs and matches SmoothQuant on LiveCodeBench (47.5% vs. 47.8%). The recommended 2% ceil layout (4.48 bpw) leads on MATH-500 (89.1%), LiveCodeBench (48.0%), and floor/2%-ceil GPQA (50.5%, 4.8% truncation), while 4% ceil lifts GPQA to 53.8% and lowers MMLU repetition to 47.2% (Table 5). On weight-only 3-bit transfer (Table 8), FQ Affine INT3 with zero sparse outliers outperforms the 1% outlier baseline by 2.4–2.8 pp across all three reasoning tasks. The framework transfers cleanly to DeepSeek-R1-Distill-Llama-8B (Appendix Table C.1): MXFP4 FQ-H lifts AIME by 13.8 pp over RTN and brings truncation back to the BF16 baseline, while Affine INT3 FQ beats INT3-Sym by 17.5 pp. Figure 7 (Appendix Tables D.2 and C.2) isolates each component. In Figure 7(a), FQ-H cuts non-math short-chain KL by 30% and AIME high-entropy fork KL by 37% relative to equal-bpw ActMag. In Figure 7(b), zero-target-domain parallel FQ (4.00 bpw) 11 0.125 0.150 0.175 0.200 0.225 0.250 0.275 0.300     
+
+> Non-Math Short-Chain Forward KL (MMLU-512) [← better]
+> 0.4 0.5 0.6 0.7 0.8
+> High-Entropy Fork Forward KL (AIME) [↓ better]  RTN (floor)
+> RHT-32 (Block Rot.)
+> SmoothQuant
+> SQ + ActMag (4%)
+> FQ (Pure 4-bit, floor)
+> FQ-H (4%, floor) FQ-H (2%, ceil) FQ-H (4%, ceil) Best Dual-Axis
+> Same 4.72 bpw (floor): FQ-H vs. ActMag MMLU −30%, Fork −37%
+> (a) Dual-Axis W4A4 Curvature Fidelity (Table D.2)
+> INT3-Sym RTN-Asym MSE-Asym (Unweighted) FQ INT3-Int FQ INT3-FP16 (MATH cal.) AWQ (AIME) GPTQ (37m Inv., AIME)
+> 010 20 30 40 50 60 70 80
+> Qwen3-8B AIME 32K Pass@1 (%)
+> 7.7 20.2 34.2 52.7 62.3 62.5 69.2
+> +28.1 pp vs. same-grid MSE
+> (b) 3-Bit Weight-Only Ablation (Parallel FQ vs. 37m GPTQ)
+> BF16 Base (71.3%)
+
+Figure 7: Qwen3-8B dual-axis fidelity ablation and 3-bit baseline comparison. (a) Non-math short-chain MMLU KL versus long-chain AIME high-entropy fork KL (Appendix Table D.2): at identical 4.72 bpw (floor), FQ-H cuts both axes by 30% and 37% over ActMag. (b) Weight-only 3-bit ablation contrasting zero-target-domain/uncalibrated methods (left) against AIME-calibrated baselines (AWQ, sequential GPTQ; right). matches AIME-calibrated AWQ (3.59 bpw). Sequential GPTQ reaches higher accuracy on dense 8B, but cannot directly handle dynamic activations (W4A4) or scale efficiently to 30,000+ MoE expert matrices. 
+
+6.2 How Quantization Alters Reasoning Behavior 
+
+Three behavioral mechanisms explain how low-bit quantization disrupts reasoning (Figure 8). 
+
+Recognizing vs. reaching a stopping point (Figure 8(a), Appendix Table D.1). To test whether quantized models still recognize when thinking should end, we feed 100 clean BF16 prefixes ending one step before </think> and record the next-token probability of </think> . Protecting shallow layers L0–11 while quantizing L12–35 preserves a probe probability of 1.000 (identical to quantizing only L24–35 ), yet collapses free-generation closure to 42.5% (20.8% AIME, versus 88.8% closure and 70.0% AIME for L24–35 ). Conversely, quantizing only L0–11 dips the local probe to 0.895 while keeping free-generation closure steady at 90.4% (63.8% AIME). Clean prefixes bypass accumulated rollout drift, so static probes cannot substitute for full-length generation. 
+
+Opposite pre- and post-answer overhead across families (Figure 8(c), Appendix Table C.3). 
+
+Measuring token changes before and after first hitting the reference answer on problems solved by both BF16 and quantized models reveals opposite failure modes: MXFP4 RTN lengthens Qwen3-8B before the answer ( +30 .2% ) and shortens it after ( −16 .4% ), whereas on Llama-8B it shortens pre-answer reasoning ( −26 .0% ) and more than doubles post-answer rambling ( +137 .7% ). On Qwen3.5-35B-A3B, INT3-Sym wastes over 8,000 extra tokens post-answer ( +101 .8% ), which pure 3-bit FQ compresses down to +0 .9% .
+
+Mirror-noise collapse and bimodal entropy distortion (Figure 8(a–b)). Binned by token entropy (Figure 8(b)), uncalibrated quantization hesitates where BF16 is certain ( ∆H > 0) yet narrows exploration at high-entropy reasoning forks ( H ≥ 2.0 nats, ∆H = −0.193 nats under MXFP4 RTN); pure 4-bit FQ removes nearly 90% of this fork collapse ( −0.025 nats). Injecting sign-flipped zero-mean Gaussian noise matched in magnitude to INT3-Sym error ( +ε and −ε) collapses both Qwen3-8B copies to 0.0% at the 32K cap (Figure 8(a)), confirming that second-order variance along sensitive coordinates (rather than rounding-bias sign) drives collapse. Across both dense and MoE architectures, trajectory curvature concentrates in attention and the resident dense core (Figures 4(a) and 2(a)), explaining why short elementary math calibration transfers across domains. 12 BF16 Base Quant L24–35 Quant L0–11 Quant L12–35 Quant L0–23 Mirror +ε (0-bias) Mirror -ε (0-bias) 
+
+020 40 60 80  
+
+> AIME24+25 32K Pass@1 (%)
+> 71.3% (P=1.00) 70.0% (P=1.00) 63.8% (P=0.895) 20.8% (P=1.00) 15.4% (P=0.900) 0.0% (32.1K) 0.0% (31.8K)
+> P = probe P(</think>) 32.1K/31.8K = mean len (32K cap)
+
+(a) Mirror Noise & Layerwise Intervention 
+
+> Low (≤0.2) Mid (0.2–1) High (1–2) Fork (≥2.0 nats)
+
+−0.2 −0.1 0.0 0.1 0.2 0.3 
+
+> Entropy Shift  ΔH (nats)
+> High-entropy fork collapse (−0.193)
+
+(b) Bimodal Entropy Shift (AIME Prefixes)     
+
+> INT3-Sym W4A4 RTN FQ (3-bit) FQ (MXFP4 floor)
+> Qwen3-8B MXFP4 RTN Llama-8B MXFP4 RTN 35B-A3B INT3-Sym 35B-A3B INT3 MSE 35B-A3B INT3 FQ
+
+−25 025 50 75 100 125 150 
+
+> Token Length Change vs. BF16 (%)
+> +30.2%
+> -16.4%
+> -26.0%
+> +137.7%
+> +63.7%
+> +101.8%
+> +33.8%
+> +48.9%
+> +21.5%
+> +0.9%
+
+(c) Pre- vs. Post-Answer Overhead (Table C.3) 
+
+> Pre-Answer Δ Post-Answer (<0%) Post-Answer (+48.9% MSE) Post-Answer (>80% rambling) Post-Answer (+0.9% FQ)
+
+Figure 8: Behavioral diagnostics and pre-/post-answer overhead. (a) Mirror-noise control ( +ε
+
+and −ε both hit 0% at 32K) and layerwise INT3-Sym interventions ( P: </think> probability on 100 clean prefixes). (b) Four-bin entropy shift on AIME prefixes showing fork collapse ( −0.193 nats) and recovery under FQ ( −0.025 nats). (c) Pre- vs. post-answer length shifts (Table C.3): Llama-8B and 35B-A3B INT3-Sym more than double post-answer rambling, whereas FQ reduces it to +0 .9% .Table 9: End-to-end throughput and peak unified memory of full 36-layer Qwen3-8B on Apple M5 Pro native MXFP4 (MLX 0.32.5, stock kernels). Batch-8 reports aggregate throughput. 
+
+Batch In / Out Precision Layout Prefill (tok/s) ↑ Decode (tok/s) ↑ Peak Mem (GB) ↓ PF / Dec vs. Uniform 1 512 / 128 BF16 Base 1,398 15.60 (1.00 ×) 16.85 Reference 1 512 / 128 Uniform W4A4 (0%) 1,214 40.44 (2.59 ×) 6.99 Baseline 1 512 / 128 W4A4 + 2% (FQ-H) 1,358 41.01 (2.63 ×) 7.20 +11.8% / +1.4% 
+
+1 16,384 / 64 BF16 Base 1,085 13.14 (1.00 ×) 25.39 Reference 1 16,384 / 64 Uniform W4A4 (0%) 956 28.01 (2.13 ×) 15.45 Baseline 1 16,384 / 64 W4A4 + 2% (FQ-H) 1,039 29.22 (2.22 ×) 15.66 +8.6% / +4.3% 
+
+8 1,024 / 128 BF16 Base 1,321 110.7 (1.00 ×) 20.97 Reference 8 1,024 / 128 Uniform W4A4 (0%) 1,239 222.7 (2.01 ×) 10.90 Baseline 8 1,024 / 128 W4A4 + 2% (FQ-H) 1,337 229.0 (2.07 ×) 11.10 +7.9% / +2.9% 6.18 GB 0% BF16 40.4 t/s · PF 1214 6.38 GB 2% BF16 41.0 t/s · PF 1358 6.59 GB 4% BF16 39.0 t/s · PF 1316 6.79 GB 6% BF16 39.7 t/s · PF 1385 
+
+Apple M5 Pro Resident Memory (GB) 
+
+55 60 65 70 75 80 
+
+> Qwen3-8B AIME 32K Accuracy (%)
+
+56.3% 
+
+> 66.7%
+
+62.7% 
+
+> 71.7%
+
+62.5% 
+
+> 75.0%
+
+62.9% 
+
+> 76.7%
+> Recommended 2% Point (30 attn.: 29 k/v, 1 q): +6.5 pp (p=0.012), only +0.20 GB Faster than Uniform W4A4 (+11.8% PF)
+
+(a) Nested BF16 Budget Step Curve (M5 Pro) 
+
+> FQ-H (ceil) Pass@1 FQ-H (ceil) Vote@8 FlatQuant (ceil) Pass@1 (64.0%) FlatQuant (ceil) Vote@8 (73.3%)
+
+Short Context (L=512, B=1) Long Context (L=16K, B=1) 8-Way Batch (L=1K, B=8) 
+
+0.0 0.5 1.0 1.5 2.0 2.5 3.0 3.5 4.0  
+
+> End-to-End Decode Speedup vs. BF16 (×)
+> 2.59×
+
+2.63×  
+
+> Dec +1.4% PF +11.8%
+> 2.13×
+
+2.22×  
+
+> Dec +4.3% PF +8.6%
+> 2.01×
+
+2.07× 
+
+> Dec +2.9% PF +7.9%
+> Peak Memory Saved (FQ-H 2% vs. BF16): • Short 512: 16.9 → 7.2 GB (−57%) • Long 16K: 25.4 → 15.7 GB (−9.7 GB) • 8-Way Batch: 21.0 → 11.1 GB (−9.9 GB)
+
+(b) FQ-H 2% Beats Uniform W4A4 Across All Scenarios 
+
+> BF16 Base (1.00×) Uniform W4A4 (0% BF16) FQ-H 2% (30 attn.: 29 k/v, 1 q, Recommended)
+
+Figure 9: End-to-end FP4 deployment on Apple M5 Pro (stock MLX kernels). (a) Nested BF16 ladder (0/2/4/6%, ceil) against matched FlatQuant (ceil) baselines (Pass@1 64.0%, Vote@8 73.3%): 2% (+0.20 GB, 30 attention projections) peaks decode throughput at 41.0 tok/s. (b) Decode speedup over BF16 and prefill/decode gains over uniform W4A4. 
+
+6.3 Inference Efficiency 
+
+We benchmark unmodified 36-layer Qwen3-8B on Apple M5 Pro (51.5 GB unified memory, MLX 0.32.5) using stock Metal mx.qqmm kernels (Table 9, Figure 9). The 2% FQ-H layout keeps 30 attention projections in BF16 (nearly all slim GQA k/v_proj matrices; full list in Appendix B), adding only 0.20 GB of resident memory over uniform W4A4. We quantize the model directly in MLX under this exact 2% mask to measure end-to-end throughput. 13 Across all three workloads in Table 9, the 2% mixed layout outperforms uniform W4A4 in both accuracy and speed: prefill improves by 7.9%–11.8% and decode by 1.4%–4.3%, reaching 2.63 ×
+
+BF16 decode speed while cutting peak memory by nearly 10 GB at 16K context and 8-way batching. Generating 1,024 tokens from a 170-token AIME prompt drops latency from 61.69 s (BF16) to 23.95 s (2.58 ×), slightly faster than uniform W4A4 (24.00 s). Figure 9(a) explains why 2% balances accuracy and speed: the top 2% selects 30 attention projections (29 slim GQA k/v_proj matrices, each one-twelfth the size of an MLP matrix, plus one q_proj ), so skipping their online quantization and packing kernels saves more launch overhead than the extra BF16 weight reads cost. Expanding to 4% or 6% pulls wide MLP and o_proj matrices into BF16, raising weight traffic and slowing decode below uniform W4A4 (39.0–39.7 vs. 40.4 tok/s). 
+
+7 Related Work 
+
+Importance weighting. Post-training quantization commonly scores weight error via input-activation Hessians (GPTQ [Frantar et al., 2023], building on second-order sensitivity pruning [Hassibi and Stork, 1993]), channel activation and outlier statistics ( LLM.int8() , SmoothQuant, AWQ [Dettmers et al., 2022, Lin et al., 2024, Xiao et al., 2023]), or uncentered gradients paired with sparse outlier storage (SqueezeLLM [Kim et al., 2024]). Building on prompt-centered sequence policy geome-try [Lin et al., 2026a], FisherQuant applies trajectory Fisher variance directly to discrete shared-scale selection and joint output-residual scoring. Unlike targeted weight-editing methods that fine-tune BF16 weights to shorten chains (StratEdit [Lin et al., 2026b]), FisherQuant minimizes unbiased second-order trajectory divergence under low-bit hardware constraints. 
+
+Activation transforms and rotation-free FP4. Online rotations, Hadamard incoherence, and learned transforms (QuIP#, QuaRot, SpinQuant, FlatQuant, Quartet, RHT-32, MR-GPTQ [Ashkboos et al., 2024, Castro et al., 2025, Egiazarian et al., 2026, Liu et al., 2025b, Shao et al., 2026, Sun et al., 2025, Tseng et al., 2024]) flatten activation outliers using custom online kernels or sequential inversions, while rotation-free work explores microscaling scales, residual decompositions, and exponent rounding thresholds (FOCUS, QuantForge, Midmax [Frumkin et al., 2026, Shang et al., 2026, Yan et al., 2026]). Our experiments separate uncompensated fixed rotations (which harm long-chain closure) from compensated or learned transforms, and show that rotation-free trajectory alignment composes directly with Midmax and stock FP4 kernels. 
+
+Quantized reasoning and HiFloat4. Recent studies diagnose accuracy drops, repetition loops, and overthinking [Chen et al., 2024] in quantized reasoning models [Bao et al., 2026, Liu et al., 2025a, Lotfi et al., 2026, Weng et al., 2026], proposing attention compensation (AYOT [Wang et al., 2026]) or self-generated trajectory fine-tuning (Right On Q [Zheng et al., 2026]). In parallel, three-level HiFloat4 has been explored for format design, calibration, pre-training, and RL post-training [Huang et al., 2026, Luo et al., 2026, Mak et al., 2026, Taghian et al., 2026]. Local trajectory curvature accounts for both findings: single-level MXFP4 benefits from 2% BF16 retention due to coarser scaling, whereas three-level HiFloat4 avoids mixed precision through finer nested scaling. 
+
+8 Conclusion and Limitations 
+
+Conclusion. Under low-bit quantization, reasoning collapse is governed by weights that shift relative solution probabilities at decision forks rather than those with the largest numerical error. Without online rotations, aligning block scales to trajectory sensitivity before packing and allocating 2% BF16 only where hardware scaling leaves concentrated residuals recovers 3-bit reasoning with zero BF16 weights, eliminates mixed precision on three-level HiFloat4, and simultaneously improves accuracy and native speed on single-level MXFP4. 
+
+Limitations. This study covers linear weights and dynamic activations; low-bit attention (HiFA4 [Dong et al., 2026]) and KV-cache compression are orthogonal. HiFloat4 results come from fake quantization, and Qwen3.5-35B-A3B is evaluated on 3-bit weight-only quantization while native W4A4 MoE kernels remain pending. Diagonal block decoupling enables parallel MoE packing and direct W4A4 support at the cost of a small gap to sequential GPTQ on dense 8B weight-only quantization (Appendix Table C.2). Extending FisherQuant to native W4A4 MoE execution and online RL rollout engines [Mak et al., 2026] is left for future work. 14 References 
+
+Shun-ichi Amari. Natural gradient works efficiently in learning. Neural Computation , 10(2):251–276, 1998. Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L. Croci, Bo Li, Pashmina Cameron, Martin Jaggi, Dan Alistarh, Torsten Hoefler, and James Hensman. QuaRot: Outlier-free 4-bit inference in rotated LLMs. In Advances in Neural Information Processing Systems (NeurIPS) , 2024. Chengzhu Bao, Xianglong Yan, Tianao Zhang, Jiaqi Chen, Shaoqiu Zhang, and Yulun Zhang. RATIO: Reasoning analysis and token-level inference optimization for quantized reasoning models. arXiv preprint arXiv:2609.39801 , 2026. Roberto L. Castro, Andrei Panferov, Soroush Tabesh, Oliver Sieberling, Jiale Chen, Mahdi Nikdan, Saleh Ashkboos, and Dan Alistarh. Quartet: Native FP4 training can be optimal for large language models. In Advances in Neural Information Processing Systems (NeurIPS) , 2025. Xingyu Chen et al. Do NOT think that much for 2+3=? On the overthinking of o1-like LLMs. arXiv preprint arXiv:2412.21187 ,2024. DeepSeek-AI. DeepSeek-R1: Incentivizing reasoning capability in LLMs via reinforcement learning. arXiv preprint arXiv:2501.12948 , 2025. Tim Dettmers, Mike Lewis, Younes Belkada, and Luke Zettlemoyer. LLM.int8(): 8-bit matrix multiplication for transformers at scale. In Advances in Neural Information Processing Systems (NeurIPS) , 2022. H. Dong, Y. Li, J. Gao, C. Li, Z. Zhang, Y. Sun, Z. Chen, and Z. Zou. HiFA4: Training-free 4-bit FlashAttention on Ascend HIF4 NPUs for LLM inference. arXiv preprint arXiv:2607.04302 , 2026. Vage Egiazarian, Roberto L. Castro, Denis Kuznedelev, Andrei Panferov, Eldar Kurti´ c, Shubhra Pandit, Alexandre Marques, Mark Kurtz, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. Bridging the gap between promise and performance for microscaling FP4 quantization. In International Conference on Learning Representations (ICLR) , 2026. Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. GPTQ: Accurate post-training quantization for generative pre-trained transformers. In International Conference on Learning Representations (ICLR) , 2023. Natalia Frumkin, Alireza Khodamoradi, Kristof Denolf, Eric Dellinger, and Stuart Biles. MXFP4 for LLM inference: Complementary post-training quantization techniques and their interactions. arXiv preprint arXiv:2611.32873 , 2026. Aaron Grattafiori, Abhimanyu Dubey, Abhinav Jauhri, et al. The Llama 3 herd of models. arXiv preprint arXiv:2407.21783 ,2024. Babak Hassibi and David G. Stork. Second order derivatives for network pruning: Optimal brain surgeon. In Advances in Neural Information Processing Systems (NeurIPS) , 1993. Dan Hendrycks, Collin Burns, Steven Basart, Andy Zou, Mantas Mazeika, Dawn Song, and Jacob Steinhardt. Measuring massive multitask language understanding. In International Conference on Learning Representations (ICLR) , 2021a. Dan Hendrycks, Collin Burns, Saurav Kadavath, Akul Arora, Steven Basart, Eric Tang, Dawn Song, and Jacob Steinhardt. Measuring mathematical problem solving with the MATH dataset. In NeurIPS Datasets and Benchmarks , 2021b. J. Huang, Y. Cheng, Z. Yu, L. Zhao, S. Li, G. Yao, X. Wang, Y. Luo, H. Liang, T. Li, B. Liu, H. Liu, M. B. Mi, and H. Liao. Calibration of large model quantization based on HiFloat4 format. arXiv preprint arXiv:2610.41112 , 2026. Naman Jain, King Han, Alex Gu, Wen-Ding Li, Fanjia Yan, Tianjun Zhang, Sida Wang, Armando Solar-Lezama, Koushik Sen, and Ion Stoica. LiveCodeBench: Holistic and contamination free evaluation of large language models for code. In 
+
+International Conference on Learning Representations (ICLR) , 2025. Sehoon Kim, Coleman Hooper, Amir Gholami, Zhen Dong, Xiuyu Li, Sheng Shen, Michael W. Mahoney, and Kurt Keutzer. SqueezeLLM: Dense-and-sparse quantization. In International Conference on Machine Learning (ICML) , 2024. Kimi Team. Kimi k1.5: Scaling reinforcement learning with LLMs. arXiv preprint arXiv:2501.12599 , 2025. Frederik Kunstner, Lukas Balles, and Philipp Hennig. Limitations of the empirical Fisher approximation for natural gradient descent. In Advances in Neural Information Processing Systems (NeurIPS) , 2019. Hunter Lightman, Vineet Kosaraju, Yuri Burda, Harrison Edwards, Bowen Baker, Teddy Lee, Jan Leike, John Schulman, Ilya Sutskever, and Karl Cobbe. Let’s verify step by step. In International Conference on Learning Representations (ICLR) ,2024. Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen Wang, Guangxuan Xiao, Xingyu Dang, Chuang Gan, and Song Han. AWQ: Activation-aware weight quantization for LLM compression and acceleration. In Proceedings of Machine Learning and Systems (MLSys) , 2024. Qihong Lin, Wenyi Fang, and Huabing Yan. Steepest paths first: The initial Fisher geometry of reasoning RL. arXiv preprint arXiv:2611.39758 , 2026a. Qihong Lin, Xinyu Xie, and Huabing Yan. StratEdit: Curbing overthinking across 8B–550B LLMs via <0.3% static weight edits without RL. arXiv preprint arXiv:2612.04220 , 2026b. Ruikang Liu, Yuxuan Sun, Manyi Zhang, Haoli Bai, Xianzhi Yu, Tiezheng Yu, Chun Yuan, and Lu Hou. Quantization hurts reasoning? an empirical study on quantized reasoning models. In Conference on Language Modeling (COLM) , 2025a. Zechun Liu, Changsheng Zhao, Igor Fedorov, Bilge Soran, Dhruv Choudhary, Raghuraman Krishnamoorthi, Vikas Chandra, Yuandong Tian, and Tijmen Blankevoort. SpinQuant: LLM quantization with learned rotations. In International Conference on Learning Representations (ICLR) , 2025b. Sanae Lotfi, Polina Kirichenko, Steven Li, and Zechun Liu. Quantized reasoning models think they need to think longer, but they do not. arXiv preprint arXiv:2606.00206 , 2026. Y. Luo, J. Huang, Y. Cheng, Z. Yu, K. Zhang, K. Hong, X. Ma, X. Wang, A. Tong, G. Hu, Y. Xu, M. Taghian, P. Wu, G. Li, Y. Peng, T. Hu, M. Chen, M. B. Mi, H. Liu, X. Zhou, J. Wang, Q. Lin, and H. Liao. HiFloat4 format for language model 
+
+15 inference. arXiv preprint arXiv:2602.11287 , 2026. H. Y. Mak, S. Golestan, H. Le, M. Taghian Jazi, Y. Peng, Y. Wang, Y. Wang, J. Wang, T. Hu, F. He, G. Hu, T. Rahman, and A. Durai Raju. HiFloat4 format for end-to-end reinforcement learning post-training of large language models. arXiv preprint arXiv:2607.26515 , 2026. Paulius Micikevicius, Dusan Stosic, Neil Burgess, Marius Cornea, Pradeep Dubey, Richard Grisenthwaite, Sangwon Ha, Alexander Heinecke, Patrick Judd, John Kamalu, et al. FP8 formats for deep learning. arXiv preprint arXiv:2209.05433 ,2022. Qwen Team. Qwen3.5: Towards native multimodal agents. https://huggingface.co/Qwen/Qwen3.5-35B-A3B , 2026. David Rein, Betty Li Hou, Asa Cooper Stickland, Jackson Petty, Richard Yuanzhe Pang, Julien Dirani, Julian Michael, and Samuel R. Bowman. GPQA: A graduate-level google-proof Q&A benchmark. In Conference on Language Modeling (COLM) , 2024. Bita Darvish Rouhani, Ritchie Zhao, Ankit More, Mathew Hall, Alireza Khodamoradi, Summer Deng, Dhruv Choudhary, Marius Cornea, Eric Dellinger, Kristof Denolf, et al. Microscaling data formats for deep learning. arXiv preprint arXiv:2310.10537 , 2023. Qiulin Shang, Zhoutong Wu, Jie Hu, and Kun Yuan. QuantForge: Discovering residual decompositions for MXFP4 post-training quantization. arXiv preprint arXiv:2609.34680 , 2026. Yuantian Shao, Peisong Wang, Yuanteng Chen, Chang Xu, Zhihui Wei, and Jian Cheng. Block rotation is all you need for MXFP4 quantization. In International Conference on Machine Learning (ICML) , 2026. Yuxuan Sun, Ruikang Liu, Haoli Bai, Han Bao, Kang Zhao, Yuening Li, Jiaxin Hu, Xianzhi Yu, Lu Hou, Chun Yuan, Xin Jiang, Wulong Liu, and Jun Yao. FlatQuant: Flatness matters for LLM quantization. In International Conference on Machine Learning (ICML) , 2025. M. Taghian, Y. Peng, X. Huang, Y. Wang, Y. Wang, W. Guo, Y. Luo, T. Hu, J. Wang, X. Wang, H. Liu, Y. Cheng, Z. Yu, H. Li, M. Rahimifar, L. Yan, X. Wang, Z. Ma, L. Liu, H. Yu, A. Durai Raju, H. Le, H. Y. Mak, T. Rahman, and S. Golestan. HiFloat4 format for language model pre-training on Ascend NPUs. arXiv preprint arXiv:2604.08826 , 2026. Albert Tseng, Jerry Chee, Qingyao Sun, Volodymyr Kuleshov, and Christopher De Sa. QuIP#: Even better LLM quantization with Hadamard incoherence and lattice codebooks. In International Conference on Machine Learning (ICML) , 2024. Shi-Geng Wang, Chao Li, Yangyuxuan Kang, Jia-Wei Fan, and An-Bang Yao. Attend to your own thoughts: Breaking the barrier for post-training quantization of reasoning LLMs through the lens of 1.58-bit quantization. arXiv preprint arXiv:2608.01078 , 2026. Yuchuan Weng, Xin Chen, and Chi Liu. Lost in rounding: BF16 recurrent state makes hybrid reasoning models think longer. 
+
+arXiv preprint arXiv:2611.12127 , 2026. Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu, Julien Demouth, and Song Han. SmoothQuant: Accurate and efficient post-training quantization for large language models. In International Conference on Machine Learning (ICML) , 2023. Xianglong Yan, Hong Liu, Chengzhu Bao, Tianao Zhang, Guanghua Yu, Jianchen Zhu, and Yulun Zhang. FOCUS: FP4 optimization via coupled-relaxation and dual-granularity scaling. arXiv preprint arXiv:2608.01847 , 2026. An Yang et al. Qwen3 technical report. arXiv preprint arXiv:2505.09388 , 2025a. Songlin Yang, Jan Kautz, and Ali Hatamizadeh. Gated delta networks: Improving Mamba2 with delta rule. In International Conference on Learning Representations (ICLR) , 2025b. Boyuan Zheng, Jing Xiong, Chenwei Wu, Hui Shen, Zesen Zhao, Hei Ting Una Chan, Xueshen Liu, Zhen Zhang, Liyue Shen, Zechun Liu, and Z. Morley Mao. Right On Q: Recovering reasoning under quantization via self-generated trajectories. 
+
+arXiv preprint arXiv:2610.29378 , 2026. 
+
+16 A Theoretical Derivations 
+
+A.1 Proof of Proposition 1 and Exactness of Joint Projection Scoring Sequence-level expansion. Assume a finite vocabulary and context cap Lmax < ∞, a finite prompt distribution, common positive support, and locally Lipschitz log-probability Hessians prior to truncation. Differentiating ∑︁ y pθ (y | x) = 1 twice for fixed prompt x gives: 
+
+E[g | x] = 0 , −E[︁ ∇2 
+
+> θ
+
+log pθ (y | x) | x]︁ = E[gg ⊤ | x] = Cov y|x(g). (A.1) Because trajectories are sampled from the autoregressive policy pθ (· | x) rather than ground-truth la-bels, Cov y|x(g) in Eq. (A.1) equals the exact sequence Fisher matrix rather than the mismatched label-based empirical Fisher [Kunstner et al., 2019]. Expanding log pθ (y | x)−log pθ+d(y | x) to second or-der around θ and taking expectations yields Equation (3). For any bounded functional ϕ(x, y ) ∈ [0 , 1] ,combining total variation distance, Pinsker’s inequality TV( P, Q ) ≤√︂ 12 DKL (P ∥Q), and Jensen’s inequality gives Equation (4). 
+
+Single-projection causal interpolation. Under dynamic activation quantization, the output residual 
+
+∆Yl,t (x, y <t ) = QA(˜︁ Xl,t )QW (˜︂ Wl)⊤ −˜︁ Xl,t ˜︂ W ⊤ 
+
+> l
+
+depends only on the causal prefix (x, y <t ). Define the one-parameter causal family p(l) 
+
+> ϵ
+
+(y | x) that replaces only layer l’s step-t output by ˜︁ Yl,t + ϵ∆Yl,t 
+
+while keeping all other modules at smoothed BF16. Because ˜︁ Xl,t depends only on layers 1, . . . , l − 1
+
+and the fixed prefix (x, y <t ), ∆Yl,t is independent of ϵ; hence ∑︁ y p(l) 
+
+> ϵ
+
+(y | x) ≡ 1 defines a valid autoregressive distribution for every ϵ ∈ R, reducing to single-projection W4A4 at ϵ = 1 . At ϵ = 0 ,
+
+∂ϵ log p(l) 
+
+> ϵ
+
+(y | x)|ϵ=0 = zqm,l (Eq. 8). Differentiating ∑︁ y p(l) 
+
+> ϵ
+
+(y | x) ≡ 1 twice at ϵ = 0 yields: 
+
+∂2
+
+∂ϵ 2 Ex DKL (︂ pθ (· | x) ∥ p(l) 
+
+> ϵ
+
+(· | x))︂⃓⃓⃓⃓ ϵ=0 
+
+= Ex Var y∼pθ (·| x)(zl). (A.2) Thus the prompt-centered empirical variance El in Eq. (9) estimates the local trajectory Fisher curvature (Eq. (A.2)) along ∆Yl while preserving cross-coordinate interactions inside projection l
+
+(differing from the unbiased estimator by the constant factor (M − 1) /M under equal M , leaving rankings invariant). 
+
+A.2 Covariant Curvature Rescaling (Section 3.1) 
+
+Under Y = XW ⊤ = ( XS −1)( W S )⊤ =˜︁ X˜︂ W ⊤ (S = diag( s), sj > 0), we have W =˜︂ W S −1. By the chain rule, ∂ℓ/∂ ˜︂ Wij = s−1 
+
+> j
+
+∂ℓ/∂W ij , scaling every prompt-centered score column-wise by s−1 
+
+> j
+
+.Averaging squares gives ˜︁ Fij = Fij /s 2 
+
+> j
+
+, so the diagonal proxy rescales identically as ˜︁ Iij = Iij /s 2
+
+> j
+
+(while activation-side curvature scales by s2 
+
+> j
+
+). 
+
+B Implementation Details and Format Specifications 
+
+Calibration sets, spectral weights, and eigensolver. 
+
+• Qwen3-8B and DeepSeek-R1-Distill-Llama-8B: 135 MATH Level 1–2 prompts with 4 sampled responses each (no answer labels). The rank-3 proxy weights the top three squared eigenvectors by their normalized eigenvalues (1, 0.801, 0.673) for INT3, MXFP4 floor, and HiFloat4, and (1, 0.619, 0.529) from a separate extraction of the same 135-prompt set for the nested MXFP4 ceil sweep. The unlabeled eigensolver initializes F0 (Eq. 1) from sequence-length and random probe vectors. • Qwen3.5-35B-A3B: Q = 512 held-out MATH prompts yielding N = 4 ,096 short no-think traces (mean 1,526 tokens, cap Lmax = 8 ,192 , T = 1 .0) with 85th-percentile per-prompt Winsorization (cap 2.95 × 10 7, capping 77 prompts) to suppress energy spikes. Because 90.8% of curvature lies inside the 4.07% resident dense core, dual-lift active-subspace Fisher decomposition (DL-ASFD) extracts eigenvectors on the active core (1.00B parameters, 2.89% of 34.66B; coarse subset 
+
+Nc = 1 ,536 across 512 prompts; block Lanczos b = 8 , 2 steps, m = 8 candidates, lift rank 
+
+r = 5 ) and lifts them to all 34.66B parameters in one forward pass ( > 0.99 cosine similarity on routed experts against full-model exact block Lanczos without outcome seeds). 17 • Joint output scoring: 16 calibration prompts × 4 responses (up to 3,072 tokens including prompt). 
+
+Channel scaling. For projection groups sharing the same input (QKV, Gate/Up), channel statistics are pooled after concatenation. Writing mj = max i |Wij |, the effective weight magnitude in Equation (6) is: 
+
+wj = 12
+
+⎛⎝mj +√︄∑︁ i Iij W 2
+
+> ij
+
+∑︁  
+
+> i
+
+Iij 
+
+⎞⎠ . (B.1) Initial scales are clipped to [1 /32 , 32] , normalized by their median, and clipped again. After folding and rounding updated RMSNorm weights to BF16 ( γ′), weight columns are rescaled by rj = γj /γ ′
+
+> j
+
+and ˜︁ Iij covariantly by r−2 
+
+> j
+
+= ( γ′ 
+
+> j
+
+/γ j )2 (with effective weight magnitude wj from Eq. (B.1)). Block-search damping uses the global mean ¯I for 4-bit formats and the tensor mean for 35B INT3. 
+
+Format bit layouts and numerical precision. For a nonzero block peak a, OCP MXFP4 (4.250 bpw: 32 E2M1 values + 1 E8M0 exponent) supports runtime activation rules ⌊log 2 a⌋ − 2 (floor), 
+
+⌈log 2(a/ 6) ⌉ (ceil), and ⌈log 2(a/ 7) ⌉ (midmax); Step 2 on weights searches 5 integer E8M0 candi-dates {e0 − 2, . . . , e 0 + 2 } around the default floor exponent e0 = clamp( ⌊log 2 a⌋ − 2, −126 , 127) .HiFloat4 is 4.500 bpw (64 4-bit S1P2 values + 32-bit 8×2×4 metadata: 1 E6M2 base scale, 8 1-bit subgroup scales, and 16 1-bit leaf scales) [Luo et al., 2026], testing 7 neighboring legal E6M2 base codes with exact two-level dynamic programming (FQ) or direct rounding after Step 1 (FQ-Smooth). Group-32 affine INT3 (4.00 bpw) evaluates 24 FP16-bias candidates (8 clip widths 0.65–1.06 × 3midpoint offsets {-0.08, 0, +0.08} ); integer zero-point INT3 (3.594 bpw) evaluates 64 candi-dates (8 widths × 8 integer zero-points). All Ascend 910B3 runs disable HF32 and internal operator formats for numerical consistency. 
+
+2% MXFP4 deployment mask and offline runtime. For linear BF16 fraction p and low-bit rate b, average bit-width is (1 − p)b + 16 p. The Apple M5 Pro 2% layout retains 138,412,032 of 6,945,767,424 linear weights (1.993%, 4.484 bpw ) across 30 attention projections (0-indexed): 
+
+k_proj at layers 7, 9, 11–13, 15–24, 28, 29 (17), v_proj at layers 10, 12, 14, 16–24 
+
+(12), and q_proj at layer 21 (1). Figure 4(a) plots matched ceil joint residual curvature (peak 11 .7×
+
+MXFP4 ceil mean at L14.v_proj ) versus HiFloat4 ( 3.4× on the same scale, 8.3× its own mean); under floor, corresponding peaks are 13 .9× (HiFloat4: 3.1×). On 8 accelerators, curvature extraction takes 3.9 min (Qwen3-8B) and 11.8 min (35B-A3B); joint MXFP4 scoring emits both floor and ceil rankings in 45–60 s; HiFloat4 packing takes 92 s (FQ-Smooth) or 140 s (FQ); 35B INT3 packs in under 11 min on a single card. 
+
+Baseline reproduction and statistical tests. RHT-32 applies fixed-seed block-32 randomized Hadamard transforms to 4 linear input sites; FlatQuant trains channel scales and Kronecker factors (64 × 64 , 96 × 128 ) for 120 Adam steps ( lr=0.02 ) on 64 sequences; MR-GPTQ collects Hes-sians ( percdamp=0.01 ) in RHT-32 space over 64 sequences and performs sequential E8M0 search (1.8 hours). Paired 95% CIs jointly resample the 60 problem means 20,000 times, and p-values come from 10,000 two-sided problem-level paired permutation tests (zero extreme draws reported as 
+
+p < 10 −4). 18 C Extended Benchmarks, Ablations, and Paired Length Analysis 
+
+C.1 DeepSeek-R1-Distill-Llama-8B Cross-Family Transfer 
+
+Table C.1: Cross-family transfer on DeepSeek-R1-Distill-Llama-8B (native 32K AIME 60 × 4
+
+and 16K MATH-500 500 × 2). W4A4 uses MXFP4 (floor); mixed-precision rows keep 4% BF16. 
+
+Method bpw AIME Pass@1 ↑ Vote@4 ↑ Trunc. (%) ↓ MATH-500 ↑
+
+BF16 Base 16.00 42.92 53.3 9.2 79.7 MXFP4 RTN 4.25 15.42 20.0 39.6 69.3 SmoothQuant 4.25 20.83 30.0 32.5 69.7 SQ + ActMag (4%) 4.72 21.67 26.7 17.5 72.3 
+
+MXFP4 FQ 4.25 23.33 31.7 25.0 73.4 MXFP4 FQ-H (4%) 4.72 29.17 36.7 9.6 76.7 
+
+Symmetric INT3 3.50 15.00 20.0 56.3 66.0 
+
+Affine INT3 FQ 4.00 32.50 40.0 20.8 76.3 
+
+Table C.1 shows that the same elementary-math calibration pipeline transfers to Llama-3-based reasoning models without retuning: MXFP4 FQ-H cuts truncation from 39.6% back to the BF16 baseline (9.6%) and raises AIME Pass@1 by +13.8 pp over RTN, while Affine INT3 FQ adds +17.5 pp over INT3-Sym. 
+
+C.2 Qwen3-8B Weight-Only Ablations and Fisher-GPTQ 
+
+Table C.2: Qwen3-8B 3-bit and 4-bit weight-only ablations (native 32K AIME, 60 ×8), separating zero-target-domain (MATH) and target-domain (AIME) calibration.                                                                
+
+> Method Calibration bpw Prefix KL ↓Pass@1 (Vote@8) ↑Trunc. (%) ↓
+> Symmetric INT3 None 3.50 0.4355 7.71 (23.3) 79.2 Affine RTN None 4.00 0.2088 20.21 (30.0) 76.3 Affine MSE (unweighted) None 4.00 0.1997 34.17 (45.0) 44.2 FQ, integer zero-point MATH (no AIME) 3.59 0.1057 52.71 (63.3) 7.9
+> Affine FQ MATH (no AIME) 4.00 0.0619 62.29 (75.0) 12.9
+> FQ pure 4-bit (W4A16) MATH (no AIME) 4.25 0.0476 60.42 (73.3) 9.0
+> Target-domain (AIME) calibration reference
+> Uncentered 2K window grad. diag. AIME 4.00 0.0566 60.42 (75.0) 12.9 AWQ (2.8 min) AIME 3.59 0.0655 62.50 (76.7) 16.0
+> Affine FQ (prompt-centered diag.) AIME 4.00 0.0550 65.21 (76.7) 14.0
+> GPTQ (37.4 min, sequential inv.) AIME 3.59 0.0398 69.17 (78.3) 6.3 Fisher-GPTQ (range clip in Cholesky) AIME 3.59 0.0338 63.33 (75.0) 16.9
+
+On the matched 4.00 bpw AIME-calibrated grid, 4K prompt-centered weighting outperforms un-centered 2K window gradients (65.21% vs. 60.42%, +4 .79 pp, p = 0 .0966 ). Sequential GPTQ reaches 69.17%. However, naive Cholesky hybridization fails : embedding trajectory-weighted group clipping inside GPTQ’s Cholesky error propagation (Fisher-GPTQ) forces the error compensator to push clipping residuals along H−1 
+
+> X
+
+directions, causing the two objectives to conflict, deepening high-entropy fork collapse ( ∆H = −0.1168 vs. −0.0865 nats for standard GPTQ), and more than doubling truncation (16.9% vs. 6.3%) despite lower average Prefix KL. 
+
+C.3 Hyperparameter Robustness, Small-Capacity Control, and Paired Length Analysis Hyperparameter stability and small-capacity floor (Qwen3-8B / Qwen3-0.6B). 
+
+• Damping λ: across λ ∈ [0 , 0.20] , the prefix forward KL of 3-bit AIME-calibrated Qwen3-8B varies by less than 1.1% ( 0.0550–0.0556 ; 0.0573 at λ = 1 .0). • Rank K and trajectory count: MATH-calibrated Qwen3-8B obtains KL 0.0694 / 0.0630 / 0.0619 for K = 1 , 2, 3 (K = 1 already reaches 57.9% on AIME), and 0.0572 / 0.0564 / 0.0549 for Ntraj = 16 , 32 , 64 .• Small-capacity floor (Qwen3-0.6B, BF16 14.6%): pure 4-bit FQ pulls mean length from 18,907 back to 15,666 (baseline 15,326), lowers truncation from 27.7% to 17.5%, and halves reflection density ( 33.7 →17.1/1k ), while absolute accuracy remains capacity-limited (3.3% at 0% BF16, 6.7% at 1%). 19 Table C.3: Paired pre-/post-answer token-length analysis on native 32K AIME. Computed strictly on the shared subset Nq of problems where both BF16 and the quantized model first hit the reference answer. Solved-uncommitted ( S-U ) reports the fraction that derive the right answer but fail to commit it. 
+
+Model & Quantizer Nq Pre-Answer (BF16 → Quant) Post-Answer (BF16 → Quant) S-U (%) ↓
+
+Qwen3-8B MXFP4 RTN (floor) 46 7,849 → 10,218 ( +30 .2% ) 4,357 → 3,643 ( −16 .4% ) 9.6 (base 3.7) 
+
+Qwen3-8B INT3-Sym 18 5,194 → 14,404 ( +177 .3% ) 3,968 → 9,880 ( +149 .0% ) 45.6 (base 3.7) 
+
+Llama-8B MXFP4 RTN (floor) 25 5,914 → 4,375 ( −26 .0% ) 3,196 → 7,597 ( +137 .7% ) 28.9 (base 19.5) 
+
+35B-A3B INT3-Sym 34 5,058 → 8,278 ( +63 .7% ) 8,240 → 16,628 ( +101 .8% ) 44.1 (base 4.7) 
+
+35B-A3B Affine INT3 MSE 53 6,996 → 9,359 ( +33 .8% ) 8,667 → 12,901 ( +48 .9% ) 16.9 (base 4.7) 
+
+35B-A3B Affine INT3 FQ 55 7,049 → 8,566 ( +21 .5% ) 9,039 → 9,121 ( +0 .9% ) 4.9 (base 4.7) 
+
+D Layerwise Interventions, Dual-Axis Analysis, and Ranking Ablation 
+
+D.1 Layerwise Quantization Interventions and Closure Probes 
+
+Table D.1: Layerwise INT3-Sym interventions on Qwen3-8B (32K AIME 60 × 4 + 100 clean closing-prefix probes; top two rows quantize 12 layers, bottom two quantize 24). Refl./1k counts standard self-reflection cue words per 1,000 generated tokens. 
+
+Quantized Layers Probe P (</think> ) Pass@1 (%) ↑ Close (%) ↑ Trunc. (%) ↓ Refl. / 1k tok 
+
+L24–35 (deep only) 1.000 70.00 88.8 12.9 11.6 
+
+L0–11 (shallow only) 0.895 63.75 90.4 10.4 13.3 
+
+L12–35 (protect shallow) 1.000 20.83 42.5 62.9 12.4 
+
+L0–23 (protect deep) 0.900 15.42 41.3 59.2 26.0 
+
+Table D.1 isolates the dissociation between static recognition and free generation: quantizing the last 24 layers ( L12–35 ) keeps the clean-prefix </think> probe at 1.000 yet collapses free-generation closure to 42.5%, whereas quantizing only L0–11 lowers the probe to 0.895 without harming closure (90.4%). 
+
+D.2 Dual-Axis Fidelity Analysis 
+
+Table D.2: Dual-axis analysis of Qwen3-8B W4A4 MXFP4 (32 MMLU traces vs. 32 AIME 4K traces; FP32 reference, matching Figure 7(a)). Closer to 0 is better across all columns.                                               
+
+> W4A4 Config Non-Math KL AIME High-Ent. KL Non-Math High-Ent. ∆HAIME High-Ent. ∆H
+> RTN (floor) 0.2887 0.8236 −0.1165 −0.1859
+> RHT-32 (block rot., floor) 0.2512 0.7272 −0.1658 −0.1261
+> SmoothQuant (floor) 0.2351 0.6695 −0.0807 −0.1705
+> SQ + unweighted 5-exp (floor) 0.2132 0.5806 −0.0708 −0.1198
+> SQ + ActMag (4%, floor) 0.2360 0.6901 −0.0870 −0.1849
+> SQ + unw. 5-exp + joint rank (4%, floor) 0.1867 0.4965 −0.1506 −0.1438
+> FQ pure 4-bit (floor) 0.1757 0.4831 −0.0271 −0.0123
+> FQ-H (4%, floor) 0.1659 0.4356 −0.0209 −0.0209
+> FQ-H 2% rec. (ceil, 30 proj.) 0.1577 0.4473 −0.0507 −0.0396
+> FQ-H 4% (ceil, 37 proj.) 0.1484 0.4013 −0.0974 −0.0673
+
+Table D.2 shows that FQ-H improves short-chain non-math KL and long-chain high-entropy fork KL simultaneously; under the same 4% floor budget, replacing ActMag with FQ-H cuts both metrics by 30% and 37%. 
+
+D.3 Projection-Ranking Ablation at Fixed Budget 
+
+Table D.3: Projection-ranking ablation on Qwen3-8B MXFP4 at a fixed 4% BF16 budget ( 4.72 bpw ). Each pair holds the activation rule and fitted low-bit weights strictly identical. 
+
+Activation Rule Ranking Criterion Prefix KL ↓ Pass@1 ↑ Vote@8 ↑ Trunc. (%) floor Diagonal weight error 0.0919 58.75 71.7 10.4 floor Joint output residual (Eq. 9) 0.0912 59.38 76.7 12.1 ceil Diagonal weight error 0.0826 60.00 73.3 7.9 ceil Joint output residual (Eq. 9) 0.0745 62.50 75.0 9.2 
+
+Across both activation rules at identical 4% BF16 budgets (Table D.3), joint output-residual ranking (Eq. 9) lowers Prefix KL and raises AIME Pass@1 and Vote@8 over diagonal weight-error ranking. 20
