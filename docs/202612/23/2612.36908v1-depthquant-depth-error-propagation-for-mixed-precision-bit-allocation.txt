@@ -1,0 +1,964 @@
+Title: DepthQuant: Depth Error Propagation for Mixed-Precision Bit Allocation
+
+URL Source: https://arxiv.org/pdf/2612.36908v1
+
+Published Time: Wed, 23 Dec 2026 03:31:03 GMT
+
+Number of Pages: 29
+
+Markdown Content:
+Published as a conference paper at ICLR 2027 
+
+# DEPTH QUANT : DEPTH ERROR PROPAGATION FOR 
+
+# MIXED -P RECISION BIT ALLOCATION 
+
+Zikang Zhu, Weikang Meng, Zheng Zhang ∗
+
+SMULL Lab, Harbin Institute of Technology, Shenzhen, China 
+
+zikangzhu02@gmail.com zacharymengwk@gmail.com darrenzz219@gmail.com 
+
+# ABSTRACT 
+
+Mixed-precision quantization assigns a bit width to each unit of a large language model under a fixed bit budget, but most current methods decide the allocation from single-layer information and fall well short of full precision. This may be partly because single-layer methods miss information from deeper layers: similar quantization errors can produce different responses at the model output. To ad-dress this, we propose DepthQuant †, a mixed-precision quantization method that uses depth error propagation as the signal that drives the bit allocation. By mea-suring the response each precision change induces one layer deeper and how much it changes the model output, DepthQuant spends the bit budget where more preci-sion reduces that measured change the most. Built on this principle, DepthQuant introduces a cohesive multi-scale design: short-depth response scoring ranks pre-cision changes by the response they induce one layer deeper, full-depth allocation then adjusts the resulting allocation by the error’s effect on the model output, and a final step sets each row’s range from information in its own layer. Ex-periments show that DepthQuant improves on the compared baselines in most evaluated settings, reducing perplexity by up to 40.6% at 2.5-bit average precision relative to the best-performing baseline. At 2-bit average precision, DepthQuant also achieves substantial gains over the mixed-precision baseline across all eight models, improving six-task zero-shot accuracy by up to 11.6 percentage points. 
+
+# 1 INTRODUCTION 
+
+Large language models (LLMs) now handle a wide range of natural language tasks (Touvron et al., 2023; Grattafiori et al., 2024; Yang et al., 2025), from dialogue to code generation, and their ca-pabilities improve with scale. Scaling, however, drives up memory and inference costs, which are increasingly hard to sustain. Model compression has therefore become a standard tool for reducing these costs while retaining as much accuracy as possible, and weight-only quantization is among the most widely adopted choices (Frantar et al., 2023; Lin et al., 2024). Quantization methods differ mainly in when they reduce precision and how finely they do so. Post-training quantization (PTQ) stores the weights of a trained model at low precision, using a small calibration set instead of retraining; a uniform bit width is the simplest such choice, and in practice it is often accurate enough (Frantar et al., 2023; Lin et al., 2024). As the budget shrinks, however, one bit does not cost the same everywhere: a uniform choice either spends bits on weights that are robust to quantization, or quantizes sensitive ones as coarsely as the rest. As a more principled solution, mixed-precision quantization (MPQ) instead assigns a bit width per unit, under a constraint on the average precision. Depending on the method, the unit is a layer (Dong et al., 2020; Ma et al., 2023; Lee et al., 2025), a group of columns (Huang et al., 2025a), or an output channel (Zheng et al., 2026; Chen et al., 2026). Most MPQ methods follow the same two steps: score how much each unit is harmed by quantization, then allocate bits under the budget. 
+
+> ∗
+
+Corresponding author. 
+
+> †
+
+Code: https://github.com/ZikangZhu-02/DepthQuant 
+
+1arXiv:2612.36908v1 [cs.LG] 22 Dec 2026 Published as a conference paper at ICLR 2027 0 8 16 24 32 39          
+
+> Layer index
+> 080 160 240 320
+> Hidden-state error
+> (a) GPTQ
+> Sample 1 Sample 2 Sample 3 Sample 4 Sample 5 0816 24 32 39
+> Layer index
+> 080 160 240 320
+> Hidden-state error
+> (b) DepthQuant
+> Sample 1 Sample 2 Sample 3 Sample 4 Sample 5 12345
+> Observation sample
+> 080 160 240 320
+> Last-layer error
+> ≈2×
+> (c) Error direction interventions
+> Direction interventions Unmodified error
+
+Figure 1: Propagation and directional sensitivity of a quantization error. Only the first layer of Llama-2-13B is quantized, at a requested average of 3 bit. (a) GPTQ and (b) DepthQuant share one backend and the same five calibration samples; the vertical axis is the Frobenius norm of the hidden-state error against the full-precision model. (c) flips the channel signs of the initial error at approximately fixed norm and reports the last-layer error before the final normalization. However, in most of these methods the score is computed where the error is introduced. SliM-LLM (Huang et al., 2025a) ranks quantization groups within each layer by an activation-aware salience score, and reuses that score to weight the quantizer calibration. CMPQ (Chen et al., 2026) sets each output channel’s precision from activation statistics, so its criterion stays confined to the channel. SignRoundV2 (Cheng et al., 2026) selects layer-wise widths by dynamic programming over a layer-local criterion that weighs the quantization-induced reconstruction error by the task-loss gradient at that layer. Our score observes that error at an explicit intermediate point. However, the assumption behind these criteria shows its limits at the model output: errors of similar magnitude within a layer do not necessarily have similar effects. To visualize this, we quantize only the first layer of Llama-2-13B at a requested average of 3 bit with the GPTQ backend, keep every later layer in full precision, and track the hidden-state error at each layer as the Frobenius norm of its deviation from the full-precision model, for the same five calibration samples. As shown in Figure 1a, the five samples exhibit comparable errors immediately after quantization, yet these errors diverge substantially as they propagate through the network, with their relative ordering also changing across depth. This shows that local reconstruction error can be a poor proxy for the error after propagation. To further isolate the source of this discrepancy, we flip the channel-wise signs of the initial quantization error while keeping its Frobenius norm nearly unchanged, and we repeat the measurement for eight such interventions per sample; as shown in Figure 1c, this changes the last-layer error before the final normalization by nearly 2×, demonstrating that errors with similar magnitudes within a layer can produce significantly different propagated effects. These observations expose a limitation of conventional layer-wise objectives: they evaluate quantization error where it is introduced, before it interacts with the following network, and therefore fail to capture how seemingly similar local errors can lead to very different errors at the model output. Motivated by these observations, we propose DepthQuant, which allocates precision according to how quantization errors propagate through network depth rather than how large they are where they are introduced. DepthQuant first performs Short-Depth Response Scoring: for each candidate precision change, we inject its induced perturbation at the corresponding module output and measure the response after propagation through the immediately following network. This captures how the network transforms the quantization error while avoiding the prohibitive cost of propagating every candidate through the entire model. The resulting scores define one allocation path per layer. Under the same GPTQ backend, this path lowers the later-layer errors of the same five samples and narrows their spread (Figure 1b). Furthermore, DepthQuant performs Full-Depth Allocation: it evaluates the resulting budget states by their effect on the final output distribution and reallocates bits across layers under exactly the same total parameter-bit budget. Finally, with the allocation fixed, we refine each output row’s quantization range using local reconstruction. Together, Short-Depth Response Scoring and Full-Depth Allocation progressively extend the observation depth from the immediate propagated response to the final model output, allowing the bit allocation to reflect how quantization errors actually evolve through the network. We evaluate on eight models at three requested average precisions that include a 2-bit case. At a requested average of 2.5 bit it lowers perplexity by up to 40.6% over the strongest baseline, and in the 2-bit case it improves downstream tasks by up to 11.6 percentage points over SliM. It comes 2Published as a conference paper at ICLR 2027 layer  ℓ                      
+
+> layer ℓ+1
+> layer 𝑁
+> model output
+> Quantization error
+> group 𝑔
+> …
+> output -aware
+> short depth
+> layer -wise
+> layer 0 layer 1 layer N …
+> 𝐵 𝑓𝑟𝑜𝑧𝑒𝑛
+> 𝐵 𝑣𝑎𝑟4
+> 𝐵 𝑣𝑎𝑟3
+> 𝐵 𝑣𝑎𝑟2
+> 𝐵 𝑣𝑎𝑟1
+> layer 0 layer 1 layer N …
+> 𝐵 𝑣𝑎𝑟4
+> 𝐵 𝑣𝑎𝑟3
+> 𝐵 𝑣𝑎𝑟2
+> 𝐵 𝑣𝑎𝑟1
+> 𝐵 𝑓𝑟𝑜𝑧𝑒𝑛
+> FP teacher
+> Quantized
+> Unallocated
+> 2 bit
+> 4 bit
+> 3 bit
+> Allocation with response
+> ℓℓ+1 ℓ+2 ℓ+3
+> Density
+> Output
+> Redistribute bits: low → high sensitivity
+> Isolated model -output KL
+> Cross -layer
+> state transitions
+> KL -guided bit
+> transfer
+> Quantized model
+> Full Precision m
+> 𝒎 − 𝝉 𝟏 𝒉
+> 𝒎 − 𝝉 𝟐 𝒉
+> 𝒎 − 𝝉 𝟑 𝒉
+> 𝒎 + 𝝉 𝟏 𝒉
+> 𝒎 + 𝝉 𝟐 𝒉
+> 𝒎 + 𝝉 𝟑 𝒉
+> Search row -wise 𝝉
+> 𝝉 ∗= 𝒂𝒓𝒈𝐦𝐢𝐧
+> 𝝉 ||𝑾 − ෢𝑾( 𝝉 )|| 𝒏
+> Stage1:Short -Depth Response Scoring Stage2:Full -Depth Allocation
+> Stage3:Per -Row Range Refinement
+> …
+> ℓ
+> ℓ+1
+> output
+> …
+> ℓ
+> ℓ+1
+> output
+> …
+> ℓ
+> ℓ+1
+> output
+> Three observation depths
+
+Figure 2: DepthQuant in three stages. (1) Short-Depth Response Scoring ranks candidate precision changes by the response they induce one layer deeper and freezes one allocation path per layer; (2) Full-Depth Allocation prices those paths’ reachable budget states at the model output and moves bits between layers under the same parameter-bit budget; (3) per-row range refinement sets each assigned output row’s range from its own weights. out ahead of uniform quantization, of recent within-layer allocation methods (Huang et al., 2025a; Cheng et al., 2026), and of a method that searches bit-width configurations from the final output (Lee et al., 2025). Ablations confirm that each of the three stages contributes to the overall gains. DepthQuant outperforms most of the evaluated baselines across different precision settings, with particularly substantial gains at 2-bit average precision. The details are reported in Section 4. 
+
+# 2 RELATED WORK 
+
+Weight-only quantization. Weight-only post-training quantization stores pretrained weights in low precision, keeps activations in floating point, and needs no retraining. GPTQ (Frantar et al., 2023) quantizes weight columns sequentially and uses approximate inverse-Hessian information to update the remaining unquantized weights, compensating for the resulting layer-output error. AWQ (Lin et al., 2024) rescales channels to protect activation-salient weights from rounding; HQQ (Badri & Shaji, 2023) instead optimizes the weight-reconstruction error without calibration data, and a further line learns the rounding rule or clipping thresholds rather than computing them (Nagel et al., 2020; Shao et al., 2024). These methods allocate precision uniformly and ignore how tolerance to quantization differs across weights. Their reconstruction procedures improve the quantizer at a given bit width, rather than determine where additional precision is most useful. 
+
+Mixed-precision quantization. Mixed-precision quantization assigns a bit width to each unit. A common approach scores each unit from its own weights or activations: CMPQ (Chen et al., 2026) uses activation statistics, SliM-LLM (Huang et al., 2025a) combines salience-guided group alloca-tion, local output matching, and salience-aware calibration, APTQ (Guan et al., 2024) uses attention-output-aware second-order sensitivity, and SignRoundV2 (Cheng et al., 2026) scores each layer by the gradient weighted by its quantization deviation. Others score units from the loss: HAWQ-V2 (Dong et al., 2020) averages Hessian traces of it and MixLLM (Zheng et al., 2026) measures output-channel salience with respect to it.CLADO (Deng et al., 2025) estimates pairwise cross-layer quantization costs through forward evaluations on calibration data and incorporates them into an in-teger quadratic program for joint bit assignment. GAMMA (Yao et al., 2026) learns bit-selection preferences under a global budget. The sensitivity criterion determines which units receive more precision under the available budget. 
+
+Beyond within-layer signals. Prior work incorporates information beyond local reconstruction in several ways. MixQuant (Misra et al., 2026) evaluates distortion under quantized upstream contexts. 3Published as a conference paper at ICLR 2027 MixLLM (Zheng et al., 2026), SqueezeLLM (Kim et al., 2024), and GuidedQuant (Kim et al., 2025) use loss-derived sensitivity to guide precision allocation or quantizer optimization. AMQ (Lee et al., 2025), AutoMixQ (Huang et al., 2025b), and MixFrag (Opi et al., 2026) guide allocation through predicted model quality, global losses, or output-distribution changes, respectively. DepthQuant couples short-depth response scoring with full-depth output calibration, capturing error amplifica-tion beyond the perturbed module with short backward passes while retaining global guidance for cross-layer allocation. 
+
+Efficient Transformer inference. Longer sequences raise attention costs, while larger models re-quire more memory and bandwidth for weights. Sparse and linear attention reduce computation, whereas pruning and quantization compress weights. DeepSeek’s Native Sparse Attention (Yuan et al., 2025) combines block summaries, selected blocks, and a sliding window to score fewer keys per query. Linear attention avoids quadratic cost by reusing a key–value summary across queries (Katharopoulos et al., 2020). In vision Transformers, PolaFormer and PolaFormer++ (Meng et al., 2025; 2026c) preserve query–key polarity, while NaLaFormer (Meng et al., 2026b) restores the role of query norms. In LLMs, STILL (Meng et al., 2026a) combines sparse softmax atten-tion on salient tokens with linear attention on the rest. With sparse storage, pruning leaves fewer weights to read from memory. Wanda (Sun et al., 2024) ranks weights by activation-scaled mag-nitude, whereas TOM-Pruning (Hao et al., 2026) considers the direction of output perturbations. Quantization instead uses fewer bits per weight. We focus on mixed-precision bit allocation. 
+
+# 3 METHOD 
+
+Mixed-precision post-training quantization must decide, under a fixed parameter-bit budget, how many bits each unit receives. Different units tolerate quantization very differently, so a uniform precision cannot spend the budget where it is most needed; the allocation must be driven by a faithful measurement of each unit’s response to quantization. In this section, we propose DepthQuant ,which decides the allocation from how quantization errors propagate through depth. Section 3.1 fixes the quantization and budget language used throughout. Section 3.2 presents Short-Depth Response Scoring (Stage 1), which ranks precision changes by the response they induce one layer deeper; Section 3.3 presents Full-Depth Allocation (Stage 2), which extends the observation to the model output by pricing a few budget states per layer; Section 3.4 presents the per-row range refinement (Stage 3), which adapts the quantization range of each output row once the allocation is fixed; and Section 3.5 gives the complete procedure. Figure 2 summarizes the three stages. 3.1 PRELIMINARIES : QUANTIZATION AND MIXED -PRECISION BUDGETS 
+
+Consider a pretrained large language model as a stack of L transformer layers indexed by L =
+
+{0, . . . , L − 1}. Our scope is weight-only post-training quantization: the weights of the linear mod-ules inside them are quantized after training, while embeddings, normalization parameters, and the output head remain in full precision. We use the layer as the basic measure of how far a quantization error propagates. We first recall the affine uniform quantizer used at a fixed precision. A real weight w is mapped to one of 2b integer codes by a scale s > 0 and an integer zero-point z,
+
+q = clip (︁ ⌊w/s ⌉ + z, 0, 2b − 1)︁ , ˆw = s (q − z), (1) where ⌊·⌉ denotes rounding and clip bounds the code to the representable integer range. For a set of values with element range [wmin , w max ], the standard asymmetric min–max choices of the scale and zero point are 
+
+s = wmax − wmin 
+
+2b − 1 , z = −⌊︂ wmin 
+
+s⌉︂ , (2) so that the interval endpoints determine the reconstruction grid up to the integer rounding of z (at 
+
+b = 1 the grid has two levels, one of which is zero). Mixed precision decides how many bits each unit receives. The allocation operates on the linear modules of each transformer block, i.e., the attention projections and the feed-forward matrices (for example the q/k/v/o projections and the up /gate /down matrices). For a target module a of layer ℓ,4Published as a conference paper at ICLR 2027 we split its input columns into contiguous column blocks Iℓ,a,j of at most the declared group size. A 
+
+precision unit g = ( a, j ) is one such column block together with all of its output rows; every weight in the unit shares one bit width. Writing Wℓ,a ∈ Rm×n for the module weight, the unit’s weights and its parameter count are 
+
+Wℓ,g = Wℓ,a [: , Iℓ,a,j ], Pℓ,g = m |I ℓ,a,j |, (3) so Pℓ,g counts the number of target weights that the assigned precision applies to, and the column block is the allocation granularity. A mixed-precision map m assigns to every unit a bit width 
+
+bℓ,g ∈ B , where B is the declared admissible set of integer bit widths for the setting, and has target-weight parameter-bit count 
+
+B(m) = ∑︂ 
+
+> ℓ,g
+
+Pℓ,g bℓ,g . (4) For a requested average precision ¯breq over the declared decoder-block linear weights, the nominal parameter-bit budget is Breq = ¯breq ∑︁ ℓ,g Pℓ,g .3.2 SHORT -D EPTH RESPONSE SCORING 
+
+A candidate’s local reconstruction error is measured where the error is introduced, so it ignores how the following network interacts with that error. Short-Depth Response Scoring instead scores every candidate by the propagated response of its perturbation, observed at the next layer, and freezes the resulting ranking into one allocation path per layer. 
+
+Measuring candidates by their propagated response. A candidate is the concrete intervention of quantizing unit g to b bits. Over N fixed calibration inputs, with X(n) 
+
+> ℓ,g
+
+the input activations restricted to precision unit (ℓ, g ), the candidate perturbation is 
+
+u(n) 
+
+> ℓ,g,b
+
+= X(n)
+
+> ℓ,g
+
+(︁ Qprobe  
+
+> b
+
+(Wℓ,g ) − Wℓ,g )︁ ⊤, (5) where Qprobe  
+
+> b
+
+is the b-bit quantizer that instantiates the intervention. All tensors are vectorized when used in Jacobians or norms. The perturbation is inserted at the module output and replayed through the actual intervening path of the network. We score each candidate by propagating its perturbation to a fixed observation point e; the network segment between the module output where the perturbation enters the computation and e is the measurement horizon. The horizon is fixed: it covers the remainder of the source layer and then the next layer, which directly receives the perturbation and interacts with it, so the measurement spans one complete Transformer unit and the observation point e is the output of that layer; Appendix D defines the horizon depth and reports its diagnostic. For the last layer, where no next layer exists, the horizon is shortened and continued through the final normalization and language-model head, so that its endpoint is the model output. The propagated response is measured in first order: for each calibration input we run the horizon once in full precision, keep the resulting activations as the linearization point, and let J(n) 
+
+> ℓ,g →e
+
+denote the Jacobian of the horizon-endpoint output with respect to the perturbed module’s output at this point. The propagated perturbation of the candidate is 
+
+v(n) 
+
+> ℓ,g,b
+
+= J(n) 
+
+> ℓ,g →e
+
+u(n)
+
+> ℓ,g,b
+
+, (6) The response cost of candidate (ℓ, g, b ) is the mean squared norm of its propagated response, 
+
+Cℓ,g (b) = 1
+
+N
+
+> N
+
+∑︂ 
+
+> n=1
+
+⃦⃦ 
+
+v(n)
+
+> ℓ,g,b
+
+⃦⃦ 22, (7) which is the quantity this stage ranks. Computing each Cℓ,g (b) exactly requires propagating each candidate separately, which is prohibitive at the scale of all candidate precision changes. Instead we draw K independent random ±1 probe vectors ξn,k and estimate ˆ︁ 
+
+Cℓ,g (b) = 1
+
+N K 
+
+> N
+
+∑︂ 
+
+> n=1
+> K
+
+∑︂ 
+
+> k=1
+
+(︁ 
+
+ξ⊤
+
+> n,k
+
+v(n)
+
+> ℓ,g,b
+
+)︁ 2, (8) 5Published as a conference paper at ICLR 2027 a standard Hutchinson-type randomized quadratic-form estimator (Hutchinson, 1989) evaluated without materializing any Jacobian: the scalar ξ⊤Ju is computed as one vector–Jacobian product (VJP) (ξ⊤J)u. The estimate is unbiased for the linearized response energy at the stated linearization points, as the following lemma states; its proof appears in Appendix B. 
+
+Lemma 1 (Unbiased propagated-response estimator) . For fixed model weights, calibration exam-ples, candidate perturbations, and linearization points, if the ξn,k are independent Rademacher vectors, then 
+
+Eξ[︂ˆ︁ Cℓ,g (b)]︂ = Cℓ,g (b). (9) The guarantee is per candidate at the linearization points fixed above, and the probe count is part of the measured setting (Table 16). On sampled candidates the ranking induced by the score agrees with the measured response, and the score tracks the model-output divergence of those candidates more closely than the local reconstruction error does (Appendix D). 
+
+Constructing the allocation path. For each layer we build the path from its lowest admissible map, repeatedly applying the one-step precision change with the largest estimated reduction in re-sponse cost per added parameter bit. A unit can therefore appear more than once, for example in 
+
+2 → 3 and then 3 → 4 changes. Every path state is a concrete mixed-precision map with an exact integer parameter-bit count. The greedy construction yields an allocation path πℓ: each later state contains all changes of earlier states, and the allocation order is fixed once and does not depend on the target budget. Once the path is fixed, the Stage-1 state is the reachable state whose integer count is nearest the requested per-layer budget; we write its map and count as mst  
+
+> ℓ
+
+and qst  
+
+> ℓ
+
+, and the parameter-bit count of the Stage-1 map as B1 =∑︁ ℓ qst  
+
+> ℓ
+
+.3.3 FULL -D EPTH ALLOCATION 
+
+Short-Depth Response Scoring measures each precision change at the layer that directly receives the error it creates, so it captures how strongly that error propagates once it has interacted with the following network. It remains a measurement over a fixed horizon, however, and does not observe how a layer’s overall assignment affects the model output. Full-Depth Allocation completes the picture by extending the observation to the model output: it prices, for each layer, the budget states admitted by the cap of Eq. (10) against the full-precision model, and then moves bits between layers while keeping the parameter-bit count of the map unchanged. For layer ℓ, we index the admissible states of its frozen allocation path πℓ by s: the state is admitted when its requested per-layer average precision ˜︁ bℓ,s lies within the cap c of the target ¯breq ,
+
+|˜︁ bℓ,s − ¯breq | ≤ c, (10) that is, within the amount by which the average precision requested of a layer may depart from the target, together with the Stage-1 state. Every such state fixes one concrete mixed-precision map mℓ,s 
+
+and its exact integer parameter-bit count qℓ,s .Every budget state is priced on its own: we quantize only layer ℓ according to that state, keep the others in full precision, and measure how far the output distribution moves from the full-precision one. With zFP ,t (x) and ziso 
+
+> ℓ,s,t
+
+(x) denoting the reference and state logits at a valid next-token position 
+
+t, the response cost kℓ,s is the empirical KL divergence between the two softmax distributions, 
+
+kℓ,s = 1
+
+|T KL |∑︂ (x,t )∈T KL 
+
+KL (︁ softmax( zFP ,t (x)) ⃦⃦ softmax( ziso 
+
+> ℓ,s,t
+
+(x)) )︁ , (11) evaluated on calibration slices TKL that are disjoint from the scoring set of the first stage, and the allocation compares states by their sum over the frozen path domain. On preselected layer pairs the joint divergence follows this sum to within 0.34% (one adjacent middle pair, 3.27% ; Appendix D). A layer stays at its Stage-1 state when the cap window admits no other state on its path; let Lfrz 
+
+be those layers and Bfrozen the count their Stage-1 states contribute. The remaining part Bvar =
+
+B1 − Bfrozen must be covered by the states selected for the other layers. We choose one state sℓ per layer in L \ L frz to minimize the total cost, 
+
+min 
+
+> {sℓ}
+
+∑︂ ℓ / ∈L frz 
+
+kℓ,s ℓ subject to ∑︂ 
+
+> ℓ / ∈L frz
+
+qℓ,s ℓ = Bvar , (12) 6Published as a conference paper at ICLR 2027 Table 1: Low-bit per-task zero-shot results for Qwen3-32B.                                                                         
+
+> Avg. bit Method Zero-shot accuracy (%) ARC-C ARC-E Hella. PIQA Wino. BoolQ Avg. 16 FP reference 60 .84 82 .91 82 .65 81 .77 73 .01 86 .39 77 .93
+> 2RTN 26 .54 30 .51 30 .35 53 .32 50 .67 39 .63 38 .50
+> 2GPTQ 27 .05 32 .58 40 .44 55 .44 51 .07 52 .72 43 .22
+> 2SliM 35.41 49.54 61.76 67.08 60.77 72.81 57.90 2DepthQuant 48.89 71.63 70.04 74.10 66.30 85.96 69.49
+> 2.5 SignRoundV2 54.78 78.54 72 .98 77 .53 71.67 87.06 73.76 2.5 AMQ 54 .44 78.62 74.06 77.64 65 .27 74 .65 70 .78
+> 2.5 DepthQuant 57.42 78 .28 78.42 78.56 71.27 86.42 75.06
+
+a multiple-choice problem solved exactly for the costs of Eq. (11) by dynamic programming over the states that the frozen Stage-1 paths make reachable. The Stage-1 state is admissible for every non-frozen layer and every qℓ,s is an integer, so a solution always exists and never changes the total count. The reported results in Section 4 are measured on the jointly quantized models. 3.4 PER -ROW RANGE REFINEMENT 
+
+With the allocation fixed, the per-row range refinement searches the quantization parameters of each assigned output row against local reconstruction, without changing the bit map. For an output row r
+
+with weight range [wmin , w max ], midpoint mr and half-range h, the candidate range is 
+
+[ mr − τ h, m r + τ h ], τ ∈ T , (13) where T is the fixed grid {0.50 , 0.525 , . . . , 1.10 }; the factor τ scales how much of the row’s weight range the grid covers. Each candidate range determines the row’s affine grid through the same rule as Eq. (2), so its resolution and the clipping of its extreme weights follow from τ ; for each row we take the factor that minimizes its own weight-reconstruction error, searched inside the quantiza-tion pass (Appendix E). For low-bit rows with extremely sparse codebooks, this concentrates codes around the dominant weight mass rather than extreme values. Which classes are searched follows the reported configuration: W2/W3/W4 at 2.5/3.0 with candidate bits {2, 3, 4}, and W1/W2 at 2 bit with {1, 2, 3}, where W3 keeps the plain asymmetric fit it receives during quantization. 3.5 FULL PROCEDURE 
+
+Algorithm 1 in Appendix A summarizes the complete procedure: Stage 1 scores each candidate by its response and freezes one allocation path per layer, Stage 2 prices the reachable budget states at the model output under the frozen parameter-bit count, and Stage 3 sets the range of each assigned output row. The Stage-2 pricing and the deployment share the GPTQ backend family, while the perturbation uℓ,g,b of each candidate is produced with an asymmetric min–max RTN quantizer. At 2 bit Stage 3 covers W1/W2 and at 2.5/3.0 the active W2/W3/W4 classes, each output row choosing its factor on the fixed τ grid by local weight-reconstruction error. Appendix F discusses weight– activation quantization. 
+
+# 4 EXPERIMENTS 
+
+4.1 EXPERIMENTAL SETUP 
+
+We evaluate weight-only post-training quantization with group size 128, candidate bits {2, 3, 4}
+
+(main) and {1, 2, 3} (extreme low-bit), and K = 8 shared probes. Calibration uses 128 samples of 2048 tokens from the training split of WikiText-2 (Merity et al., 2017). Candidates use asym-metric min–max RTN without sequential compensation; Full-Depth Allocation prices budget states with GPTQ. For every model and precision, Full-Depth Allocation uses cap c = 0 .10 , preserves the Stage-1 parameter-bit count exactly, and prices reachable layer states on disjoint WikiText-2 sequences (Appendix E). Per-row refinement searches the fixed τ grid. 7Published as a conference paper at ICLR 2027 Table 2: WikiText-2 and C4 perplexity ( ↓) for the main mixed-precision results. 
+
+BIT METHOD 
+
+Qwen3-4B Qwen3-8B Qwen3-32B Qwen2.5-7B Wiki C4 Wiki C4 Wiki C4 Wiki C4 16 FP reference 13.64 19.83 9.72 15.42 7.61 12.45 6.85 11.88 2.5 SignRoundV2(Cheng et al., 2026) 33.30 35.27 21.07 24.04 13.19 21.12 11.10 17.18 AMQ(Lee et al., 2025) 27.10 34.93 16.18 23.27 10.56 16.02 10.10 16.02 DepthQuant 16.10 25.27 12.13 20.20 8.94 15.40 8.31 15.53 
+
+3RTN 22.51 33.23 13.50 20.82 24.30 34.81 12.09 18.40 GPTQ(Frantar et al., 2023) 15.42 22.72 11.03 17.72 8.93 14.94 7.83 13.66 SliM(Huang et al., 2025a) 15.52 22.42 11.50 18.38 8.43 13.90 7.67 13.44 SignRoundV2(Cheng et al., 2026) 19.43 26.82 13.11 19.68 10.42 15.93 9.30 15.36 AMQ(Lee et al., 2025) 17.40 24.18 11.98 18.04 8.79 13.87 7.95 13.22 DepthQuant 14.50 21.54 10.64 17.09 8.19 13.68 7.45 13.10 
+
+Bit Method Qwen2.5-14B Llama3.1-8B Llama2-13B Gemma2-9B Wiki C4 Wiki C4 Wiki C4 Wiki C4 16 FP reference 5.29 10.35 6.24 9.54 4.88 6.73 6.80 11.32 2.5 SignRoundV2(Cheng et al., 2026) 9.72 14.88 12.18 18.02 6.70 9.17 9.36 14.41 AMQ(Lee et al., 2025) 8.46 13.87 11.69 17.79 6.17 8.48 9.60 15.22 DepthQuant 7.07 12.97 8.98 16.30 5.78 8.73 8.06 14.21 
+
+3RTN 7.63 12.97 10.87 17.05 5.52 7.58 8.68 13.74 GPTQ(Frantar et al., 2023) 6.69 12.03 14.56 15.67 5.33 7.58 7.49 12.73 SliM(Huang et al., 2025a) 6.45 11.80 7.58 13.27 5.26 7.51 7.39 12.58 SignRoundV2(Cheng et al., 2026) 8.57 13.65 10.23 15.70 5.51 7.55 7.93 12.66 AMQ(Lee et al., 2025) 6.60 11.50 7.98 12.57 5.34 7.30 7.88 12.74 DepthQuant 6.22 11.35 7.33 13.01 5.23 7.43 7.24 12.28 Notes. The FP reference is the unquantized model and is excluded from ranking. Bit denotes the average bit. AMQ is reported at its native effective budgets of 2.75 and 3.25 bit. Bold and underlined mark the best and second-best values per model and budget. 
+
+Models and Evaluation. We evaluate on eight models: Qwen2.5-7B, Qwen2.5-14B, Qwen3-4B, Qwen3-8B, Qwen3-32B (Yang et al., 2025), Llama-3.1-8B (Grattafiori et al., 2024), Llama-2-13B (Touvron et al., 2023), and Gemma-2-9B (Gemma Team et al., 2024). Table 3: Main mixed-precision results : zero-shot average accuracy (%). 
+
+Avg. bit Method Qwen3 Qwen2.5 Llama Gemma 4B 8B 32B 7B 14B 3.1-8B 2-13B 2-9B 16 FP reference 71 .22 74 .06 77 .93 74 .10 77 .25 75 .91 73 .30 79 .21 
+
+2.5 SignRoundV2 60.43 66.07 73.76 67 .20 70 .86 66.85 69.12 72.51 AMQ 58 .03 64 .70 70 .78 67.50 71.31 66.80 69.71 70 .64 
+
+DepthQuant 64.86 66.88 75.06 69.52 74.27 66 .73 68 .83 73.22 
+
+3RTN 58 .86 66 .57 68 .97 67 .00 73 .50 67 .11 71 .03 75 .40 
+
+GPTQ 63 .13 69 .51 73 .98 70 .34 75 .28 66 .59 71 .62 76.90 SliM 64 .95 67 .52 75 .72 71 .62 75 .86 67 .07 70 .55 76 .71 
+
+SignRoundV2 65.52 71.64 75.78 71.65 72 .65 70 .82 71 .75 76 .65 
+
+AMQ 64 .59 70 .51 75 .17 70 .92 76.39 71.96 72.12 76 .08 
+
+DepthQuant 67.37 71.95 76.80 72.98 76.48 72.54 72.10 77.04 Notes. Notation follows Table 2. Bold and underlined mark the best and second-best values per model and budget; per-task values are in Appendix C. 
+
+All evaluations are zero-shot with the LM-Evaluation-Harness (Gao et al., 2021) under the reporting convention of SignRoundV2 (Cheng et al., 2026), and perplexity is measured on the standard eval-uation splits of WikiText-2 and C4 (Raffel et al., 2020). We compare against RTN, GPTQ (Frantar et al., 2023), SliM (Huang et al., 2025a), AMQ (Lee et al., 2025), and SignRoundV2 (Cheng et al., 2026). We report DepthQuant’s average weight precision excluding scales and zero points. Base-8Published as a conference paper at ICLR 2027 lines follow their native budget conventions, with AMQ evaluated at effective budgets of 2.75 and 3.25 bits. 4.2 MAIN RESULTS 
+
+Tables 1, 2 and 3 report results from 2.0 to 3.0 bit. DepthQuant attains the lowest or second-lowest perplexity on most evaluations, lowering WikiText-2 perplexity by up to 40.6% on Qwen3-4B at 2.5 bit relative to the strongest baseline and by 23.2% on Llama-3.1-8B. The same picture holds for downstream accuracy: DepthQuant ranks first in 13 and second in one of the 16 model–budget settings, improving the six-task average by 2.96 points on Qwen2.5-14B at 2.5 bit and by 1.02 points on Qwen3-32B at 3 bit (1.13 points from its FP16 reference). Table 4: WikiText-2 and C4 perplexity ( ↓) at 2-bit average precision.                                                                                           
+
+> Method Qwen3-4B Qwen3-8B Qwen3-32B Qwen2.5-7B Wiki C4 Wiki C4 Wiki C4 Wiki C4 RTN 2.51e5 2.65e5 1.05e6 1.08e6 1.13e5 8.35e4 5.04e5 5.21e5 GPTQ 150.03 471.25 59.03 120.75 29.36 69.99 28.63 122.57 SliM 29.37 55.89 26.28 56.07 13.81 26.97 14.84 48.81 DepthQuant 21.72 37.60 18.67 40.39 12.04 23.48 12.69 31.83
+> Method Qwen2.5-14B Llama3.1-8B Llama2-13B Gemma2-9B Wiki C4 Wiki C4 Wiki C4 Wiki C4 RTN 8.12e4 8.98e4 7.52e5 2.96e5 122.35 131.75 1.69e4 6.19e3 GPTQ 26.46 77.49 275.50 8.35e3 14.04 26.23 20.65 60.39 SliM 13.63 25.87 30.12 171.87 9.26 18.60 13.62 31.20 DepthQuant 11.32 22.69 26.18 124.92 8.17 13.84 12.48 26.51 Notes. RTN/GPTQ use uniform 2-bit weights; SliM uses its native 2-bit configuration, and DepthQuant refines low-bit ranges. AMQ and SignRoundV2 are compared at mixed-precision budgets. Values ≥10 3use exponent notation; bold/underlined indicate best/second-best.
+
+Table 5: Zero-shot average accuracy (%) at 2-bit average precision. 
+
+Method Qwen3-4B Qwen3-8B Qwen3-32B Qwen2.5-7B RTN 37.11 37.51 38.50 38.33 GPTQ 37.40 37.47 43.22 41.29 SliM 44.10 46.05 57.90 48.65 DepthQuant 51.18 57.12 69.49 57.75 
+
+Method Qwen2.5-14B Llama3.1-8B Llama2-13B Gemma2-9B RTN 37.70 35.80 39.36 40.33 GPTQ 42.57 36.58 39.50 48.33 SliM 55.11 36.16 48.97 55.93 DepthQuant 63.82 41.15 54.49 60.58  
+
+> Notes. The same setting as Table 4; per-task values are in Appendix C. Bold and underlined mark the best and second-best values within each model.
+
+We further test the extreme low-bit regime at 2 bit over the candidate set {1, 2, 3} and refine the ranges of W1/W2 against uniform RTN, GPTQ, and SliM’s native low-bit configuration. Among the methods in Table 4, DepthQuant attains the lowest perplexity on both WikiText-2 and C4 for every model; relative to the stronger mixed-precision baseline SliM it lowers WikiText-2 perplexity by 29.0% on Qwen3-8B and C4 perplexity by 34.8% on Qwen2.5-7B. The downstream results are consistent (Table 5): DepthQuant attains the highest six-task zero-shot accuracy among the methods in this table on every reported model, improving over the strongest baseline by 4.57–11.59 points; on Qwen3-32B it rises from 57.90% with SliM to 69.49%, retaining 89.2% of its FP16 average, and a gap to full precision remains at this budget. In a separate 2-bit comparison, uniform SignRoundV2 9Published as a conference paper at ICLR 2027 W2A16 achieves lower C4 perplexity and higher six-task zero-shot accuracy than DepthQuant on Qwen3-8B and Qwen2.5-7B (Table 39). Table 6: Component analysis at a requested average of 3 bit.                                                            
+
+> Model Configuration Wiki C4 ZS (%) Qwen3-8B Short-Depth Response Scoring 10.80 17.55 69.79
+> +Full-Depth Allocation 10.79 (−0.01 )17.23 (−0.32 )69.99 (+0 .20 )
+> +per-row range refinement (DepthQuant) 10.64 (−0.16 )17.09 (−0.46 )71.95 (+2 .16 )Qwen3-32B Short-Depth Response Scoring 8.65 14.66 73.26
+> +Full-Depth Allocation 8.56 (−0.09 )14.31 (−0.35 )74.55 (+1 .29 )
+> +per-row range refinement (DepthQuant) 8.19 (−0.46 )13.68 (−0.98 )76.80 (+3 .54 )Llama-2-13B Short-Depth Response Scoring 5.27 7.50 71.26
+> +Full-Depth Allocation 5.27 (0.00 )7.48 (−0.02 )71.32 (+0 .06 )
+> +per-row range refinement (DepthQuant) 5.23 (−0.04 )7.43 (−0.07 )72.10 (+0 .84 )
+> Notes. Wiki and C4 are perplexity ( ↓) and ZS the six-task average ( ↑). Each block adds one refinement to the row above it; bold marks the best value of each block, and the shaded row is the complete method.
+
+Table 7: Scoring-signal comparison at a requested average of 2 bit. Each block keeps the range refinement fixed and varies only the signal that ranks the candidate precision.                                     
+
+> Model Scoring signal Wiki C4 ZS (%) Bits Qwen3-4B Short-Depth Response Scoring 22.44 38.59 51.25 2.0010 Local reconstruction error 411.28 1689.81 36.36 2.0010 Random priorities (three draws) 286.87 788.76 36.31 2.0011 Llama-2-13B Short-Depth Response Scoring 8.27 14.34 47.67 2.0002 Local reconstruction error 138.92 780.43 36.52 2.0006 Random priorities (three draws) 250.37 570.01 36.79 2.0006
+> Notes. All configurations use candidate bits {1,2,3}with Full-Depth Allocation disabled and per-row range refinement applied to W1/W2. Random baselines are averaged over three draws.
+
+4.3 ABLATION STUDIES 
+
+Table 6 adds Full-Depth Allocation and per-row refinement to Short-Depth Response Scoring on Qwen3-8B, Qwen3-32B, and Llama-2-13B at 3 bit. The complete method leads each block, raising six-task accuracy by 2.16, 3.54, and 0.84 points. Appendix D then varies the allocation settings one at a time: moving the probe count K and the cap c changes the six-task average by at most 1.9 and 1.4 points and the C4 perplexity by at most 0.69 (0.03 on Qwen2.5-7B), so the reported 
+
+K = 8 and c = 0 .10 are near-best (Tables 16 and 17); the same appendix reports the scoring-signal control and the range and horizon diagnostics. At 2 bit the scoring comparison is sharper: the response score leads the local reconstruction error and random priorities by more than ten points of six-task average on both models (Table 7; see Appendix D for further experimental details). With Full-Depth Allocation disabled and range refinement fixed, this comparison isolates the scoring signal. Appendix F reports scaling and deployment; Appendix G, scoring and allocation diagnostics; Appendix H, robustness and additional comparisons. 
+
+# 5 CONCLUSION 
+
+DepthQuant allocates weight-only mixed precision using quantization errors’ propagated responses rather than local magnitude alone. Short-Depth Response Scoring constructs within-layer allocation paths from one-layer-deeper responses. Full-Depth Allocation uses model-output KL divergence to redistribute precision along these paths while preserving the total parameter-bit budget. Per-row range refinement then minimizes local weight-reconstruction error with the bit map fixed. This design combines short-depth sensitivity, full-depth allocation, and local reconstruction. Across eight models, DepthQuant ranks first or second in six-task accuracy in 14 of 16 reported model–budget settings, with gains up to 11.6 points at 2 bit, supporting effective quantization at very low precision. 10 Published as a conference paper at ICLR 2027 
+
+# AI U SE STATEMENT 
+
+Generative AI tools were used solely for language polishing, including improving grammar, clarity, and presentation. They were not used for generating research ideas, designing the methodology. All AI-assisted text was carefully reviewed and revised by the authors. The authors take full responsi-bility for the final content of this work. 
+
+# ETHICS STATEMENT 
+
+This work studies weight-only mixed-precision quantization for large language models and does not involve human-subject studies, collection of personal data, or deployment in sensitive application domains. We use publicly available pretrained models, datasets, and evaluation benchmarks follow-ing their respective licenses and standard research protocols. We do not identify additional ethical concerns specific to the proposed methodology. 
+
+# REPRODUCIBILITY STATEMENT 
+
+We provide the complete formulation of DepthQuant, including the scoring rule, the allocation pro-cess, and the per-row range search, in Section 3, together with its full procedure as Algorithm 1 in Appendix A and the proof of our theoretical result in Appendix B. All calibration and evaluation choices, including the group size, the candidate bit widths, the probe count, the redistribution cap, and the calibration sets, are documented in Section 4; Appendix C reports the full per-task results for every model and budget, Appendix D the parameter and horizon diagnostics behind the sensitivity analysis, and Appendix E the configuration and measured cost of the reported runs. Source code is included in the supplementary materials to facilitate reproduction. 
+
+# REFERENCES 
+
+Hicham Badri and Appu Shaji. Half-quadratic quantization of large machine learning models, November 2023. URL https://dropbox.github.io/hqq_blog/ .Zihan Chen, Bike Xie, Jundong Li, and Cong Shen. Adapting to any bit-width: Channel-wise mixed-precision quantization for LLMs. Transactions on Machine Learning Research(TMLR) ,2026. ISSN 2835-8856. Wenhua Cheng, Weiwei Zhang, Heng Guo, Haihao Shen, and Zaner Ma. SignRoundV2: Toward closing the performance gap in extremely low-bit post-training quantization for LLMs. arXiv preprint arXiv:2512.04746, 2026. Zihao Deng, Sayeh Sharify, Xin Wang, and Michael Orshansky. Mixed-precision quantization for deep vision models with integer quadratic programming. In 2025 62nd ACM/IEEE Design Au-tomation Conference (DAC) , pp. 1–7, 2025. Zhen Dong, Zhewei Yao, Daiyaan Arfeen, Amir Gholami, et al. HAWQ-V2: Hessian aware trace-weighted quantization of neural networks. In Advances in Neural Information Processing Sys-tems(NIPS) , volume 33, pp. 18518–18529. Curran Associates, Inc., 2020. Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. GPTQ: Accurate post-training quantization for generative pre-trained transformers. arXiv preprint arXiv:2210.17323, 2023. Leo Gao, Jonathan Tow, Stella Biderman, Sid Black, Anthony DiPofi, Charles Foster, Laurence Golding, Jeffrey Hsu, Kyle McDonell, Niklas Muennighoff, Jason Phang, Laria Reynolds, Eric Tang, Anish Thite, Ben Wang, Kevin Wang, and Andy Zou. A framework for few-shot language model evaluation. Zenodo, 2021. Gemma Team, Morgane Riviere, Shreya Pathak, Pier Giuseppe Sessa, et al. Gemma 2: Improving open language models at a practical size. arXiv preprint arXiv:2408.00118, 2024. Aaron Grattafiori, Abhimanyu Dubey, Abhinav Jauhri, et al. The Llama 3 herd of models. arXiv preprint arXiv:2407.21783, 2024. 11 Published as a conference paper at ICLR 2027 Ziyi Guan, Hantao Huang, Yupeng Su, Hong Huang, Ngai Wong, and Hao Yu. APTQ: Attention-aware post-training mixed-precision quantization for large language models. In Proceedings of the 61st ACM/IEEE Design Automation Conference(DAC) , 2024. doi: 10.1145/3649329.3658498. Junchen Hao, Weikang Meng, Yingjian Li, and Zheng Zhang. TOM-Pruning: Target-aware output manifold for LLM pruning. In Proc. of the Advances in Neural Information Processing Systems (NeurIPS) , 2026. Wei Huang, Haotong Qin, Yangdong Liu, Yawei Li, Qinshuo Liu, Xianglong Liu, Luca Benini, Michele Magno, Shiming Zhang, and Xiaojuan Qi. SliM-LLM: Salience-driven mixed-precision quantization for large language models. In Proceedings of the International Conference on Ma-chine Learning (ICML) , volume 267, pp. 25672–25692, 2025a. Yuanqing Huang, Zhenhong Sun, Yuan Zhang, Haoyu Pan, Xiuyu Sun, and Hao Li. AutoMixQ: Automatic mixed-precision quantization for deploying bit-efficient LLMs, 2025b. URL https: //openreview.net/forum?id=nW5Z8F2iOY .Michael F. Hutchinson. A stochastic estimator of the trace of the influence matrix for laplacian smoothing splines. Communications in Statistics - Simulation and Computation , 18(3):1059– 1076, 1989. Angelos Katharopoulos, Apoorv Vyas, Nikolaos Pappas, and Franc ¸ois Fleuret. Transformers are RNNs: Fast autoregressive transformers with linear attention. In Proceedings of the International Conference on Machine Learning (ICML) , volume 119, pp. 5156–5165, 2020. Jinuk Kim, Marwa El Halabi, Wonpyo Park, Clemens Js Schaefer, Deokjae Lee, Yeonhong Park, Jae W. Lee, and Hyun Oh Song. GuidedQuant: Large language model quantization via exploiting end loss guidance. In Proceedings of the International Conference on Machine Learning (ICML) ,volume 267, pp. 30011–30037. PMLR, 2025. Sehoon Kim, Coleman Richard Charles Hooper, Amir Gholami, Zhen Dong, Xiuyu Li, Sheng Shen, Michael W. Mahoney, and Kurt Keutzer. SqueezeLLM: Dense-and-sparse quantization. In Pro-ceedings of the International Conference on Machine Learning (ICML) , volume 235, pp. 23901– 23923. PMLR, 2024. Sangjun Lee, Seung-taek Woo, Jun-gyu Jin, Changhun Lee, and Eunhyeok Park. AMQ: Enabling AutoML for mixed-precision weight-only quantization of large language models. In Proceedings of the Conference on Empirical Methods in Natural Language Processing (EMNLP) , pp. 35532– 35550, 2025. Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen Wang, Guangxuan Xiao, Xingyu Dang, Chuang Gan, and Song Han. AWQ: activation-aware weight quantization for on-device LLM compression and acceleration. In Proceedings of Machine Learning and Systems(MLSys) , volume 6, pp. 87–100, 2024. Yuexiao Ma, Taisong Jin, Xiawu Zheng, Yan Wang, Huixia Li, Yongjian Wu, Guannan Jiang, Wei Zhang, and Rongrong Ji. OMPQ: Orthogonal mixed precision quantization. In Proceedings of the AAAI Conference on Artificial Intelligence (AAAI) , volume 37, pp. 9029–9037, 2023. Weikang Meng, Yadan Luo, Xin Li, Dongmei Jiang, and Zheng Zhang. PolaFormer: Polarity-aware linear attention for vision transformers. In Proc. of the International Conference on Learning Representations (ICLR) , 2025. Weikang Meng, Liangyu Huo, Yadan Luo, Jiawen Guan, Jingyi Zhang, Yingjian Li, and Zheng Zhang. STILL: Selecting tokens for intra-layer hybrid attention to linearize LLMs. In Proc. of the Advances in Neural Information Processing Systems (NeurIPS) , 2026a. Weikang Meng, Yadan Luo, Liangyu Huo, Yingjian Li, Yaowei Wang, Xin Li, and Zheng Zhang. Norm ×Direction: Restoring the missing query norm in vision linear attention. In Proc. of the International Conference on Machine Learning (ICML) , 2026b. Weikang Meng, Yadan Luo, Liangyu Huo, Yingjian Li, Yaowei Wang, Zheng Zhang, and Heng Tao Shen. PolaFormer++: Polarity-aware linear attention with channel-wise spikiness. IEEE Trans-actions on Pattern Analysis and Machine Intelligence (TPAMI) , 2026c. 12 Published as a conference paper at ICLR 2027 Stephen Merity, Caiming Xiong, James Bradbury, et al. Pointer sentinel mixture models. In Pro-ceedings of the International Conference on Learning Representations (ICLR) , 2017. Ashitabh Misra, Madhav Agrawal, Arham Jain, and Tarek Abdelzaher. MixQuant: Adaptive mixed-precision quantization for large language models. arXiv preprint arXiv:2607.23047, 2026. Markus Nagel, Rana Ali Amjad, Mart Van Baalen, Christos Louizos, and Tijmen Blankevoort. Up or down? adaptive rounding for post-training quantization. In Proceedings of the International Conference on Machine Learning (ICML) , volume 119, pp. 7197–7206, 2020. Md. Mehrab Hossain Opi, Robiul Islam Ryad, and Md. Umar Faruk. MixFrag: Fragility-guided mixed-precision post-training quantization for vision transformers. arXiv preprint arXiv:2607.28589, 2026. Colin Raffel, Noam Shazeer, Adam Roberts, Katherine Lee, Sharan Narang, Michael Matena, Yanqi Zhou, Wei Li, and Peter J. Liu. Exploring the limits of transfer learning with a unified text-to-text transformer. Journal of Machine Learning Research(JMLR) , 21(140):1–67, 2020. Wenqi Shao, Mengzhao Chen, Zhaoyang Zhang, Peng Xu, Lirui Zhao, Zhiqian Li, Kaipeng Zhang, Peng Gao, Yu Qiao, and Ping Luo. OmniQuant: Omnidirectionally calibrated quantization for large language models. In Proceedings of the International Conference on Learning Representa-tions (ICLR) , volume 2024, pp. 45472–45496, 2024. Mingjie Sun, Zhuang Liu, Anna Bair, and J. Zico Kolter. A simple and effective pruning approach for large language models. In Proceedings of the International Conference on Learning Repre-sentations (ICLR) , 2024. Hugo Touvron, Louis Martin, Kevin Stone, Peter Albert, Amjad Almahairi, Yasmine Babaei, Niko-lay Bashlykov, Soumya Batra, Prajjwal Bhargava, Shruti Bhosale, et al. Llama 2: Open founda-tion and fine-tuned chat models. arXiv preprint arXiv:2307.09288, 2023. An Yang, Anfeng Li, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen Yu, Chang Gao, Chengen Huang, Chenxu Lv, et al. Qwen3 technical report. arXiv preprint arXiv:2505.09388, 2025. Zhangyang Yao, Haiyan Zhao, Haoyu Wang, and Xu Han. GAMMA: Global bit allocation for mixed-precision models under arbitrary budgets. arXiv preprint arXiv:2605.18475, 2026. Jingyang Yuan, Huazuo Gao, Damai Dai, Junyu Luo, Liang Zhao, Zhengyan Zhang, Zhenda Xie, Yuxing Wei, Lean Wang, Zhiping Xiao, Yuqing Wang, Chong Ruan, Ming Zhang, Wenfeng Liang, and Wangding Zeng. Native Sparse Attention: Hardware-aligned and natively trainable sparse attention. In Proceedings of the Annual Meeting of the Association for Computational Linguistics (ACL) , pp. 23078–23097, 2025. Zhen Zheng, Xiaonan Song, and Chuanjie Liu. MixLLM: LLM quantization with global mixed-precision between output-features and highly-efficient system design. In Proceedings of Machine Learning and Systems(MLSys) , volume 8, pp. 1771–1785, 2026. 13 Published as a conference paper at ICLR 2027 
+
+# APPENDIX CONTENTS 
+
+• A Full Procedure. Three-stage pseudocode. • B Proof of Lemma 1. 
+
+• C Per-task Zero-shot Results. Detailed results across eight models. • D Additional Ablation Results. Parameter studies and diagnostic experiments. • E Implementation and Cost. Implementation details and computational costs. • F Runtime and Scaling. Offline cost, 70B results, and packed inference. • G Scoring and Allocation Validation. Ranking, joint quantization, and budget resolution. • H Robustness and Additional Comparisons. Seeds, common backends, baselines, and MMLU. 
+
+# A FULL PROCEDURE 
+
+Algorithm 1 lists the three stages of the method in the order in which they are executed. Short-Depth Response Scoring (Stage 1) scores every candidate by the propagated response of its perturbation and freezes one allocation path per layer together with the Stage-1 state; Full-Depth Allocation (Stage 2) prices the reachable budget states at the model output and moves bits between layers, keeping the parameter-bit count of the resulting map exactly equal to the count frozen in Stage 1; the per-row range refinement (Stage 3) searches the quantization parameters of each assigned output row on the fixed range grid. Algorithm 1: DepthQuant 
+
+Input: FP model f ; calibration data D; candidate bits B; requested average ¯breq ; probe count K; cap c;range grid T
+
+Output: quantized model and its parameter-bit count 
+
+Stage 1: Short-Depth Response Scoring 
+
+foreach layer ℓ do foreach precision unit g and candidate bit b ∈ B do 
+
+build the candidate perturbation uℓ,g,b 
+
+propagate it over the measurement horizon estimate its propagated response ˆ︁ Cℓ,g (b) with K probes build the allocation path πℓ by greedy gain per added bit select the Stage-1 state of πℓ nearest the requested budget freeze the paths and their parameter-bit count B1
+
+Stage 2: Full-Depth Allocation at the model output 
+
+foreach layer ℓ do 
+
+collect the reachable states on πℓ with |˜︁ bℓ,s − ¯breq | ≤ c, together with the Stage-1 state 
+
+foreach such state s do 
+
+measure the response kℓ,s at the model output, with all other layers in full precision solve the exact-budget selection (12) and apply the chosen maps 
+
+Stage 3: per-row range refinement 
+
+foreach output row r of each assigned unit whose bit class is searched in this configuration do 
+
+pick τ ∈ T minimizing the row’s local weight-reconstruction error refit that row’s affine scale, zero-point, and codes 
+
+# B PROOF OF LEMMA 1
+
+Throughout this appendix, model weights, calibration examples, candidate perturbations, and lin-earization points are fixed. Expectations are therefore only over the Rademacher probes. Fix a candidate (ℓ, g, b ) and a calibration example n, and abbreviate 
+
+u(n) = u(n)
+
+> ℓ,g,b
+
+, J(n) = J(n)
+
+> ℓ,g →e
+
+, v(n) = J(n)u(n). (14) 14 Published as a conference paper at ICLR 2027 The coordinates of a Rademacher vector ξn,k are independent, have zero mean, and have unit second moment. Consequently, E[ξn,k ξ⊤
+
+> n,k
+
+] = I, and 
+
+Eξ[︂(︁ ξ⊤
+
+> n,k
+
+v(n))︁ 2]︂ = ( v(n))⊤Eξ [ξn,k ξ⊤
+
+> n,k
+
+]v(n)
+
+= ∥v(n)∥22. (15) Linearity of expectation, rather than probe independence, is sufficient to average this identity over the N examples and K probes. Hence 
+
+Eξ [ˆ︁ Cℓ,g (b)] = 1
+
+N K 
+
+> N
+
+∑︂ 
+
+> n=1
+> K
+
+∑︂ 
+
+> k=1
+
+Eξ[︂(︁ ξ⊤
+
+> n,k
+
+v(n))︁ 2]︂ 
+
+= 1
+
+N
+
+> N
+
+∑︂ 
+
+> n=1
+
+∥v(n)∥22 = Cℓ,g (b), (16) which is Equation 9. The projected response does not require materializing either J(n) or v(n), because 
+
+ξ⊤
+
+> n,k
+
+v(n) = ξ⊤
+
+> n,k
+
+J(n)u(n) =(︁ (J(n))⊤ξn,k )︁ ⊤u(n). (17) Reverse-mode differentiation evaluates (J(n))⊤ξn,k as one vector–Jacobian product. Sharing a probe between candidates therefore changes their covariance but not this candidate-wise expecta-tion. 
+
+# C PER -TASK ZERO -SHOT RESULTS 
+
+The panels below give the per-task detail of the main results: one panel per model, grouped by model family, each covering every budget at which that model is reported. Rows are grouped by requested average precision and the first row of a panel is the full-precision reference, which does not participate in the ranking. The requested averages follow Section 4, where AMQ is reported at its native effective budgets of 2.75 and 3.25 bit. Within a model and budget, bold and underlined values are the best and second-best results and the shaded row is DepthQuant.The average-2-bit rows belong to the stress test of Section 4; the 2-bit rows compare uniform RTN and GPTQ, SliM’s native low-bit configuration, and DepthQuant. Table 39 reports uniform SignRoundV2 W2A16. The Avg. column is the unweighted mean of the six task scores, computed before rounding. Corresponding perplexities are in Tables 2 and 4. Table 8: Per-task zero-shot results for Qwen3-4B. 
+
+Avg. bit Method Zero-shot accuracy (%) ARC-C ARC-E Hella. PIQA Wino. BoolQ Avg. 16 FP reference 54 .10 78 .62 68 .45 74 .92 66 .14 85 .11 71 .22 
+
+2 RTN 26.02 27 .06 26 .64 52 .07 50 .28 40 .61 37 .11 
+
+2 GPTQ 25 .17 26 .60 26 .45 52 .56 52.17 41 .47 37 .40 
+
+2 SliM 25 .68 39.35 39.70 60.28 52 .09 47.49 44.10 2 DepthQuant 29.69 49.54 44.63 64.96 56.35 61.93 51.18 
+
+2.5 SignRoundV2 38.91 63.09 52 .23 69.91 59.59 78.87 60.43 2.5 AMQ 35 .75 56 .27 52.24 68 .39 57 .38 78 .13 58 .03 
+
+2.5 DepthQuant 45.65 68.94 58.30 71.93 61.17 83.18 64.86 
+
+3 RTN 37 .20 60 .06 55 .35 69 .53 56 .51 74 .53 58 .86 
+
+3 GPTQ 41 .98 65 .19 62 .37 72 .36 61 .33 75 .57 63 .13 
+
+3 SliM 44 .28 66 .16 62.87 72.85 61 .48 82 .05 64 .95 
+
+3 SignRoundV2 45.82 66 .20 61 .57 72 .80 64.56 82.17 65.52 3 AMQ 44 .62 66.41 61 .25 72 .80 60 .77 81 .65 64 .59 
+
+3 DepthQuant 47.70 71.00 64.24 74.27 63.06 83.94 67.37 
+
+15 Published as a conference paper at ICLR 2027 Table 9: Per-task zero-shot results for Qwen3-8B. 
+
+Avg. bit Method Zero-shot accuracy (%) ARC-C ARC-E Hella. PIQA Wino. BoolQ Avg. 16 FP reference 56 .48 80 .93 74 .93 77 .69 67 .72 86 .61 74 .06 
+
+2 RTN 26 .79 24 .58 26 .24 52 .07 50 .43 44 .95 37 .51 
+
+2 GPTQ 26 .37 27 .44 29 .44 51 .52 47 .83 42 .23 37 .47 
+
+2 SliM 26.96 37.54 43.09 60.17 52.96 55.57 46.05 2 DepthQuant 33.62 57.70 51.15 67.52 58.33 74.40 57.12 
+
+2.5 SignRoundV2 44.80 73.57 59 .62 73.67 64.48 80.31 66.07 2.5 AMQ 41 .55 66 .33 62.50 72 .36 60 .93 84.56 64 .70 
+
+2.5 DepthQuant 46.08 73.15 65.72 73.56 63.77 78 .99 66.88 
+
+3 RTN 47 .95 71 .30 66 .08 73 .50 61 .25 79 .36 66 .57 
+
+3 GPTQ 50 .77 72 .73 70 .40 75 .08 64 .25 83 .85 69 .51 
+
+3 SliM 44 .37 65 .53 69 .87 74 .76 66 .14 84 .43 67 .52 
+
+3 SignRoundV2 54.10 79.08 68 .09 75 .63 67.09 85.87 71.64 3 AMQ 51 .37 75 .97 70.50 76.71 63 .77 84 .71 70 .51 
+
+3 DepthQuant 53.07 77.36 71.68 77.42 67.40 84.74 71.95 
+
+Table 10: Per-task zero-shot results for Qwen3-32B. 
+
+Avg. bit Method Zero-shot accuracy (%) ARC-C ARC-E Hella. PIQA Wino. BoolQ Avg. 16 FP reference 60 .84 82 .91 82 .65 81 .77 73 .01 86 .39 77 .93 
+
+2 RTN 26 .54 30 .51 30 .35 53 .32 50 .67 39 .63 38 .50 
+
+2 GPTQ 27 .05 32 .58 40 .44 55 .44 51 .07 52 .72 43 .22 
+
+2 SliM 35.41 49.54 61.76 67.08 60.77 72.81 57.90 2 DepthQuant 48.89 71.63 70.04 74.10 66.30 85.96 69.49 
+
+2.5 SignRoundV2 54.78 78.54 72 .98 77 .53 71.67 87.06 73.76 2.5 AMQ 54 .44 78.62 74.06 77.64 65 .27 74 .65 70 .78 
+
+2.5 DepthQuant 57.42 78 .28 78.42 78.56 71.27 86.42 75.06 
+
+3 RTN 52 .30 73 .32 67 .57 74 .70 64 .96 80 .98 68 .97 
+
+3 GPTQ 55 .89 75 .88 78 .61 78 .84 68 .67 86 .02 73 .98 
+
+3 SliM 59.64 79 .97 80.44 80.69 70 .96 82 .60 75 .72 
+
+3 SignRoundV2 58 .11 80.09 76 .75 79 .00 72.77 87.95 75.78 3 AMQ 56 .66 80.09 79 .14 79 .33 71 .82 83 .98 75 .17 
+
+3 DepthQuant 59.98 81.19 80.83 79.38 72.61 86.82 76.80 
+
+Table 11: Per-task zero-shot results for Qwen2.5-7B. 
+
+Avg. bit Method Zero-shot accuracy (%) ARC-C ARC-E Hella. PIQA Wino. BoolQ Avg. 16 FP reference 50 .85 77 .44 78 .96 79 .76 72 .93 84 .68 74 .10 
+
+2 RTN 25 .68 25 .29 25 .27 50 .00 51 .30 52 .45 38 .33 
+
+2 GPTQ 25 .00 33 .38 36 .23 55 .71 51 .30 46 .15 41 .29 
+
+2 SliM 27.39 42.80 46.43 61.86 55.72 57.68 48.65 2 DepthQuant 34.47 60.82 55.72 70.46 61.01 64.01 57.75 
+
+2.5 SignRoundV2 44 .20 69 .44 66 .45 75 .19 68.75 79.14 67 .20 
+
+2.5 AMQ 45.73 71.30 70.87 76.99 65 .51 74 .62 67.50 2.5 DepthQuant 47.95 74.24 71.37 77.97 68.03 77.55 69.52 
+
+3 RTN 46 .93 68 .77 69 .22 75 .24 64 .72 77 .13 67 .00 
+
+3 GPTQ 47 .44 72 .81 75 .30 78 .29 66 .85 81 .35 70 .34 
+
+3 SliM 52.65 79.42 74 .71 78 .07 67 .40 77 .49 71 .62 
+
+3 SignRoundV2 49 .40 76.73 72 .98 77 .75 70.40 82 .63 71.65 3 AMQ 47 .35 72 .60 75.54 79.11 67 .64 83.27 70 .92 
+
+3 DepthQuant 50.68 76 .56 76.24 79.16 71.03 84.22 72.98 
+
+16 Published as a conference paper at ICLR 2027 Table 12: Per-task zero-shot results for Qwen2.5-14B. 
+
+Avg. bit Method Zero-shot accuracy (%) ARC-C ARC-E Hella. PIQA Wino. BoolQ Avg. 16 FP reference 58 .87 79 .12 82 .90 82 .05 75 .37 85 .20 77 .25 
+
+2 RTN 27 .22 25 .13 26 .67 51 .96 50 .28 44 .92 37 .70 
+
+2 GPTQ 24 .49 34 .60 35 .93 56 .75 53 .35 50 .31 42 .57 
+
+2 SliM 32.76 54.25 53.51 67.85 59.27 63.00 55.11 2 DepthQuant 39.76 66.08 63.29 73.34 64.72 75.75 63.82 
+
+2.5 SignRoundV2 49 .23 76 .30 71 .02 77 .09 71.98 79.51 70 .86 
+
+2.5 AMQ 51.54 77.78 75.18 79.43 71 .35 72 .57 71.31 2.5 DepthQuant 52.65 78.70 76.93 79.82 73.40 84.13 74.27 
+
+3 RTN 54 .78 77 .10 77 .96 79 .05 70 .96 81 .16 73 .50 
+
+3 GPTQ 54 .18 81 .06 79 .30 79 .54 73 .88 83.70 75 .28 
+
+3 SliM 54 .95 80 .35 79.91 81.50 75.61 82 .84 75 .86 
+
+3 SignRoundV2 49 .66 74 .62 75 .13 79 .16 74 .59 82 .72 72 .65 
+
+3 AMQ 57.25 82.28 79.91 80 .58 74 .43 83.91 76.39 3 DepthQuant 58.02 82.58 80.24 80.96 75.53 81 .56 76.48 
+
+Table 13: Per-task zero-shot results for Llama-3.1-8B. 
+
+Avg. bit Method Zero-shot accuracy (%) ARC-C ARC-E Hella. PIQA Wino. BoolQ Avg. 16 FP reference 54 .95 82 .45 79 .33 81 .12 74 .51 83 .12 75 .91 
+
+2 RTN 23 .81 26.09 26.27 50 .92 48 .15 39 .57 35 .80 
+
+2 GPTQ 26.45 25 .17 25 .93 50 .76 48 .86 42.32 36.58 2 SliM 24.66 26.09 25 .91 51.96 50.51 37 .83 36 .16 
+
+2 DepthQuant 21 .33 34.13 32.14 55.88 52.33 51.10 41.15 
+
+2.5 SignRoundV2 43.77 70 .54 66 .27 74.92 67 .09 78.53 66.85 
+
+2.5 AMQ 44.11 70.96 68.25 75.19 69.06 73 .24 66.80 2.5 DepthQuant 42 .75 70.54 66.44 74 .70 68.03 77.92 66 .73 
+
+3 RTN 45 .05 70 .75 71 .01 75 .19 67 .25 73 .43 67 .11 
+
+3 GPTQ 42 .58 70 .24 70 .53 73 .94 69 .38 72 .84 66 .59 
+
+3 SliM 41 .89 68 .94 71 .39 76 .50 68 .59 75 .14 67 .07 
+
+3 SignRoundV2 50 .26 73 .86 71 .01 76 .66 71.67 81.47 70 .82 
+
+3 AMQ 50.60 77.57 74.75 78.84 70 .72 79 .30 71.96 3 DepthQuant 52.05 77.69 74.41 78.18 72.93 80.00 72.54 
+
+Table 14: Per-task zero-shot results for Llama-2-13B. 
+
+Avg. bit Method Zero-shot accuracy (%) ARC-C ARC-E Hella. PIQA Wino. BoolQ Avg. 16 FP reference 48 .81 76 .47 79 .66 80 .25 72 .45 82 .14 73 .30 
+
+2 RTN 23 .89 29 .76 34 .10 55 .11 48 .78 44 .53 39 .36 
+
+2 GPTQ 26.28 27 .31 32 .00 52 .94 47 .91 50 .55 39 .50 
+
+2 SliM 25 .51 43.01 45.54 62.02 53.43 64.31 48.97 2 DepthQuant 32.08 54.21 51.62 65.40 54.30 69.33 54.49 
+
+2.5 SignRoundV2 42 .41 71.89 72.22 77.04 71.03 80.15 69.12 2.5 AMQ 43.94 70 .92 75.18 77.48 70.80 79 .94 69.71 
+
+2.5 DepthQuant 43.17 71.04 71 .91 76 .61 69 .77 80.46 68 .83 
+
+3 RTN 46 .25 73 .48 77 .24 78 .84 71 .59 78 .81 71 .03 
+
+3 GPTQ 48.38 74 .83 76 .83 79.54 72.30 77 .86 71 .62 
+
+3 SliM 44 .71 73 .78 76 .48 79 .05 70 .96 78 .35 70 .55 
+
+3 SignRoundV2 47 .18 75.08 77.36 79 .11 70 .40 81.35 71 .75 
+
+3 AMQ 47 .44 74 .33 77.76 79.49 72.38 81.31 72.12 
+
+3 DepthQuant 47.95 76.73 77 .13 79 .16 71 .19 80 .46 72.10 
+
+17 Published as a conference paper at ICLR 2027 Table 15: Per-task zero-shot results for Gemma-2-9B.                                                                                                                         
+
+> Avg. bit Method Zero-shot accuracy (%) ARC-C ARC-E Hella. PIQA Wino. BoolQ Avg. 16 FP reference 65 .70 88 .17 79 .86 83 .03 74 .11 84 .37 79 .21
+> 2RTN 23 .55 31 .19 34 .12 55 .66 49 .33 48 .13 40 .33
+> 2GPTQ 28 .50 41 .92 46 .83 62 .57 56 .99 53 .15 48 .33
+> 2SliM 29.95 54.50 52.62 67.25 63.69 67.55 55.93 2DepthQuant 35.15 67.72 57.68 71.27 63.30 68.38 60.58
+> 2.5 SignRoundV2 51 .37 80.72 72.21 79.11 70.96 80.70 72.51 2.5 AMQ 51.88 79 .12 71 .58 78.29 70 .17 72 .81 70 .64
+> 2.5 DepthQuant 52.05 79.63 73.22 78 .24 71.82 84.34 73.22
+> 3RTN 60.15 83 .88 75 .06 79 .82 73 .01 80 .49 75 .40
+> 3GPTQ 61.77 85.27 77.27 80 .69 73 .24 83 .18 76.90 3SliM 59 .90 84 .97 76 .72 81.50 74.03 83 .15 76 .71
+> 3SignRoundV2 59 .98 86.41 76 .54 81 .50 72 .22 83.24 76 .65
+> 3AMQ 58 .62 83 .92 76 .62 80 .85 73 .64 82 .81 76 .08
+> 3DepthQuant 59 .56 84 .47 77.81 81.61 74.11 84.68 77.04
+
+# D ADDITIONAL ABLATION RESULTS 
+
+This appendix records the panels behind the sensitivity analysis of Section 4. They share the protocol of the main results: group size 128, the same calibration sets, and the same evaluation harness. In every panel, Wiki and C4 are WikiText-2 and C4 perplexity ( ↓) and ZS is the six-task zero-shot average in percent ( ↑); Tables 19 and 20 report ZS only. We write d for the depth of the response measurement, counted in layers. The reported configuration fixes K = 8 shared probes, a redistribution cap of c = 0 .10 , a horizon of d = 2 , and a per-row range search. The panels below vary one setting at a time at a requested average of 3 bit: first the probe count and the redistribution cap on Qwen2.5-7B and Llama-3.1-8B (Tables 16 and 17), then the horizon and the range rule (Table 18), which are kept separate because they change different quantities. Table 16: Probe count K on two models at a requested average of 3 bit. The shaded rows are the settings used for the reported results.                                
+
+> Model KWiki C4 ZS (%) Qwen2.5-7B 17.45 13.10 72.03 47.45 13.10 72.13 8 (reported) 7.45 13.10 72.98
+> 12 7.45 13.09 71.16 Llama-3.1-8B 17.33 13.00 71.88 47.43 13.27 72.03 8 (reported) 7.33 13.01 72.54
+> 12 7.35 13.69 72.32
+> Notes. Wiki and C4 are WikiText-2 and C4 perplexity ( ↓); ZS is the six-task zero-shot average ( ↑); bold marks the best value of each column. The four rows of a model come from one probe-count batch and share its range configuration, so the spread across the rows measures the sensitivity to the probe count as a setting.
+
+Table 19 separates the two refinements on the three models of Table 6: each stage contributes on its own and again on top of the other, so the ordering of Table 6 holds whichever stage is applied first. Table 20 asks whether the scoring signal itself matters. With the range refinement fixed and Full-Depth Allocation disabled, replacing the short-depth response score by the local reconstruction error of the same candidates lowers the six-task average of Llama-3.1-8B by 6.9 points at the same budget, and replacing it by random priorities lowers it by 11.5. The reference row of Table 20 is the reported scoring signal with the range refinement and without the allocation stage, and the three rows share the calibration set, the evaluation harness, and the realized parameter-bit total to within 
+
+0.001 .18 Published as a conference paper at ICLR 2027 Table 17: Redistribution cap c on two models at a requested average of 3 bit. The cap bounds the set of layer-budget states that Full-Depth Allocation may price (Section 3.3); the shaded rows are the settings used for the reported results.                          
+
+> Model cWiki C4 ZS (%) Qwen2.5-7B 0.05 7.48 13.12 71.79 0.10 (reported) 7.45 13.10 72.98 0.15 7.45 13.10 73.14
+> Llama-3.1-8B 0.05 7.31 12.65 71.66 0.10 (reported) 7.33 13.01 72.54
+> 0.15 7.34 13.07 71.55
+> Notes. Wiki and C4 are WikiText-2 and C4 perplexity ( ↓); ZS is the six-task zero-shot average ( ↑); bold marks the best value of each column. The three rows of a model come from one cap batch and share its range configuration.
+
+Table 18: Measurement-horizon and range-rule diagnostics at a requested average of 3 bit.                                                   
+
+> (A) Horizon dof the response measurement, counted in layers, with the reported design at d= 2 (the remainder of the source layer and the next layer). Model dWiki C4 ZS (%) Qwen3-4B 114.64 21.60 67.79 2 (reported) 14.50 21.54 67.37 414.56 21.54 67.77 Qwen2.5-7B 17.41 13.04 72.21 2 (reported) 7.45 13.10 72.98 47.46 13.12 71.60
+> (B) Row-wise search against fixed per-bit range factors on Qwen2.5-7B: each factor is the mean selection of the per-row search, rounded to the grid; both rows keep the same bit map. Range rule Wiki C4 ZS (%) Fixed factor per bit ( .625 /. 825 /. 950 )7.55 13.82 72.86 Per-row search (reported) 7.45 13.10 72.98
+> Notes. Wiki and C4 are perplexity ( ↓) and ZS is the six-task zero-shot average ( ↑). In (A) the reported rows are the main-table entries for the same model and budget; the panel characterizes the horizon rather than establishing a universal optimum, since the reported d= 2 has the highest six-task average on Qwen2.5-7B but not on Qwen3-4B, where d= 1 and d= 4 are higher. In (B) the comparison is between a per-row choice and one shared factor per bit class.
+
+Table 21 measures the same comparison at the model output: for each configuration it reports the divergence between the full-precision output distribution and that of the jointly quantized model, so the ordering of the two stages can be read on the deployed object and not only on a single layer. Table 7 repeats the comparison at a requested average of 2 bit, where the per-row range refinement is fixed on W1/W2 and only the signal that ranks the candidates changes: on both models the response score leads the local reconstruction error and the average of three random draws by more than ten points of six-task average. The allocation ranks maps by the priced objective, a sum of isolated per-layer divergences in which only one layer is quantized at a time, whereas the maps we deploy quantize every layer at once, so the quantity of interest is their joint divergence. Table 22 checks whether the cheap objective orders maps in the same way as that measured divergence. On Qwen3-32B at a requested average of 3 bit we build five maps on the same frozen allocation path, using four random priority orders and one reversed order; the path admits its candidate changes one at a time, so a different order gives a different map at the same budget. For each map we report the priced objective and the divergence of the quantized model. The five maps share one candidate domain, the same GPTQ backend, and the same parameter-bit total ( 93 ,627 ,613 ,184 bits, realized 3.0003 ); the range search is left off, so both scores are read on the same objects. Within this domain the two measures order the five maps identically (Spearman and Kendall both 1.0, with no discordant pair), so the cheap objective does 19 Published as a conference paper at ICLR 2027 Table 19: Component analysis at a requested average of 3 bit with the two stages separated. Each block starts from Short-Depth Response Scoring and adds the stage or stages named in its configu-ration column; ∆ is the complete method minus Short-Depth Response Scoring alone. 
+
+Model Configuration ZS (%) ∆
+
+Qwen3-8B Short-Depth Response Scoring 69.79 
+
++ Full-Depth Allocation 69.99 
+
++ per-row range refinement 70.94 
+
++ Full-Depth Allocation and per-row range refine-ment (DepthQuant) 
+
+71.95 +2 .16 
+
+Qwen3-32B Short-Depth Response Scoring 73.26 
+
++ Full-Depth Allocation 74.55 
+
++ per-row range refinement 76.04 
+
++ Full-Depth Allocation and per-row range refine-ment (DepthQuant) 
+
+76.80 +3 .54 
+
+Llama-2-13B Short-Depth Response Scoring 71.26 
+
++ Full-Depth Allocation 71.32 
+
++ per-row range refinement 71.35 
+
++ Full-Depth Allocation and per-row range refine-ment (DepthQuant) 
+
+72.10 +0 .84 
+
+Notes. All entries are the six-task zero-shot average in percent ( ↑). The four configurations of a block share the requested average of 3 bit and the total parameter-bit budget: Full-Depth Allocation moves bits between layers under a fixed total, and the per-row range refinement leaves the bit map unchanged. The complete method is the main-table entry for the same model and budget, and the other three configurations use the same calibration set and evaluation protocol. 
+
+Table 20: Scoring-signal control on Llama-3.1-8B at a requested average of 3 bit. All three rows hold the per-row range refinement fixed with Full-Depth Allocation disabled, so the comparison isolates the signal that ranks the candidate precision. 
+
+Scoring signal ZS (%) ∆
+
+Short-Depth Response Scoring 71.95 —Local reconstruction error 65.03 −6.92 
+
+Random priorities 60.44 −11 .51 
+
+Notes. Six-task zero-shot average ( ↑); ∆ is relative to the reported signal. The three rows share the calibration set, the evaluation harness, and the realized parameter-bit total to within 0.001 . “Local reconstruction error” scores a candidate by the reconstruction error of the corresponding module output, and “random priorities” draws a fixed random priority per group, so both rank the candidates from information available within the module. 
+
+Table 21: Output-distribution divergence at a requested average of 3 bit. Each block lists the four configurations of the two stages. 
+
+Model Configuration KL (nats/token) Qwen3-32B Short-Depth Response Scoring 0.2206 
+
++ Full-Depth Allocation 0.2064 
+
++ per-row range refinement 0.1564 
+
++ Full-Depth Allocation and per-row range refine-ment (DepthQuant) 
+
+0.1495 
+
+Qwen3-8B Short-Depth Response Scoring 0.1840 
+
++ Full-Depth Allocation 0.1759 
+
++ per-row range refinement 0.1377 
+
++ Full-Depth Allocation and per-row range refine-ment (DepthQuant) 
+
+0.1360 Notes. The divergence is measured from the full-precision model to the quantized model over the full vocabulary, on 64 held-out WikiText-2 validation windows (131,008 predicted positions) whose normalized lines do not overlap the calibration set; lower is better. The four configurations of a block share the parameter-bit total, the calibration set, and the evaluation protocol, and the complete method attains the lowest divergence in each block. 
+
+20 Published as a conference paper at ICLR 2027 not mislead the selection here. The reported allocation is not in the ranking, because it minimizes the priced objective by construction; its measured divergence is 0.2064 , below all five probes. Table 22: Ordering check for the priced objective on Qwen3-32B at a requested average of 3 bit.              
+
+> Map Priced objective Output divergence random1 0.4301 0.2150 random3 0.4313 0.2191 random0 0.4313 0.2198 random2 0.4402 0.2203 reverse 0.4789 0.2412
+> Notes. The two columns are not on one scale: the objective sums one isolated cost per layer, whereas the divergence is measured once on the whole model, so only their order is compared. The divergence is measured as in Table 21. The five maps are pre-registered probes chosen to spread the priced objective, so the table checks the ordering within one candidate domain rather than a population correlation.
+
+Because the allocation minimizes a sum of isolated layer costs, Table 23 measures how closely that sum follows the joint value when the corresponding layers are quantized together. Table 23: Additivity of the isolated costs on preselected layer pairs of Llama-2-13B. Divergences are in 10 −3 nats/token.                            
+
+> Budget Layer pair Sum of isolated Joint Relative deviation 3 bit 0, 1 0.5761 0.5758 −0.055%
+> 19, 20 3.6714 3.6837 +0 .335%
+> 0, 39 2.2422 2.2398 −0.108%
+> 2.5 bit 0, 1 1.2652 1.2663 +0 .094%
+> 19, 20 9.9951 10.3221 +3 .271%
+> 0, 39 6.6666 6.6664 −0.003%
+> Notes. For each pair the two layers are quantized independently under a full-precision prefix with the quantized weights held fixed, and the output divergence (full vocabulary, 64 held-out windows) is measured for each layer alone and for the two together. Five of the six pairs agree to within 0.34% ; the middle adjacent pair at the tighter budget differs by 3.27% . Because each layer is quantized on its own here, unlike the sequential pass that produces the reported models, and the divergence is averaged over windows, the agreement supports the sum as an ordering signal for small groups of layers rather than a bound on the deviation of a fully quantized network.
+
+Stage 1 ranks candidates by an estimated quantity rather than a measured one: the probe estimate, in first order, of how far quantizing one group moves the response at the observation point. Table 24 checks that estimate against a direct measurement. On an early and a late layer of each reported configuration we sample candidate groups—16 random groups per layer, plus up to four that the reported allocation actually raises—and record for every sampled candidate both its probe estimate and the change that the same depth-2 horizon produces when only that group is quantized by the same rule and the other weights stay in full precision. The allocation uses these numbers in two ways, so the audit reports two agreement measures. The first is the ordering: whether the candi-dates that the score ranks higher are also the ones that move the response more, which is what the allocation compares within a layer. Panel (A) gives this ordering for the response energy and for the marginal gain per added parameter bit, as Spearman ρ together with the overlap of the best three and five candidates, and panel (B) repeats the energy ρ separately for each bit width. The second is the magnitude, where a first-order estimate is loosest: the median relative error of the energy ranges from 11% to 56% . The ordering of the marginal gain, which is what the allocation ranks on, stays within ρ 0.979 –0.998 in every row, and the energy ordering is 0.972 –0.999 . Panel (B) separates the energy ρ by bit width: it is 0.935 or above for the one-, two-, and three-bit classes and weakens only in the four-bit class, where the perturbation is smallest ( ρ down to 0.669 ), so the property that the allocation relies on most is the one that the audit supports best. The audit is local—one group at a time, with the other weights in full precision—and every row is a separate configuration, so candidates are compared within a layer and rows not with one another. Table 25 asks the same question one step further out. The previous table compared the score with the change measured at the observation point; here it is compared with the divergence of the model output, which is the quantity Stage 2 prices. For each sampled candidate we quantize only that 21 Published as a conference paper at ICLR 2027 Table 24: Agreement between the short-depth score and the measured forward change at the obser-vation point, on sampled candidates. ρ is Spearman and each row is one reported configuration.                                                                                                                                                                  
+
+> (A) Response energy and marginal gain over all sampled candidates of a layer. Model Layer Energy ρGain ρGain top-3 Gain top-5 Rel. error Qwen3-4B (2 bit) 90.998 0.992 3/3 5/5 11.4% 27 0.999 0.994 2/3 4/5 16.7% Qwen2.5-7B (3 bit) 70.984 0.994 3/3 4/5 34.1% 21 0.985 0.989 3/3 5/5 36.7% Qwen3-8B (3 bit) 80.992 0.995 2/3 5/5 29.3% 24 0.994 0.998 3/3 5/5 27.9% Llama-3.1-8B (3 bit) 80.988 0.995 3/3 4/5 35.1% 24 0.972 0.979 1/3 5/5 55.5% Gemma-2-9B (2 bit) 10 0.997 0.995 2/3 5/5 13.3% 31 0.996 0.992 2/3 3/5 18.4% Gemma-2-9B (3 bit) 10 0.985 0.994 3/3 4/5 37.8% 31 0.990 0.997 3/3 5/5 36.2%
+> (B) Energy ρby bit width; a dash marks a bit class that the requested budget does not use. Model Layer W1 W2 W3 W4 Qwen3-4B 90.991 0.989 0.995 —27 1.000 0.998 0.998 —Qwen2.5-7B 7—0.989 0.962 0.826 21 —0.991 0.935 0.770 Qwen3-8B 8—0.988 0.986 0.925 24 —0.985 0.988 0.956 Llama-3.1-8B 8—0.992 0.986 0.782 24 —0.983 0.980 0.669 Gemma-2-9B (2 bit) 10 0.994 0.983 0.958 —31 0.979 0.993 0.982 —Gemma-2-9B (3 bit) 10 —0.991 0.958 0.865 31 —0.994 0.982 0.890
+> Notes. Predicted values are the recorded probe estimates; measured values re-run the same depth-2 horizon with the group quantized by the same rule. Kendall’s τis 0.887 –0.982 for the energy and 0.905 –0.972 for the gain, with at most 5.6% of pairs discordant; the energy τfalls to 0.55 in the 4-bit subset, where the perturbation is smallest, and every sampled step reduces the measured response, so the audit concerns magnitudes and ordering. “Rel. error” is the median of |pred −meas |/meas (quartiles 5–34% ,11 –56% ,
+> 31 –76% ); the gain ordering stays within 0.929 –1.000 across bit-width pairs, and the output-injection path reproduces it to within 0.0021 in ρ.
+
+candidate’s group with the same quantizer as the audit, keep the other weights in full precision, and measure the divergence of the output distribution from the full-precision model on 64 held-out WikiText-2 windows. Each layer contributes 20 groups at three bit widths, so 60 candidates, and the second panel normalizes the adjacent-width difference by the parameters that the extra bit adds, which is the marginal gain per added parameter bit that the allocation ranks on (40 per layer). Both panels make the same comparison between two scores, the local reconstruction error of the candidate and its response score: panel (A) correlates each of them with the measured divergence for the energy, as Spearman ρ and Kendall τ , and panel (B) does the same for the marginal gain, as ρ together with the overlap of the five highest-ranked candidates. The response score leads in all four rows. For the energy, ρ is 0.975 –0.990 against 0.637 –0.895 and τ is 0.867 –0.924 against 
+
+0.473 –0.741 ; for the marginal gain, ρ is 0.967 –0.980 against 0.476 –0.881 and the top-5 overlap reaches 1.0 against 0.0–0.8. Four layers in two models are audited, each at its reported budget, so the rows are separate configurations and are not comparable with one another; the advantage is also not uniform in every subset, since on Qwen3-4B layer 27 the top-10 overlap is 0.8 for the response score against 0.9 for the local error. One group is perturbed at a time with the other weights in full precision, so this is a local diagnostic rather than a joint-quantization result. 22 Published as a conference paper at ICLR 2027 Table 25: Score against the whole-network output divergence, per sampled candidate.                                                       
+
+> (A) Response energy against the output divergence. Model Layer Spearman ρKendall τ
+> Local error Response score Local error Response score Qwen3-4B (2 bit) 90.803 0.989 0.611 0.922
+> 27 0.895 0.990 0.741 0.924
+> Qwen3-8B (3 bit) 80.637 0.976 0.473 0.867
+> 24 0.848 0.975 0.678 0.881 (B) Marginal gain per added parameter bit against the output divergence. Model Layer Spearman ρTop-5 overlap Local error Response score Local error Response score Qwen3-4B (2 bit) 90.514 0.967 0.6 1.0
+> 27 0.714 0.980 0.8 0.8 Qwen3-8B (3 bit) 80.476 0.967 0.0 0.8
+> 24 0.881 0.978 0.6 1.0 Notes. The candidate quantizer and the single-group protocol are those of Table 24, and the correlations of a row are pooled over the candidates of one layer.
+
+# E IMPLEMENTATION AND COST 
+
+This appendix records the configuration behind the reported results and the measured cost of the pipeline. 
+
+Configuration. DepthQuant uses group size 128, weight precisions 2, 3, 4 for the main compari-son and 1, 2, 3 at a requested average of 2 bit, GPTQ with block size 128, damping 0.01, asymmetric zero points, sequential updates, and BF16 weights. The RTN and GPTQ baselines use uniform RTN and GPTQ at the same group size, and the AMQ, SliM and SignRoundV2 rows are produced with the released configuration of each method, AMQ with its native AWQ quantizer. Calibration uses 128 WikiText-2 training sequences of 2048 tokens, and the allocation stage prices its states against the full-precision model on 96 additional WikiText-2 sequences of 512 tokens that do not overlap the Stage-1 calibration samples. We evaluate zero-shot accuracy on the six tasks of Section 4 with the native tokenizer configuration of each model. Model checkpoints are the public releases of the families in Tables 2 and 3, loaded through their native configuration files. All zero-shot numbers use a single harness revision ( 008fc2a2 ), and every baseline is run with its released configuration under the shared evaluation protocol. Accuracy is the normalized accuracy for ARC-Challenge, ARC-Easy, HellaSwag, and PIQA and the accuracy for WinoGrande and BoolQ, following the reporting convention of SignRoundV2 (Cheng et al., 2026), with the six-task average taken as their unweighted mean. One-bit units follow the same affine rule as Eq. (2), with the fitted interval anchored at zero ( wmin ≤
+
+0 ≤ wmax ) and the two codes {0, 1}: the grid then has two levels, one of which is zero, so a unit keeps a single nonzero magnitude on the side that dominates its fitted range and maps the remaining weights to zero, and a constant unit is stored as zeros. 
+
+Realized precision. Average bits are parameter-weighted counts of quantized weight bits. Within a model and budget, the maps we allocate realize counts that agree to within 0.001 bit; AMQ is reported at its own native effective budgets and the two labels are not interchangeable. Table 26 lists the measured values of representative configurations. 
+
+Order of the range search. The per-row range refinement runs inside the GPTQ sequential pass. For each group, the reconstruction reference is the group state at that point, which already carries the compensation applied to earlier columns. For every output row of the group we evaluate the multipliers that are admissible for its bit class on the fixed grid, refit the scale and zero point from the candidate endpoints, re-derive the integer codes, and keep the multiplier with the lowest local reconstruction error. The selected endpoints then fix the row’s grid, the compensation for that group 23 Published as a conference paper at ICLR 2027 Table 26: Realized average bit of the reported configurations, to four decimal places.            
+
+> Model Requested Realized average bit Llama-2-13B 33.0001 Qwen3-32B 33.0003 Qwen2.5-7B 2.5 2.5007 Gemma-2-9B 2.5 2.5009 33.0008
+
+proceeds with the resulting quantized weights, and the bit map is unchanged; rows outside the searched classes keep the plain asymmetric fit. The allocation prices its states before this search is applied, so the priced quantity is the sum of the isolated per-layer divergences rather than the joint divergence of the final quantized model. This order is the one recorded by the reported runs: the range of each row is decided from the weight state it receives, the codes follow from the refit endpoints, and the error compensation that follows uses those quantized weights. 
+
+Measured cost. Table 27 lists the measured cost of the pipeline. The probe pass is a one-time cost for a fixed model, candidate set, and calibration protocol; the per-configuration figure covers quantization and evaluation on one GPU with the probe scoring and the allocation reused, and the allocation solve covers the CPU dynamic program only, excluding the GPU cost of computing the per-layer prices. Changing the candidate set, for example from {2, 3, 4} to {1, 2, 3}, requires re-running the probe pass and the pricing, with no downstream result reused. The audit of the short-depth score fixes the candidate quantizer of the scoring path, whereas the pricing and the deployment use the GPTQ backend, so the transfer between the two is measured end-to-end (Tables 20 and 21) rather than by the audit. Packed-inference measurements are reported in Appendix F. Table 27: Measured cost of the reported pipeline.            
+
+> Quantity Measured value Budget states within the cap, per layer ( c= 0 .10 , 7B-class) 5Reachable budget states, 3 bit ( c= 0 .10 , 32B-class) 42,433 Allocation solve, CPU (32B-class) 4.07 s Quantization throughput, 13B-class ≈29 s per layer Quantization throughput, 32B-class ≈46 s per layer Quantization and evaluation, 8B-class, allocation assets cached 68–70 min on one GPU Peak GPU memory, 8B-class ≈7.6 GB One-time probe pass, 8B-class, 128 samples ≈10.4 h
+
+# F RUNTIME AND SCALING 
+
+Overview. We also evaluate DepthQuant at a larger model scale. On Llama-2-70B, it improves six-task accuracy over the strongest evaluated baseline by 3.65 and 1.02 percentage points at 2 and 2.5 bit, respectively, with lower perplexity on both datasets (Table 29). We further measure the offline cost: Short-Depth Response Scoring and Full-Depth Allocation’s candidate evaluation dominate, taking 131.87 and 37.78 hours at 2 bit, respectively (Table 28). To assess inference efficiency, we also benchmark the quantized model. With a shared packed CUDA backend on Qwen2.5-7B, DepthQuant reaches 13.71 tokens/s versus 12.06 for uniform 3-bit GPTQ, with nearly identical storage and peak memory (Tables 30–31). 
+
+Offline cost and 70B results. Table 28 reports the offline stages on an RTX A6000 server. Short-Depth Response Scoring uses shared probes over a fixed short horizon. Full-Depth Allocation first evaluates each candidate’s output KL, then uses these values in a low-cost CPU dynamic-programming solve. Scoring and candidate evaluation dominate the offline cost. The three stages in Table 28 take about 170 hours in total per Llama-2-70B configuration: 171.15 hours at 2 bits and 170.67 hours at 2.5 bits. The approximately 10.4-hour entry in Table 27 covers the complete 8B scoring pass over 128 calibration sequences. Table 29 reports perplexity and six-task accuracy on Llama-2-70B and Qwen2.5-32B under the evaluation protocol of Section 4. On Qwen2.5-32B 24 Published as a conference paper at ICLR 2027 at 2 bits, DepthQuant improves six-task accuracy over SliM by 4.89 percentage points, with lower perplexity on both datasets. Table 28: Offline computation on Llama-2-70B. Times are in hours.          
+
+> Stage 2 bit 2.5 bit Short-Depth Response Scoring 131.87 129.54 Full-Depth Allocation: candidate evaluation 37.78 39.49 Final reconstruction with Per-Row Range Refinement 1.50 1.64
+> Notes. Measurements use an RTX A6000 server; scoring and final reconstruction each use one GPU, while candidate evaluation uses four. Evaluation time is excluded.
+
+Table 29: Larger-model quantization results.                                            
+
+> Model Avg. bit Method Wiki PPL ↓C4 PPL ↓ZS (%) ↑
+> Llama-2-70B 2RTN 27.04 47.63 48.77 GPTQ 6.88 11.77 56.30 SliM 5.83 10.75 66.03 DepthQuant 5.16 8.63 69.68
+> 2.5 SignRoundV2 4.75 7.05 74.89 DepthQuant 4.08 6.68 75.91
+> Qwen2.5-32B 2RTN 1,145.82 1,594.42 39.95 GPTQ 13.87 32.23 51.18 SliM 9.14 18.43 65.72 DepthQuant 8.11 15.52 70.61
+
+Packed execution. DepthQuant assigns one bit width to each group of 128 consecutive input columns, shared by all output rows. Our custom CUDA kernel adapts SliM’s mixed-precision de-sign (Huang et al., 2025a), using group-aligned 64-column tiles and precomputed packed offsets. The bit width is uniform within each tile. During decoding, dequantization is fused with the matrix– vector product: the kernel consumes packed codes, scales and zero points. Allocation and Per-Row Range Refinement are performed offline. We evaluate Qwen2.5-7B on one RTX 3090 with BF16 activations, batch size 1, KV caching, and a shared PyTorch/custom-CUDA packed backend. GPTQ uses uniform 3-bit weights; DepthQuant averages 3.0016 bits. Throughput uses ten fixed prompts with 512 generated tokens each, including prefill and decoding. Table 30 reports stored model size (WM) and peak allocated GPU memory during generation (RM). Prefill and decoding are also timed separately; Table 31 reports the median of five runs after warm-up. Table 30: Packed inference on Qwen2.5-7B at an average of 3 bit.           
+
+> Method WM (GiB) RM (GiB) Token/s ↑
+> GPTQ 4.528 5.374 12.06 DepthQuant 4.529 5.378 13.71
+
+Table 31: Prefill and decoding latency on Qwen2.5-7B.                
+
+> Input tokens Method Prefill (ms) ↓Decode (ms/token) ↓
+> 128 GPTQ 306.04 79.74 DepthQuant 291.50 70.31
+> 512 GPTQ 1,053.76 81.17 DepthQuant 1,037.42 71.70
+
+Extension to weight–activation quantization The depth-propagation principle could also guide joint weight–activation quantization. For a linear module, the joint output perturbation is 
+
+δy = QW (W )QA(x) − W x = ∆ W x + W ∆x + ∆ W ∆x, (18) 25 Published as a conference paper at ICLR 2027 where ∆W = QW (W ) − W and ∆x = QA(x) − x. Short-Depth Response Scoring could prop-agate this joint perturbation, capturing both error sources and their interaction, while Full-Depth Allocation could evaluate candidates with activation quantization enabled throughout the model. This provides a possible extension of the present weight-only formulation. 
+
+# G SCORING AND ALLOCATION VALIDATION 
+
+Scoring horizon. We examine the information gained beyond local responses and the accuracy– cost trade-off of short- versus full-depth scoring. We compare these scoring horizons on identical quantization candidates in Qwen3-8B. Full-depth VJP measures the response at the last Transformer block’s output. We also evaluate final-model NLL-gradient scoring, using the mean absolute first-order change in next-token loss induced by each candidate perturbation. Direct output-KL scor-ing ranks the same bit upgrades by the reduction in model-output KL divergence on calibration text. Ranking accuracy is the fraction of equal-cost group pairs for which the predicted ordering of bit-upgrade benefits agrees with the measured reduction in held-out model-output KL. Each layer contains 64 sampled groups, with 675 pairs per upgrade. Table 32: Bit-upgrade ranking accuracy (%) on Qwen3-8B.                                         
+
+> Layer Upgrade d= 1 d= 2 Full-depth VJP NLL gradient Output KL 82→385.93 89.93 49.78 75.11 81.78 83→477.48 78.52 57.19 70.52 67.26 24 2→389.48 88.74 91.26 84.15 95.26
+> 24 3→489.93 90.67 91.85 76.44 92.00
+
+Table 33: Scoring cost on Qwen3-8B. Peak memory is allocated GPU memory.                     
+
+> Scorer Layer 8 (s) Layer 24 (s) Peak (GiB)
+> d= 1 174.07 256.94 2.21
+> d= 2 192.96 241.11 3.23 Full-depth VJP 5771.25 3306.29 16.69 Final-model NLL gradient 1432.22 728.13 16.69 Direct output KL 12421.91 6713.72 18.48
+
+At layers 8 and 24, d = 2 outperforms d = 1 in three of four comparisons and NLL-gradient scoring in all four. On held-out text, d = 2 ranks both types of bit upgrades more accurately than direct output-KL scoring at layer 8, while direct output KL leads at layer 24 (Table 32). Direct output-KL scoring takes 64 .4× and 27 .8× as long as d = 2 at layers 8 and 24, respectively (Table 33). We use 
+
+d = 2 to rank upgrades within layers and output KL to allocate bits across layers. 
+
+Full-depth response approximation. Observing the last Transformer block brings the measure-ment closer to the model output but extends the path over which the first-order approximation must hold. At layer 8, the cosine similarity between predicted and measured response projections drops from 0.852 at d = 2 to 0.027 at full depth, while relative projection error (error norm divided by the measured projection norm) rises from 0.524 to 3.169. At layer 24, the corresponding changes are smaller: 0.861 to 0.441 and 0.509 to 0.898. The larger mismatch at layer 8 helps explain the poorer ranking of full-depth VJP there. 
+
+Joint quantization and budget resolution. We test whether allocation based on isolated-layer KL prices improves the jointly quantized model. We therefore evaluate the allocations before and after Full-Depth Allocation with all layers quantized simultaneously on Qwen3-4B at 2 bits. The before/after comparison fixes the parameter-bit budget and GPTQ reconstruction, without Per-Row Range Refinement. Pricing uses 96 × 512 tokens; the held-out 64 × 2048 tokens are used only for this diagnostic. 26 Published as a conference paper at ICLR 2027 Table 34: Joint-model divergence before and after Full-Depth Allocation.          
+
+> Allocation Pricing KL Held-out KL Held-out NLL Short-Depth Response Scoring 2.04330 1.89148 3.86442 + Full-Depth Allocation 1.93952 1.78339 3.75129
+
+Table 35: Budget-window and resolution ablation on Qwen3-4B at 2 bits.                               
+
+> cStates Step (bit) Pricing (h) Wiki C4 ZS (%) 0.1 50.05 2.75 21.72 37.60 51.18 0.5 50.25 2.74 21.40 38.74 50.81 0.5 11 0.10 5.36 21.40 38.26 51.81
+> 0.5 21 0.05 9.79 21.09 38.26 51.37
+
+Full-Depth Allocation reduces joint KL by 5.08% on pricing text and 5.71% on held-out text, while also lowering held-out NLL. Widening the window and refining the step size yield mixed changes across the final metrics; within the wider window, pricing rises from 2.74 to 9.79 hours as the number of states increases from 5 to 21. The default window balances local budget resolution and pricing cost. 
+
+# H ROBUSTNESS AND ADDITIONAL COMPARISONS 
+
+Random-seed stability. To assess robustness to randomness, we repeat each complete native pipeline with seeds 1, 2, and 3 on Qwen3-4B at a requested average of 3 bits. Method configu-rations and evaluation are fixed. Table 36 reports individual runs and the mean with sample standard deviation. Table 36: Full-pipeline seed variation on Qwen3-4B at 3 bits.                                                                 
+
+> Seed Method Wiki PPL C4 PPL ZS (%) 1SliM 15.19 22.45 65.97 SignRoundV2 19.68 26.43 64.36 DepthQuant 14.73 21.61 67.84 2SliM 15.36 22.42 65.99 SignRoundV2 19.53 26.33 65.78 DepthQuant 14.51 21.72 67.64 3SliM 14.96 22.36 66.38 SignRoundV2 19.69 26.92 65.50 DepthQuant 14.58 21.78 67.67 Mean ±SD SliM 15 .17 ±0.20 22 .41 ±0.04 66 .11 ±0.23
+> SignRoundV2 19 .63 ±0.09 26 .56 ±0.32 65 .22 ±0.75
+> DepthQuant 14 .61 ±0.11 21 .70 ±0.09 67 .72 ±0.11
+
+DepthQuant has the lowest perplexity on both datasets and the highest six-task accuracy in every run. 
+
+Allocation and reconstruction. DepthQuant applies Per-Row Range Refinement during quanti-zation after bit allocation. Table 6 measures the incremental effects of Full-Depth Allocation and range refinement starting from a propagation-aware allocation. To examine allocation and recon-struction separately, we first freeze maps from each native method and reconstruct from the original full-precision weights using a shared backend (Table 37). Group size is 128 and calibration uses 
+
+128 × 2048 tokens. Maps retain their main-table budgets. 27 Published as a conference paper at ICLR 2027 Table 37: Frozen allocations under shared backends on Qwen3-8B at nominal 3 bits.                                            
+
+> Backend Allocation Wiki PPL C4 PPL ZS (%) GPTQ SliM 11.17 17.88 68.12 AMQ 11.11 17.89 67.98 SignRoundV2 14.11 21.97 67.30 DepthQuant 10.79 17.23 69.99
+> GPTQ + Per-Row Range Refinement SliM 11.37 18.28 70.63 AMQ 10.78 17.54 69.92 SignRoundV2 12.08 19.60 69.05 DepthQuant 10.64 17.09 71.95
+> AWQ SliM 11.09 17.62 70.69 AMQ 11.43 17.82 70.39 SignRoundV2 13.37 21.00 69.67 DepthQuant 11.16 17.55 71.48
+
+DepthQuant retains the highest six-task accuracy across these backends, exceeding the strongest competing allocation by 1.87, 1.32, and 0.79 percentage points under GPTQ, GPTQ with refine-ment, and AWQ, respectively. Range refinement improves six-task accuracy for all three competing allocations. Under AWQ, DepthQuant also has the lowest C4 perplexity, with WikiText-2 perplexity within 0.6% of SliM. Next, we fix the DepthQuant map and compare AWQ, OmniQuant, and GPTQ with Per-Row Range Refinement on two models (Table 38). Table 38: Reconstruction with the DepthQuant map fixed at 3 bits.                         
+
+> Model Reconstruction Wiki PPL C4 PPL ZS (%) Qwen3-8B AWQ 11.16 17.55 71.48 OmniQuant 11.48 18.02 69.58 GPTQ + Per-Row Range Refinement 10.64 17.09 71.95
+> Qwen2.5-7B AWQ 7.93 13.43 71.89 OmniQuant 7.67 13.39 72.61 GPTQ + Per-Row Range Refinement 7.45 13.10 72.98
+
+AWQ uses activation scaling and activation-weighted clipping before rounding. OmniQuant uses learnable weight clipping. Per-Row Range Refinement selects discrete row-wise range factors by weight reconstruction within the GPTQ compensation process. With the bit map fixed, GPTQ with Per-Row Range Refinement achieves lower perplexity on both datasets and higher six-task accuracy than AWQ and OmniQuant on both models. 
+
+Additional native baselines. We evaluate uniform W2A16 SignRoundV2 and native 3-bit SFMP under the shared perplexity and six-task protocol. SFMP’s nominal budget counts target-weight bits; its storage cost including metadata is approximately 3.25 bits per weight. Uniform W2A16 Sign-RoundV2 attains lower C4 perplexity and higher six-task accuracy, whereas DepthQuant attains lower WikiText-2 perplexity (Table 39). The pipelines differ in both reconstruction and alloca-tion. SignRoundV2 learns rounding and quantization ranges through block reconstruction, while DepthQuant combines propagation-aware allocation with GPTQ and Per-Row Range Refinement. Its average-2-bit maps also contain more aggressively compressed 1-bit groups. These differences may contribute to the observed performance gap. Mixed-precision comparisons are given in Ta-bles 2 and 3, while Table 37 compares allocations under shared reconstruction backends. Learned reconstruction could complement propagation-aware allocation. 28 Published as a conference paper at ICLR 2027 Table 39: Additional native-baseline comparisons.                                      
+
+> Bit Model Method Wiki PPL C4 PPL ZS (%) 2Qwen3-8B SignRoundV2 24.88 27.54 61.45
+> DepthQuant 18.67 40.39 57.12 2Qwen2.5-7B SignRoundV2 14.04 19.97 63.38
+> DepthQuant 12.69 31.83 57.75 3Qwen3-4B SFMP 16.46 23.03 67.79
+> DepthQuant 14.50 21.54 67.37 3Qwen2.5-7B SFMP 7.79 13.02 72.08 DepthQuant 7.45 13.10 72.98
+
+At 3 bits, DepthQuant reduces WikiText-2 and C4 perplexity relative to SFMP by 11.91% and 6.47% on Qwen3-4B. On Qwen2.5-7B, it lowers WikiText-2 perplexity and improves six-task accuracy by 0.90 percentage points. 
+
+Knowledge-intensive evaluation. We evaluate zero-shot MMLU across all 57 subjects and 14,042 questions. Accuracy is aggregated over questions, with native reconstruction for each method at nominal 3 bits; AMQ and SFMP use approximately 3.25 bits including metadata. Table 40: Zero-shot MMLU accuracy (%) at nominal 3 bits.                   
+
+> Method Qwen3-4B Qwen2.5-7B FP reference (16 bits) 68.34 71.88 RTN 52.02 65.15 GPTQ 56.62 65.24 SliM 60.38 65.13 AMQ 60.15 67.48 SignRoundV2 63.86 67.74 SFMP 63.43 67.37 DepthQuant 63.43 68.42
+
+DepthQuant ranks first among the quantized models on Qwen2.5-7B and ties SFMP for second on Qwen3-4B. 29

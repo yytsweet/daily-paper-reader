@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-22</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-23</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 22 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 21 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>10</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>9</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-22 19:38:25 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-23 19:39:23 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日精选22篇论文，精读10篇，聚焦具身智能与机器人操作、低比特LLM量化两大前沿方向。最值得关注的是：Ego-LAM（9.0分）用第一人称人类视频学习动作潜空间，MirrorQuant（9.0分）用可学习Householder旋转改进低比特量化；速读中VLA动作对齐与闭环操作方向同样亮眼。普通读者可先精读这两篇高分论文，再关注VLA（视觉-语言-动作模型）在机器人操作上的通用化进展。</p>
+<p>今日21篇论文精读9篇、速读12篇，聚焦VLA低比特策略失效机制与硬件感知LLM压缩的智能优化。最值得看：低比特VLA在LIBERO-Spatial上存在层隔离与条件恢复问题，硬件感知压缩可借智能体优化提效。建议普通读者先看两篇9分精读论文的结论与适用边界，再按兴趣浏览VLA剪枝、跨形态迁移等8分速读。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -78,12 +78,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">10 篇</strong>
+    <strong class="dpr-home-dashboard-count">9 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Ego-LAM: Learning Action-Grounded Latent Actions from Egocentric Human Videos for Robot Manipulation">Ego-LAM: Learning Action-Grounded Latent Actions from Egocentric Human Videos for Robot Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="MirrorQuant: Learnable Householder Rotations for Low-Bit LLM Quantization">MirrorQuant: Learnable Householder Rotations for Low-Bit LLM Quantization</span></li><li><span class="dpr-home-dashboard-paper-title" title="A2-VLA: Ambiguity-Awareness for Vision-Language-Action Policies">A2-VLA: Ambiguity-Awareness for Vision-Language-Action Policies</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Where Low-Bit VLA Policies Fail: Layer Isolation and Conditional Recovery on LIBERO-Spatial">Where Low-Bit VLA Policies Fail: Layer Isolation and Conditional Recovery on LIBERO-Spatial</span></li><li><span class="dpr-home-dashboard-paper-title" title="Agentic Optimization for Hardware-Aware Large Language Model Compression">Agentic Optimization for Hardware-Aware Large Language Model Compression</span></li><li><span class="dpr-home-dashboard-paper-title" title="MemSeek: Learning Whole-Body Search and Spatial-Memory Recall for Humanoid VLAs">MemSeek: Learning Whole-Body Search and Spatial-Memory Recall for Humanoid VLAs</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>8</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>2</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">quantization <strong>5</strong></span><span class="dpr-home-dashboard-tag">vla-control <strong>4</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,9 +94,9 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="ActAlign: Action-Aware Representation Alignment for Generalizable Vision-Language-Action Models">ActAlign: Action-Aware Representation Alignment for Generalizable Vision-Language-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="Antaedon - React Like a Human, Act One Step at a Time - From Next-Token Prediction to Closed-Loop Robot Manipulation">Antaedon - React Like a Human, Act One Step at a Time - From Next-Token Prediction to Closed-Loop Robot Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="Emerge-Harness: Harnessing Skill-Specialized VLA for Robot Use Agent System">Emerge-Harness: Harnessing Skill-Specialized VLA for Robot Use Agent System</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="KA-VLA: A Kinematics-Aware Vision-Language-Action Model for Cross-Embodiment Transfer">KA-VLA: A Kinematics-Aware Vision-Language-Action Model for Cross-Embodiment Transfer</span></li><li><span class="dpr-home-dashboard-paper-title" title="CP-VLA: Coding Prior-Guided Visual Token Pruning for Efficient Vision-Language-Action Models">CP-VLA: Coding Prior-Guided Visual Token Pruning for Efficient Vision-Language-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="Bayesian-RUA: Posterior-Guided Epistemic Control Across Robot-Use Agents">Bayesian-RUA: Posterior-Guided Epistemic Control Across Robot-Use Agents</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>8</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>4</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>12</strong></span></div>
 </section>
 </div>
 
