@@ -1,0 +1,850 @@
+Title: Joint Runtime Optimization of Expert Count and Precision for Efficient On-Device MoE Inference
+
+URL Source: https://arxiv.org/pdf/2612.31103v1
+
+Published Time: Mon, 21 Dec 2026 03:53:27 GMT
+
+Number of Pages: 15
+
+Markdown Content:
+# Joint Runtime Optimization of Expert Count and Precision for Efficient On-Device MoE Inference 
+
+# Changjo Lee 
+
+Kyungpook National University Daegu, Republic of Korea changjo3042@knu.ac.kr 
+
+# Suhwan Kim 
+
+Kyungpook National University Daegu, Republic of Korea dmstjdtngh1@knu.ac.kr 
+
+# Myeonggyun Han 
+
+Kyungpook National University Daegu, Republic of Korea mhan@knu.ac.kr 
+
+## Abstract 
+
+Mixture-of-Experts (MoE) models offer high model capacity with relatively low computation per token, making them attractive for on-device large language model inference. However, their large memory footprint necessitates expert offloading on memory-constrained devices, where storage I/O remains a major bottleneck despite caching and prefetch-ing. Existing approaches reduce expert weight demand through expert skipping and mixed-precision quantization, but largely leave the input-dependent trade-off between expert count and precision underexplored at runtime. We present an on-device MoE inference system that jointly optimizes expert count and per-expert precision for each to-ken and MoE layer under a shared average bit budget. Our system employs calibration-aware error prediction to evalu-ate candidate configurations without executing their experts, and combines phase-aware sensitivity estimation with on-line budget control to adaptively allocate bits across tokens and layers. Experiments with Qwen3-30B-A3B on Jetson Orin Nano and Google Pixel 11 demonstrate 2.45–4.15 × de-coding speedups and reduces decoding energy per token by 49.9–73.8% compared with uniform 4-bit quantization, while limiting average accuracy loss to 1.31–3.02 percentage points relative to BF16. Compared with dynamic precision allocation using empirically optimized fixed expert counts, our approach achieves 2.52–5.20 percentage points higher average accuracy across four benchmarks at matched bit bud-gets and faster inference at comparable accuracy. Compared with MoE-APEX, a recent state-of-the-art expert offloading system with adaptive expert precision and skipping, our sys-tem achieves an average decoding speedup of 2.25 × across both devices with only a 1.44 percentage point reduction in generation benchmark accuracy. 
+
+## 1 Introduction 
+
+Mixture-of-Experts (MoE) models scale the capacity of large language models (LLMs) while limiting computation by ac-tivating only a small subset of experts for each token [20, 27, 36, 48, 55]. This property makes MoE models attractive for on-device LLM inference. However, their large memory footprint often exceeds the available memory capacity of mobile devices, necessitating expert weight transfers from No Cache LRU LRU + Oracle Prefetch 0100 200 300 400    
+
+> TPOT (ms/token)  84.8% 72.7% 62.8%
+> (a) Uniform 4-Bit TPOT
+> Expert I/O Stall Computation 0500 1000
+> Expert Reads (MB/token)
+> 0100 200 300 400
+> TPOT (ms/token)
+> LRU No Cache LRU No Cache R2= .9996
+> (b) TPOT vs. Reads
+> Uniform 4-Bit Ours ( B8–12)
+
+Figure 1: Expert I/O bottleneck on Jetson Orin Nano: (a) TPOT breakdown and (b) TPOT versus expert reads. 
+
+secondary storage and making storage I/O a major perfor-mance bottleneck [57, 66]. Existing systems employ expert caching and prefetching to mitigate this bottleneck [40, 49, 54]. However, their ef-fectiveness is constrained by limited memory capacity and opportunities to overlap I/O with computation. Figure 1(a) shows that expert I/O stalls account for 84.8% of the decod-ing latency of Qwen3-30B-A3B on Jetson Orin Nano with 4-bit expert weights. This proportion remains at 72.7% with expert caching and 62.8% even with one-layer-ahead ora-cle prefetching. Figure 1(b) further shows a nearly linear relationship between decoding latency and expert weight volume read from storage without prefetching. These results motivate reducing the required expert weight volume itself, complementing existing caching and prefetching techniques. Two approaches to reducing expert weight volume are expert skipping [39, 41, 62] and mixed-precision quantiza-tion [16, 32, 50]. The former reduces the number of activated experts, while the latter reduces the weight size of individ-ual experts. Although recent studies also combine these two approaches [5, 6, 24, 25], they largely rely on offline opti-mization or predefined policies, leaving the input-dependent trade-off between expert count and precision underexplored at runtime. 
+
+Our key insight is that expert count and precision should be jointly optimized at runtime under a shared bit budget. For example, executing three experts at preci-sions of 4, 3, and 3 bits requires the same nominal expert weight volume as executing five experts at 2-bit precision. 
+
+> 1arXiv:2612.31103v1 [cs.DC] 18 Dec 2026
+
+Despite their identical bit costs, these configurations can have substantially different effects on model quality. More-over, the preferable configuration varies across tokens and layers. Our characterization shows that joint optimization preserves model quality better than precision-only optimiza-tion under the same bit budget (§2.2). Realizing this opportunity introduces two key challenges. First, the system must efficiently compare configurations with different expert counts and precisions. Expert skipping and quantization introduce different approximation errors, while output calibration [31] can change the relative effec-tiveness of configurations. The system must therefore predict post-calibration errors without loading or executing candi-date experts. Second, the system must allocate a shared bit budget across tokens and layers with heterogeneous error sensitivities, while making online decisions without knowl-edge of future generated tokens. To address these challenges, we present an on-device MoE inference system that jointly optimizes expert count and per-expert precision for each token and MoE layer under a shared average bit budget. Our system integrates quality-aware configuration selection with adaptive bit allocation to reduce expert weight demand while preserving model quality. This paper makes the following contributions: 
+
+• We characterize the expert I/O bottleneck in on-device MoE inference, revealing the input-dependent trade-off between expert count and precision and het-erogeneous error sensitivities across tokens, layers, and inference phases. 
+
+• We design a quality-aware runtime co-optimization system that jointly selects expert count and per-expert precision by predicting post-calibration errors without executing candidate experts. Our system adaptively allocates bits through phase-aware sensi-tivity estimation and online budget control. 
+
+• We implement our system on top of llama.cpp for CPU- and GPU-based mobile execution, supporting efficient mixed-precision execution and weight shar-ing during prefill. 
+
+• We evaluate the effectiveness of joint runtime opti-mization on Jetson Orin Nano and Google Pixel 11. Compared with dynamic precision allocation using empirically optimized fixed expert counts, our system improves accuracy by 5.61 pp on average over GSM8K and MBPP at matched budgets ¯ 𝐵 = 8, 10 , 12, and re-duces decoding latency by 25.0% on average at com-parable accuracy. Compared with MoE-APEX [50], we achieve an average decoding speedup of 2.25 ×
+
+and 50.7% lower decoding energy per token, with only a 1.44 pp accuracy reduction. 
+
+## 2 Background and Motivation 2.1 MoE Inference on Memory-Constrained Devices 
+
+MoE models activate only a subset of experts for each to-ken [20, 27]. Given a hidden state 𝑥 , an MoE layer computes a weighted sum of the top-𝐾 experts: 
+
+𝑦 =∑︁    
+
+> 𝑒 ∈ E 𝐾 (𝑥 )
+
+𝑔 𝑒 𝐸 𝑒 (𝑥 ), (1) where E𝐾 (𝑥 ) denotes the selected experts, 𝑔 𝑒 is the normal-ized routing weight of expert 𝑒 , and 𝐸 𝑒 (𝑥 ) is its output. For example, Qwen3-30B-A3B [55] contains 128 experts in each of its 48 MoE layers but activates only eight experts per token. Despite sparse activation, all expert weights must remain accessible. Memory-constrained devices therefore offload weights to host memory or secondary storage [4, 18, 57]. Repeated weight transfers dominate decoding latency [29, 60], even with caching and prefetching [40, 49, 54] (Figure 1). 
+
+## 2.2 Expert Count–Precision Trade-off 
+
+Expert skipping [39, 41, 62] and mixed-precision quantiza-tion [16, 32, 50] reduce weight volume along different di-mensions. Fewer high-precision experts preserve numerical fidelity but discard expert contributions; more low-precision experts retain more contributions but introduce greater quan-tization errors. We represent an expert configuration as 𝑐 = (𝐾, 𝑛 4, 𝑛 3, 𝑛 2, 𝑛 1),where 𝐾 is the number of activated experts and 𝑛 𝑏 is the number of experts executed at 𝑏 -bit precision, 𝑏 ∈ { 1, 2, 3, 4},satisfying 𝐾 =∑︁ 4 
+
+> 𝑏 =1
+
+𝑛 𝑏 . Each configuration retains the top-𝐾 
+
+experts and renormalizes their routing weights. Following prior work [32], we assign bit-widths to individual experts based on gate-weighted quantization errors. For equal-sized experts within a layer, nominal weight volume is proportional to the configuration’s bit cost :bits (𝑐 ) =
+
+> 4
+
+∑︁ 
+
+> 𝑏 =1
+
+𝑏 𝑛 𝑏 , (2) excluding metadata and cache effects. For example, (3, 1, 2, 0, 0)
+
+and (5, 0, 0, 5, 0) both cost 10 bits. We denote a fixed token– layer budget by 𝐵 and a shared average budget by ¯ 𝐵 .
+
+Experimental setup. We use Qwen3-30B-A3B with 1–4-bit HQQ expert weights [2] (group size 128) and BF16 elsewhere. Four C4 [46] documents (8,192 tokens) provide calibration data, and 512 additional training documents provide expert statistics. Quality is measured by teacher-forced KL diver-gence from BF16 [17], averaged over tokens and then over 32             
+
+> 2345678
+> Expert Count
+> 1× 1.5× 2× 3× 5× 7×
+> Relative to Best Expert Count  (a) Before Calibration
+> 345678
+> Expert Count
+> (b) After Calibration
+> Layer Output Error KL Divergence Minimum
+
+Figure 2: Layer-output error and KL divergence before and after calibration ( 𝐵 = 10 ), normalized to their re-spective minima. 
+
+held-out C4 documents. Unless specified, we study decoding without separate prefill at 𝐵 = 10 or ¯ 𝐵 = 10. 
+
+Benefits of joint optimization. We compare Precision-only ,which adapts precision at the best fixed expert count ( 𝐾 = 3), with Joint , which adapts both count (1–8) and precision (1–4 bits). To isolate the optimization opportunity from prediction accuracy, both minimize post-calibration output error (§2.3) using actual expert outputs. At 𝐵 = 10, Joint reduces KL divergence from 0.2743 to 0.2376 (13.4%). 
+
+Observation 1. Jointly optimizing expert count and precision improves model quality over precision-only optimization under the same bit budget. 
+
+## 2.3 Impact of Calibration on Configuration Selection 
+
+A natural configuration selection metric is the squared error between the original output 𝑦 and the approximated output 
+
+𝑧 𝑐 :
+
+𝐸 (𝑐 ) = ∥𝑧 𝑐 − 𝑦 ∥22. (3) However, minimizing this error does not necessarily lead to better end-to-end model quality. 
+
+Mismatch between output error and model quality. Figure 2 shows that uncalibrated layer-output error (geometric mean) is minimized at 𝐾 = 6, but KL divergence at 𝐾 = 4. Increasing 
+
+𝐾 from four to six raises KL divergence from 0.4869 to 0.6296 despite reducing output error. 
+
+Configuration-dependent effects of calibration. Expert skip-ping and routing weight renormalization systematically shift the distribution of MoE layer outputs. Following prior work [31], we mitigate these shifts using a per-dimension affine transformation for each layer 𝑙 and configuration 𝑐 :
+
+𝑀 𝑙,𝑐 (𝑧 𝑐 ) = 𝑎 𝑙,𝑐 ⊙ 𝑧 𝑐 + 𝑑 𝑙,𝑐 , (4) where 𝑎 𝑙,𝑐 and 𝑑 𝑙,𝑐 are fitted offline to align the per-dimension mean and variance of the approximated output with those 
+
+Table 1: Impact of calibration-aware configuration se-lection ( 𝐵 = 10 ). 
+
+Error Used for Selection Calibration Average 
+
+𝐾 
+
+1-Bit (%) KL Pre-Calibration No 5.43 59 0.4546 Pre-Calibration Yes 5.44 59 0.4077 Post-Calibration Yes 3.31 5 0.2376 
+
+of the original output. The resulting post-calibration error is 
+
+𝐸 𝑀 (𝑐 ) = ∥𝑀 𝑙,𝑐 (𝑧 𝑐 ) − 𝑦 ∥22. (5) Calibration reduces geometric mean output error by 69.2% at 𝐾 = 3, but only 6.6% at 𝐾 = 6. After calibration, both output error and KL divergence are minimized at 𝐾 = 3(Figure 2). 
+
+Implications for configuration selection. Table 1 shows that calibration after selection reduces KL divergence from 0.4546 to 0.4077. Selecting by post-calibration error further reduces it to 0.2376 (41.7%), lowering average 𝐾 from 5.44 to 3.31 and 1-bit usage from 59% to 5%. However, directly measuring post-calibration errors requires expert execution, undermining I/O savings. 
+
+Observation 2. Output calibration changes the relative ef-fectiveness of expert configurations. Effective configuration selection therefore requires estimating post-calibration errors before expert execution. 
+
+## 2.4 Heterogeneous Error Sensitivity 
+
+Equal approximation errors can have different impacts on model quality across tokens and layers, making uniform bit allocation suboptimal [35]. We measure Fisher-based sensitivity [37] to perturbations in intermediate hidden states. Let ℎ𝑡,𝑙 denote the output hid-den state of layer 𝑙 at token 𝑡 . We estimate its sensitivity as 
+
+𝐹 𝑡,𝑙 = 1
+
+𝑅 
+
+> 𝑅
+
+∑︁  
+
+> 𝑟 =1
+
+∇ℎ𝑡,𝑙 L (𝑟 ) 22 , (6) where L (𝑟 ) is the cross-entropy loss for the 𝑟 -th set of tar-get labels sampled from the original BF16 model’s output distribution [34]. We use 𝑅 = 16 samples and compute the average layer sensitivity ¯ 𝐹 𝑙 by averaging 𝐹 𝑡,𝑙 over the tokens in the four C4 calibration documents. 
+
+Layer-level heterogeneity. Figure 3(a) shows that layer 46 has approximately 1,695 times the output error of layer 0 but only 1 /257 of its sensitivity ( 𝐾 = 3, 𝐵 = 10). Neither error nor sensitivity alone captures the quality impact; their product provides a proxy [14].       
+
+> 3012 24 36 47
+> Layer
+> .01× 1× 100× 10 4×
+> Relative to Layer 0  Error Sensitivity Sensitivity × Error
+> (a) Layer Profile
+> Uniform Error-Aware Sensitivity-Aware 0.1 .2
+> KL Divergence  .239 .205 .190
+> (b) Token Budgets
+
+Figure 3: Heterogeneous error sensitivity: (a) layer-wise error and sensitivity relative to layer 0 ( 𝐾 = 3, 𝐵 = 10 ); (b) token-level bit redistribution ( ¯𝐵 = 10 ). 
+
+Token-level heterogeneity. Figure 3(b) compares uniform token budgets with redistribution based on output error alone or sensitivity-weighted error. At ¯ 𝐵 = 10, KL divergence decreases from 0.239 to 0.205 and 0.190, respectively (20.8% reduction over uniform). 1 Runtime allocation must estimate sensitivity without backward passes and regulate cumulative bit usage without knowing future tokens. 
+
+Observation 3. Approximation error and sensitivity vary substantially across tokens and layers. Sensitivity-aware bit redistribution offers opportunities to improve model quality under a shared average bit budget. 
+
+## 2.5 Phase-Specific Error Sensitivity 
+
+Unlike decode, prefill processes known prompt tokens [45, 64]. Only the final prompt prediction initiates generation; in-termediate representations influence subsequent predictions through attention and the KV cache. 
+
+Direct and attention-mediated sensitivity. Hidden states af-fect predictions at the same position (direct path) and subse-quent positions (attention-mediated path) [47, 53]. We isolate direct-path sensitivity by blocking cross-position gradients through subsequent attention keys and values, and define: 
+
+𝑟 𝑙 =∑︁ 𝑡 𝐹 direct 
+
+> 𝑡,𝑙
+
+∑︁  
+
+> 𝑡
+
+𝐹 𝑡,𝑙 
+
+, (7) where 𝐹 direct  
+
+> 𝑡,𝑙
+
+denotes sensitivity measured with cross-position gradient propagation blocked. This ratio measures the relative magnitude of direct-path sensitivity rather than an additive decomposition of total sensitivity. Figure 4 shows that the ratio rises from 30.7% in the first 16 layers to 78.7% in the last 16 layers (26.0% to 73.3% on 32 held-out GSM8K, MMLU, MBPP, and C4 documents). Con-ventional sensitivity thus emphasizes predictions of known prompt tokens. Removing only the direct path is insufficient      
+
+> 1The baseline KL differs slightly from Observation 1 because this experiment uses an approximate output-error score. 016 32 47
+> Layer
+> 0.25 .5 .75 1
+> Direct-Path Sensitivity Ratio
+> .31 / .26 .50 / .48 .79 / .73 Calibration Documents Held-Out Documents
+
+Figure 4: Direct-path sensitivity ratio across layers. 
+
+because attention also affects later prompt predictions; prefill sensitivity should instead target subsequent generation. 
+
+Observation 4. Conventional sensitivity estimates account for predictions of known prompt tokens. Prefill bit allocation should instead prioritize the preservation of representations that affect subsequent generation. 
+
+## 3 Design 3.1 System Overview 
+
+Figure 5 illustrates the architecture of our system for Qwen3-30B-A3B. At each token and MoE layer, it predicts configu-ration quality loss from hidden states, routing scores, and at-tention statistics without executing candidate experts (§3.3– §3.4). It balances quality loss against bit cost (§3.2), adjusting the bit-cost weight according to cumulative usage (§3.5). In the Jetson implementation, the CPU retrieves selected weight parts from DRAM or storage, and the GPU executes experts, aggregates outputs, and applies configuration-specific calibration. Prefill additionally exploits joint prompt allocation and weight sharing. Selection is independent of cache residency, and offline predictors, sensitivity pro-files, and calibration parameters are reused across budgets. Algorithm 1 summarizes the workflow. 
+
+## 3.2 Joint Configuration Selection 
+
+Optimization objective. Let 𝑐 𝑡,𝑙 denote the configuration selected for token 𝑡 at MoE layer 𝑙 , and let D denote the set of token–layer decisions during inference. Given a target average bit budget ¯ 𝐵 , our system minimizes the estimated quality loss: min  
+
+> {𝑐 𝑡,𝑙 }
+
+∑︁ (𝑡,𝑙 ) ∈ D 
+
+𝐿 𝑡,𝑙 (𝑐 𝑡,𝑙 )
+
+s.t.∑︁  
+
+> (𝑡,𝑙 ) ∈ D
+
+bits (𝑐 𝑡,𝑙 ) ≤ |D| ¯𝐵, (8) where 𝐿 𝑡,𝑙 (𝑐 ) denotes the estimated quality loss and bits (𝑐 )
+
+is the nominal bit cost defined in Eq. (2).                
+
+> 4Budget Controller
+> §3.5
+> Target 𝐵 Requested Bits
+> Layer State Ours Decision Expert Loading & Execution
+> 𝑥 𝑡,𝑙
+> Attention Statistics
+> Hidden State
+> Router: Top -8
+> 𝑒 1𝑒 2𝑒 3𝑒 4𝑒 5𝑒 6𝑒 7𝑒 8
+> Gate Scores
+> Quality -Loss
+> Prediction
+> §3.3 –3.4
+> Joint
+> Expert Count +
+> Precision
+> Selection
+> §3.2
+> Selected Experts
+> 𝑒 1
+> 4-Bit
+> 𝑒 2
+> 3-Bit
+> 𝑒 3
+> 3-Bit
+> Example: K = 3
+> Expert
+> Manager
+> LRU Cache
+> DRAM
+> MoE -Layer -Execution
+> Plan
+> Output
+> Read
+> 𝑒 1𝑒 2𝑒 3
+
+Σ  
+
+> Weighted Sum
+> 𝑀
+> Calibrate
+> Offline Profiles
+> Fitted Parameters AnyBCQ
+> Missing Parts
+> Storage Expert Bank
+> 𝜆
+
+Figure 5: Overview of our system during autoregressive decoding. 
+
+To make configuration decisions online, our system re-laxes the global budget constraint using a dynamically ad-justed bit-cost weight 𝜆 :
+
+𝑐 ★ 
+
+> 𝑡,𝑙
+
+= arg min  
+
+> 𝑐 ∈ C
+
+⎡⎢⎢⎢⎢⎢⎢⎢⎣
+
+𝐹 eff  
+
+> 𝑡,𝑙
+
+𝑤 𝑡,𝑙 ˆ𝐸 𝑀 (𝑐 )
+
+⏞ ⏟⏟ ⏞  
+
+> 𝐿 𝑡,𝑙 (𝑐 )
+
++𝜆 bits (𝑐 )
+
+⎤⎥⎥⎥⎥⎥⎥⎥⎦
+
+, (9) where ˆ 𝐸 𝑀 (𝑐 ) is the predicted post-calibration error, 𝐹 eff 
+
+> 𝑡,𝑙
+
+is the phase-specific layer sensitivity (§3.4), and 𝑤 𝑡,𝑙 is the relative token importance. This formulation enables flexible bit allocation across tokens and layers according to their expected quality benefits. 
+
+Candidate configurations. Observations 1 and 2 favor three to five experts and higher precisions. We therefore consider 80 configurations with two to six experts and 2–4-bit preci-sions, spanning bit costs of 4–24. 
+
+Expert and precision assignment. For each candidate config-uration, we retain the top-𝐾 experts and renormalizes their routing weights. Following DPA-MoE [32], it assigns individ-ual bit-widths by minimizing the gate-weighted quantization error: 
+
+b★(𝑐 ) = arg min  
+
+> b∈ A ( 𝑐 )
+
+∑︁ 𝑒 ∈ E 𝐾 (𝑥 )
+
+˜𝑔 2 
+
+> 𝑒
+
+ˆ𝑠 𝑙,𝑒 (𝑏 𝑒 ), (10) where A ( 𝑐 ) contains assignments satisfying the precision counts of 𝑐 , ˜ 𝑔 𝑒 is the renormalized routing weight, and ˆ 𝑠 𝑙,𝑒 (𝑏 𝑒 )
+
+is the offline-profiled mean squared quantization error. We then evaluate the resulting assignments across candidate configurations using Eq. (9), jointly determining expert count and precision. 
+
+## 3.3 Calibration-Aware Error Prediction 
+
+Following Observation 2, our system extends expert-count-based calibration [31] to each layer and configuration, cap-turing shifts from both skipping and quantization. It predicts 
+
+𝐸 𝑀 (𝑐 ) (Eq. (5)) before loading experts. 
+
+Structured error prediction. Let 𝑧 FP  
+
+> 𝐾
+
+denote the output of the retained top-𝐾 experts at full precision, and 𝑦 denote the original full-precision MoE output. Using the affine transfor-mation 𝑀 𝑙,𝑐 , we decompose the post-calibration error vector as 
+
+𝑀 𝑙,𝑐 (𝑧 𝑐 ) − 𝑦 = 𝑇 + 𝑄, 𝑇 = 𝑀 𝑙,𝑐 (𝑧 FP  
+
+> 𝐾
+
+) − 𝑦, 𝑄 = 𝑎 𝑙,𝑐 ⊙ ( 𝑧 𝑐 − 𝑧 FP  
+
+> 𝐾
+
+),
+
+(11) where 𝑇 captures the combined effects of expert skipping, routing weight renormalization, and calibration, while 𝑄 
+
+captures the additional quantization error of retained experts. The predictor estimates 𝑇 using offline-profiled mean ex-pert outputs 𝜇 𝑙,𝑒 . For 𝑄 , it uses a low-rank ridge regression ˆ𝛿 𝑙,𝑒,𝑏 (𝑥 ) that predicts the quantization error vector from a low-dimensional projection of the current input. The result-ing estimates are 
+
+𝑚 𝑇 = 𝑎 𝑙,𝑐 ⊙∑︁    
+
+> 𝑒 ∈ E 𝐾 (𝑥 )
+
+˜𝑔 𝑒 𝜇 𝑙,𝑒 + 𝑑 𝑙,𝑐 
+
+−∑︁    
+
+> 𝑒 ∈ E 8(𝑥 )
+
+𝑔 𝑒 𝜇 𝑙,𝑒 ,𝑚 𝑄 = 𝑎 𝑙,𝑐 ⊙∑︁    
+
+> 𝑒 ∈ E 𝐾 (𝑥 )
+
+˜𝑔 𝑒 ˆ𝛿 𝑙,𝑒,𝑏 𝑒 (𝑥 ).
+
+(12) The structured post-calibration error estimate is 
+
+𝑞 𝑀 (𝑐 ) = 𝑚 𝑇 + 𝑚 𝑄 22 + 𝑣 𝑇 + 𝑣 𝑄 , (13) 
+
+> 5
+
+where 𝑣 𝑇 , 𝑣 𝑄 are offline estimates of squared residual norms, assuming zero-mean, uncorrelated residuals. The vector sum captures skipping–quantization interactions. We compute it in a low-dimensional output subspace and reuse input projections across configurations. 
+
+Lightweight score correction. To further improve predic-tion accuracy, we refine the structured estimate using a light-weight layer-specific MLP: ˆ𝐸 𝑀 (𝑐 ) = 𝑞 𝑀 (𝑐 ) exp [ℎ𝑙 (𝑝 𝑙 (𝑥 ), 𝑔, 𝜙 𝑐 , log 𝑞 𝑀 (𝑐 ))] , (14) where 𝑝 𝑙 (𝑥 ) is the projected input, 𝑔 contains the normal-ized routing weights, and 𝜙 𝑐 encodes the configuration and its precision assignment. The MLP is trained offline to predict log (𝐸 𝑀 (𝑐 )/ 𝑞 𝑀 (𝑐 )) ,learning a multiplicative correction to 𝑞 𝑀 (𝑐 ) rather than the entire error function. 
+
+## 3.4 Sensitivity-Aware Bit Allocation 
+
+Following Observation 3, Eq. (9) weights predicted error by layer sensitivity and relative token importance. 
+
+Layer and token sensitivity. We average Fisher sensitivity (Eq. (6)) over profiling tokens to obtain ¯ 𝐹 𝑙 . A lightweight ridge regression predicts log token sensitivity relative to the document mean at each layer, using position, routing, hidden-state, and attention features. Given the predicted log-relative sensitivity ˆ 𝑦 𝑡,𝑙 , our system computes 
+
+𝑢 𝑡,𝑙 = exp [︁ 𝛾 clip ( ˆ𝑦 𝑡,𝑙 )]︁ , 𝑤 𝑡,𝑙 = 𝑢 𝑡,𝑙 
+
+𝑛 𝑡,𝑙 
+
+, (15) where clipping and 𝛾 control the dynamic range of token importance, and normalization by 𝑛 𝑡,𝑙 preserves the relative scale of layer sensitivity. During prefill, 𝑛 𝑡,𝑙 is the mean importance over all prompt tokens at the current layer. During decode, our system uses a running mean with an offline prior: 
+
+𝑛 𝑡,𝑙 = 32 𝜇 𝑙 +∑︁ 𝑖 <𝑡 𝑢 𝑖,𝑙 
+
+32 + 𝑡 , (16) where 𝜇 𝑙 is the offline-profiled mean importance and 𝑡 
+
+counts positions from the start of the prompt. 
+
+Generation-oriented prefill sensitivity. Following Observa-tion 4, we split profiling sequences into prompts and con-tinuations and retain only generation-relevant prediction losses: 
+
+𝐹 mask  
+
+> 𝑡,𝑙
+
+= 1
+
+𝑅 
+
+> 𝑅
+
+∑︁  
+
+> 𝑟 =1
+
+∇ℎ𝑡,𝑙 ∑︁ 𝑗 ∈ G 
+
+ℓ (𝑟 )
+
+> 𝑗
+> 22
+
+, (17) 
+
+Algorithm 1 Runtime configuration selection in our system. 
+
+Input: Hidden states {𝑥 𝑡 }𝑡 ∈ T , runtime features, layer 𝑙 , in-ference phase, offline profiles, budget state (𝑆, 𝐶, 𝑅 𝑙 )
+
+Output: Configurations {𝑐 ★ 
+
+> 𝑡
+
+}, bit-widths {b★ 
+
+> 𝑡
+
+}, updated bud-get state  
+
+> 1:
+
+𝜆 ← 𝜆 ★ exp (( 𝑆 − 𝐶 )/ 𝜂 phase ) 
+
+> 2:
+
+{(E 𝑡 , 𝑔 𝑡 )} ← RouterTop8 ({ 𝑥 𝑡 })  
+
+> 3:
+
+{( 𝐹 eff  
+
+> 𝑡,𝑙
+
+, 𝑤 𝑡,𝑙 )} ← PhaseSensitivity (features , 𝑙, phase ) 
+
+> 4:
+
+for all 𝑡 ∈ T do  
+
+> 5:
+
+for all 𝑐 ∈ C do  
+
+> 6:
+
+b𝑡 (𝑐 ) ← AssignBits (𝑐, E𝑡 , 𝑔 𝑡 , ˆ𝑠 𝑙 ) 
+
+> 7:
+
+ˆ𝐸 𝑀,𝑡 (𝑐 ) ← PredictError (𝑥 𝑡 , E𝑡 , 𝑔 𝑡 , 𝑐, b𝑡 (𝑐 ))  
+
+> 8:
+
+𝐿 𝑡,𝑙 (𝑐 ) ← 𝐹 eff  
+
+> 𝑡,𝑙
+
+𝑤 𝑡,𝑙 ˆ𝐸 𝑀,𝑡 (𝑐 ) 
+
+> 9:
+
+end for  
+
+> 10:
+
+𝑐 ★ 
+
+> 𝑡
+
+← arg min 𝑐 ∈ C [𝐿 𝑡,𝑙 (𝑐 ) + 𝜆 bits (𝑐 )]  
+
+> 11:
+
+end for  
+
+> 12:
+
+if prefill then  
+
+> 13:
+
+𝐵 cap  
+
+> 𝑙
+
+← LayerCap (𝑅 𝑙 , 𝑙 ) 
+
+> 14:
+
+if ∑︁ 𝑡 bits (𝑐 ★ 
+
+> 𝑡
+
+) > 𝐵 cap  
+
+> 𝑙
+
+or 𝑙 = 𝐿 − 1 then  
+
+> 15:
+
+{𝑐 ★ 
+
+> 𝑡
+
+} ← LowerHullAllocate ({ 𝐿 𝑡,𝑙 (𝑐 )} , 𝐵 cap  
+
+> 𝑙
+
+) 
+
+> 16:
+
+end if  
+
+> 17:
+
+𝑅 𝑙 +1 ← 𝑅 𝑙 −∑︁ 𝑡 bits (𝑐 ★ 
+
+> 𝑡
+
+) 
+
+> 18:
+
+end if  
+
+> 19:
+
+(𝑆, 𝐶 ) ← ( 𝑆 +∑︁ 𝑡 bits (𝑐 ★ 
+
+> 𝑡
+
+), 𝐶 + |T | ˆ𝑚 𝑙 ) 
+
+> 20:
+
+b★ 
+
+> 𝑡
+
+← b𝑡 (𝑐 ★ 
+
+> 𝑡
+
+) for all 𝑡 
+
+where G denotes prediction positions whose targets are the second and subsequent continuation tokens. Here, ℓ (𝑟 )
+
+> 𝑗
+
+is the next-token cross-entropy loss at prediction position 𝑗 
+
+for the 𝑟 -th sampled label set. We compute separate layer sensitivities and fit token-importance predictors for intermediate prompt positions. The effective layer sensitivity is 
+
+𝐹 eff  
+
+> 𝑡,𝑙
+
+={︄ ¯𝐹 mask  
+
+> 𝑙
+
+, intermediate prompt ,
+
+¯𝐹 𝑙 , otherwise , (18) where ¯ 𝐹 mask  
+
+> 𝑙
+
+is the average masked sensitivity of interme-diate prompt positions. Our system uses the corresponding token-importance predictor in each case. The final prompt position retains conventional sensitivity estimates because its prediction initiates generation. At the final MoE layer, intermediate prompt positions have zero masked sensitivity because their outputs do not affect subsequent generation. The quality-loss term is therefore zero, so our system selects a minimum-cost configuration. 
+
+## 3.5 Phase-Aware Budget Control 
+
+The budget controller regulates cumulative bit usage through phase-specific feedback. 
+
+> 6
+
+Feedback-driven bit allocation. For each target ¯ 𝐵 , offline calibration determines 𝜆 ★ and expected per-layer usage ˆ 𝑚 𝑙 
+
+separately for prefill and decode. Over completed decisions 
+
+D𝑠 , we track actual usage 𝑆 =∑︁ (𝑡,𝑙 ) ∈ D 𝑠 bits (𝑐 ★ 
+
+> 𝑡,𝑙
+
+) and ref-erence usage 𝐶 =∑︁ (𝑡,𝑙 ) ∈ D 𝑠 ˆ𝑚 𝑙 , separately for prefill and decode. Layer-specific references preserve nonuniform allo-cation. The controller updates: 
+
+𝜆 = 𝜆 ★ exp (︃ 𝑆 − 𝐶 𝜂 )︃ , (19) where 𝜂 controls feedback strength. Following the form of dual mirror descent [3], this update favors lower-cost configurations when usage exceeds the reference and higher-cost configurations otherwise. 
+
+Decode budget control. For 𝐿 MoE layers, decode uses 
+
+𝜂 decode = 32 𝐿 ¯𝐵 to tolerate short-term fluctuations while regulating average usage. 
+
+Prefill budget control. Given a prompt of length 𝑃 , the con-troller enforces a total nominal prefill budget of 𝐵 prefill = 𝑃𝐿 ¯𝐵 .It uses the same feedback mechanism with 𝜂 prefill = 𝑃 ¯𝐵 , to-gether with a layer-level feasibility constraint. Let 𝑅 𝑙 denote the remaining budget before layer 𝑙 , indexed from 0 to 𝐿 − 1, with 𝑅 0 = 𝐵 prefill . Given minimum and maximum configuration costs of 4 and 24, the layer budget is capped at 
+
+𝐵 cap  
+
+> 𝑙
+
+= min (24 𝑃, 𝑅 𝑙 − 4𝑃 (𝐿 − 𝑙 − 1)) , (20) reserving the minimum feasible budget for all remaining layers. If Eq. (9) exceeds this cap, or at the final layer, we retain each token’s lower convex hull of bit cost versus quality loss. Starting from minimum-cost configurations, we greedily apply feasible next-hull upgrades maximizing quality im-provement per additional bit, (𝐿 𝑡,𝑙 (𝑐 𝑖 ) − 𝐿 𝑡,𝑙 (𝑐 𝑗 ))/( bits (𝑐 𝑗 ) − 
+
+bits (𝑐 𝑖 )) , until no beneficial feasible upgrade remains. This enforces the nominal prefill budget before weight sharing (§4). 
+
+## 4 Implementation 
+
+We implement our system by extending llama.cpp [21] to support runtime configuration selection and storage-backed expert execution. Configuration selection, error prediction, and budget con-trol are shared across platforms. On Jetson Orin Nano, con-figuration kernels and expert execution run on the GPU with CUDA; on Pixel 11, the same steps run on the CPU backend (Table 2). 
+
+Incremental expert loading. We adopt AnyBCQ [43], which shares weight bit-planes across precisions. Each expert is stored as a 2-bit base part with incremental extensions for 3-
+
+Table 2: Hardware and software configurations. Jetson Orin Nano Pixel 11 
+
+SoC NVIDIA Orin Google Tensor G6 CPU 6-core Cortex-A78AE 7-core Arm C1 GPU 1024-core Ampere PowerVR CXTP Memory 8 GB LPDDR5 12 GB LPDDR5 Storage 1 TB NVMe SSD 512 GB Zoned UFS OS Ubuntu 22.04 Android 17 SDK JetPack 6.2.1 Android NDK r30 Backend CUDA 12.6 CPU (Arm NEON) and 4-bit execution. The runtime caches individual weight parts in DRAM and retrieves only the required missing parts from storage, enabling weight reuse across precisions and translating dynamic precision selection into I/O savings. 
+
+Low-overhead runtime execution. On Jetson, the runtime evaluates candidate configurations on the GPU immediately after routing, reusing input projections and collecting atten-tion statistics within the flash-attention kernel [11]. The host runtime retrieves the selected weight parts and constructs an execution plan. Custom mixed-precision kernels execute ex-perts with different bit-widths within a single kernel launch, followed by weighted aggregation and configuration-specific output calibration. 
+
+Pixel implementation. On Pixel 11, we use the llama.cpp CPU backend with five threads pinned to the performance cores. Configuration kernels are ported to FP32 CPU code, at-tention statistics are collected inside the CPU flash-attention operator, and NEON BCQ kernels execute mixed-precision experts in a single operator. Expert parts are read from UFS with direct I/O into a host-memory cache of the same size as on Jetson. 
+
+Shared prefill. During prefill, the runtime aggregates ex-pert requests across prompt tokens at each layer and loads each expert at its highest requested precision. It then reuses these weights to expand individual token configurations, restoring skipped experts from their original top-8 sets and increasing precisions using the weight parts already requested. This helps preserve model quality without in-creasing the requested weight volume. Output calibration parameters are fitted offline for all configurations that shared prefill can produce, including those with seven or eight experts. 
+
+## 5 Evaluation 
+
+We evaluate the model quality and inference efficiency of our system on mobile devices, its effectiveness across models 
+
+> 7
+
+and memory capacities, and the contributions and runtime costs of its design. 
+
+## 5.1 Experimental Setup 
+
+Models and platforms. We primarily evaluate Qwen3-30B-A3B [55] on two memory-constrained devices: NVIDIA Jet-son Orin Nano (Nano) and Google Pixel 11 (Pixel) (Table 2). We additionally evaluate DeepSeek-V2-Lite [12] to assess generalization across models. Model quality is evaluated on an NVIDIA H200 using the same configurations as on the mobile devices. We cross-validate the results on Nano using a subset of inputs and confirm identical outputs. 
+
+Configurations and baselines. We evaluate our system at target bit budgets ¯ 𝐵 ∈ { 8, 10 , 12 }. We compare against conventional uniform quantization and representative MoE optimization methods, including recent state-of-the-art approaches: 
+
+• Uniform 2-Bit, 3-Bit, and 4-Bit use uniformly quantized expert weights at the respective bit-widths with the default expert count. 
+
+• EdgeMoE [57] employs mixed-precision expert quantization and offloading for on-device MoE infer-ence. 
+
+• CECAR [30] exploits cache-aware expert routing to improve expert locality. 
+
+• Static-𝐾 ∗ + DPA adapts DPA-MoE [32] to dynami-cally allocate expert precisions with a fixed expert count. For each target budget, we use the expert count that empirically achieves the highest accuracy (𝐾 ∗ = 3, 4, 5, 5 at ¯ 𝐵 = 8, 10 , 12 , 14, respectively). We additionally include ¯ 𝐵 = 14 in the quality–efficiency comparison. 
+
+• ProQuant [5] jointly optimizes expert pruning and mixed-precision allocation offline. We use its 2-bit average expert storage precision. 
+
+• DyMoE [25] dynamically prioritizes experts with depth-aware precision scheduling. We use its 4/0 con-figuration, retaining critical experts at 4-bit precision and skipping sub-critical experts. 
+
+• MoE-APEX [50] uses adaptive expert precision and skipping for efficient expert offloading. All quantized methods use the same AnyBCQ weight bank [43]. We use a 2 GB expert cache on both devices, with each method’s own caching policy where applicable and ex-pert LRU otherwise. We enable shared prefill (§4) for our approach, Static-𝐾 ∗ + DPA, and MoE-APEX. For the other methods, shared prefill does not change the executed experts or their bit-widths. 
+
+Metrics and workloads. We evaluate model quality on four benchmarks: MMLU [22] (1,000 questions), ARC-Challenge [9] (512, normalized accuracy), GSM8K [10] (512, strict match), and MBPP [1] (224, pass@1). We re-port the equally weighted average across benchmarks. For MMLU, we sample 17 or 18 questions per subject and weight subject-level accuracies by their full test-set sizes. We disable thinking mode for Qwen3 and compute 95% confidence in-tervals (CIs) for accuracy differences using paired bootstrap resampling with 10,000 replicates [33]. For system measurements, we use GSM8K and MBPP be-cause they involve autoregressive generation. Each method greedily generates 256 tokens per sampled prompt regardless of EOS. We report time per output token (TPOT), end-to-end request latency, decoding energy per token, and expert storage reads per decoded token. 
+
+## 5.2 Model Quality 
+
+Table 3 summarizes model quality across bit budgets. While BF16 uses 128 bits per token and layer, our system operates at ¯ 𝐵 = 8, 10 , 12 with average accuracy losses of only 3.02, 1.71, and 1.31 percentage points (pp), respectively. At matched target budgets, our system achieves 2.52– 5.20 pp higher average accuracy than Static-𝐾 ∗ + DPA, de-spite its empirically optimized fixed expert count, with all paired 95% CIs excluding zero. The gains increase as the budget decreases, highlighting the importance of adapting both expert count and precision under tight budgets. At ¯ 𝐵 = 12, our system achieves accuracy within 0.70 pp of uniform 4-bit while using 64.0% fewer decode bits (11.53 vs. 32). It also outperforms uniform 2-bit by 6.26 pp while using fewer decode bits. Our system also achieves a favorable quality–bit cost trade-off over existing methods based on mixed-precision quan-tization (EdgeMoE), offline pruning and quantization (Pro-Quant), cache-aware routing (CECAR), and depth-aware ex-pert prioritization (DyMoE). At ¯ 𝐵 = 10, our system achieves 0.81–5.93 pp higher average accuracy than these methods while using 42.5–61.8% fewer decode bits. Compared with MoE-APEX, which adaptively adjusts expert precision and skips experts, our system at ¯ 𝐵 = 12 achieves accuracy within 1.03 pp with 56.1% fewer decode bits. 
+
+## 5.3 Inference Efficiency 
+
+Decoding performance. Figure 6 shows the quality–efficiency trade-offs on Nano and Pixel, with accuracy averaged over GSM8K and MBPP. Across ¯ 𝐵 = 8, 10 , 12, our system achieves 2.45–3.14 × decoding speedups over uniform 4-bit on Nano and 2.91–4.15 × on Pixel. At matched budgets, our system achieves 3.93–8.05 pp higher accuracy than Static-𝐾 ∗ + DPA, with TPOT differing 
+
+> 8
+
+Table 3: Model quality (%) across bit budgets. Parentheses indicate accuracy loss (pp) from BF16; bold denotes the best accuracy within each budget group. 
+
+Bit Range Method Target Decode MMLU ARC-Challenge GSM8K MBPP Average (Loss) 
+
+≤ 8 Ours ( ¯ 𝐵 = 8) 8 7.65 78.82 52.34 87.50 77.23 73.97 (3.02) Static-𝐾 ∗ + DPA ( ¯ 𝐵 = 8) 8 8.00 78.21 48.24 83.01 65.63 68.77 (8.23) 8–10 Ours ( ¯ 𝐵 = 10) 10 9.56 78.42 52.15 88.87 81.70 75.28 (1.71) Static-𝐾 ∗ + DPA ( ¯ 𝐵 = 10) 10 10.00 78.53 48.63 83.20 77.68 72.01 (4.98) 10–12 Ours ( ¯ 𝐵 = 12) 12 11.53 79.24 53.71 88.09 81.70 75.68 (1.31) Static-𝐾 ∗ + DPA ( ¯ 𝐵 = 12) 12 12.00 78.61 52.15 83.79 78.13 73.17 (3.83) 16–19 Uniform 2-Bit 16 16.00 74.33 52.54 78.52 72.32 69.43 (7.57) EdgeMoE – 16.61 75.82 53.91 79.88 74.11 70.93 (6.07) ProQuant – 18.14 75.11 56.64 72.46 73.21 69.36 (7.64) 24–32 Uniform 3-Bit 24 24.00 79.19 54.30 89.06 81.70 76.06 (0.94) DyMoE 24 24.00 78.66 51.17 87.70 80.36 74.47 (2.53) CECAR – 25.00 79.66 53.13 82.23 78.13 73.28 (3.71) MoE-APEX – 26.24 79.11 55.08 88.28 84.38 76.71 (0.29) Uniform 4-Bit 32 32.00 79.27 53.71 89.06 83.48 76.38 (0.62) – BF16 128 128.00 79.44 56.25 89.26 83.04 77.00 100 150 200 250                                
+
+> TPOT (ms/token)
+> 75 80 85
+> Average Accuracy (%)
+> B8
+> B10 B12
+> B14 B8
+> B10 B12 20 40 60 80
+> End-to-End Latency (s)
+> 1.0 1.5 2.0 2.5
+> Decode Energy (J/token)
+> 0200 400 600
+> Expert Reads (MB/token)
+> BF16
+> 500 1000 1500
+> TPOT (ms/token)
+> 75 80 85
+> Average Accuracy (%)
+> B8
+> B10 B12
+> B14 B8
+> B10 B12 100 200 300 400
+> End-to-End Latency (s)
+> 246
+> Decode Energy (J/token)
+> 0200 400 600
+> Expert Reads (MB/token)
+> BF16
+> Jetson Orin Nano Pixel 11
+> Ours Uniform EdgeMoE CECAR Static-K*+ DPA ProQuant DyMoE MoE-APEX
+
+Figure 6: Quality–efficiency trade-offs on Jetson Orin Nano and Pixel 11. Accuracy is averaged over the generation-based benchmarks (GSM8K and MBPP). Labels indicate target bit budgets. 
+
+by at most 2.9% on Nano and 6.0% on Pixel. Jointly adapting expert count and precision thus improves model quality over an empirically optimized fixed count at comparable decoding latency. Compared with CECAR, which exploits expert locality, our system at ¯ 𝐵 = 10 achieves 5.11 pp higher accuracy while reducing TPOT by 10.5% on Nano and 22.5% on Pixel. Com-pared with MoE-APEX, which adaptively adjusts expert pre-cision and skips experts, our system at ¯ 𝐵 = 12 achieves 2.11 ×
+
+and 2.40 × decoding speedups on Nano and Pixel, respec-tively, with only 1.44 pp lower accuracy. These comparisons 
+
+> 9
+
+highlight the benefits of explicitly balancing expert count and precision. 
+
+End-to-end performance. For 256-token generation, our system achieves 2.21–2.73 × and 2.47–3.22 × speedups over uniform 4-bit on Nano and Pixel, respectively. At matched budgets, higher prefill latency leads to 2.4–5.0% and 2.0–8.0% longer request latency than Static-𝐾 ∗ + DPA on Nano and Pixel, respectively. However, joint optimization enables comparable or higher accuracy at a lower bit budget. At ¯ 𝐵 = 10, our system achieves higher accuracy than Static-𝐾 ∗ + DPA at ¯ 𝐵 = 14 (85.28% vs. 84.04%). It reduces TPOT by 21.2% on Nano and 28.7% on Pixel, with request latency reductions of 16.7% and 20.3%, respectively. Thus, the quality gains from joint opti-mization translate into latency savings at comparable model quality. 
+
+Energy efficiency. Relative to uniform 4-bit, our system reduces decoding energy per token by 49.9–57.7% on Nano and 64.5–73.8% on Pixel. At ¯ 𝐵 = 10, it consumes 13.8% and 20.7% less decoding energy than CECAR on Nano and Pixel, respectively, while achieving higher accuracy. At ¯ 𝐵 = 12, it uses 44.1% and 57.4% less decoding energy per token than MoE-APEX on Nano and Pixel, respectively. At matched budgets, our system achieves higher accuracy than Static-𝐾 ∗
+
++ DPA with decoding energy differing by at most 2.8% across both devices. 
+
+Expert storage reads. With the same 2 GB cache, our system at ¯ 𝐵 = 8 reads only 70.1 MB and 72.7 MB of expert weights per decoded token on Nano and Pixel, respectively, com-pared with 638.1 MB and 640.4 MB for uniform 4-bit. These reductions (9.10 × and 8.81 ×) exceed the 4.18 × reduction in decode bit cost. Jointly reducing expert count and precision lowers weight demand, while lower-precision weights can increase effective cache capacity, further reducing storage reads. 
+
+TPOT breakdown. We profile teacher-forced decoding on Nano using four documents with 64-token continuations and two runs per document. As shown in Figure 7, expert I/O stalls account for 71.1% of TPOT under uniform 4-bit. Our system at ¯ 𝐵 = 10 substan-tially reduces both expert I/O stalls and expert computation time. Compared with Static-𝐾 ∗ + DPA at comparable accu-racy ( ¯ 𝐵 = 14), our system further reduces expert I/O stalls through joint optimization. These savings outweigh the run-time decision overhead, with reduced I/O stalls being the primary source of decoding speedups. The consistent improvements across GPU-based execution on Nano and CPU-based execution on Pixel demonstrate the applicability of our approach across different mobile execution environments. 0 .25 .5 .75 1     
+
+> Normalized TPOT
+> Ours ( B10) Static-K*+ DPA ( B14) Uniform 4-Bit 1.49 .40 Expert I/O Stall Expert Computation Other Computation Overhead
+
+Figure 7: TPOT breakdown on Nano, normalized to uniform 4-bit. Table 4: TPOT (ms/token) on Nano under different cache and prefetch settings. 
+
+Setting Uniform 4-Bit Ours ¯𝐵 = 8 ¯𝐵 = 10 ¯𝐵 = 12 No Cache 423.7 149.4 171.2 192.2 LRU Cache 234.8 82.9 93.7 103.7 LRU + Oracle Prefetch 189.0 62.6 68.4 74.8 
+
+## 5.4 Caching and Prefetching 
+
+We evaluate our system under three settings: no cache, a 2 GB LRU cache, and the same cache with a one-layer-ahead oracle prefetcher using an expert weight access trace recorded with-out prefetching. We use four C4 documents with 256-token teacher-forced continuations and three runs per document. Table 4 shows that our system achieves 2.20–2.84 × de-coding speedups over uniform 4-bit without caching and 2.27–2.83 × with LRU caching. The same LRU cache reduces expert reads by 76.2% for our system at ¯ 𝐵 = 8, compared with 54.4% for uniform 4-bit, consistent with increased effective cache capacity. Even with oracle prefetching, our system achieves 2.53– 3.02 × decoding speedups over uniform 4-bit. Reducing expert weight demand thus complements caching and prefetching, which avoid repeated storage reads and overlap I/O with computation, respectively. 
+
+## 5.5 Generalization to Other Models 
+
+To assess model generalization, we evaluate DeepSeek-V2-Lite, which activates six of 64 routed experts per token in each of its 26 MoE layers. We use the same 80 candidate con-figurations and target bit budgets for routed experts, keeping shared experts in BF16. Figure 8 shows that our system achieves 2.09–2.71 × de-coding speedups over uniform 4-bit. At matched budgets, it improves accuracy over Static-𝐾 ∗ + DPA by 1.66–1.86 pp while reducing TPOT by 2.9–7.8% and expert storage reads by 13.3–24.2%. These results demonstrate that the benefits            
+
+> 10 100 150 200 250
+> TPOT (ms/token)
+> 25 30 35 40 45
+> Average Accuracy (%)
+> B8B10
+> B12 B8
+> B10 B12 0200 400 600
+> Expert Reads (MB/token)
+> BF16
+> Ours Uniform Static-K*+ DPA
+
+Figure 8: Quality–efficiency trade-offs for DeepSeek-V2-Lite on Nano (GSM8K and MBPP). 8 10 12 14 16       
+
+> Memory Limit (GB)
+> 0.25 .5 .75 1
+> Normalized TPOT
+> Uniform 4-Bit Ours B8Ours B10 Ours B12
+
+Figure 9: TPOT on Jetson AGX Orin, normalized to uniform 4-bit at each memory limit. 
+
+of joint optimization extend to a different MoE architecture with a different expert pool size, routing width, and shared experts. 
+
+## 5.6 Impact of Memory Constraints 
+
+We evaluate how the performance benefits of our system over uniform 4-bit quantization vary with available memory. Using a Jetson AGX Orin (64 GB), we vary available memory from 8 to 16 GB in 2 GB increments. The corresponding expert cache sizes range from 2 to 10 GB. All configurations use the same cache size and LRU policy at each memory limit. We measure teacher-forced decoding of 256 tokens on four C4 documents, with three repetitions per document. Figure 9 shows that our system consistently outperforms uniform 4-bit across all memory limits. The speedups are largest under tight memory constraints, reaching 2.18–2.77 ×
+
+at 8 GB, and persist even at 16 GB (1.21–1.27 ×). As avail-able memory increases, the cache hit rate of uniform 4-bit rises from 54.5% to 96.9%, reducing the potential for further storage I/O savings. These results highlight the particular value of reducing expert weight demand under tight mem-ory constraints, where limited cache capacity makes expert offloading more costly. B8 B10 B12   
+
+> Target Bit Budget
+> 0.1 .2 .3
+> KL Divergence
+> Fixed Expert Count Uniform Expert Precision Ours
+
+Figure 10: KL divergence under restricted and joint configuration selection. 
+
+## 5.7 Ablation Study 
+
+We measure KL divergence from BF16 on 32 held-out C4 documents, prefilling the first half of each document and teacher-forcing the second half. We average KL divergence over continuation positions and across documents. Shared prefill is disabled to isolate the effects of configuration selec-tion. 
+
+Benefits of joint optimization. We compare our system with two variants that restrict its configuration space. The fixed-count variant dynamically allocates expert precisions using the empirically best-performing fixed expert count for each budget ( 𝐾 = 3, 4, 5 at ¯ 𝐵 = 8, 10 , 12, respectively). The uniform-precision variant dynamically selects both expert count and bit-width but assigns the same bit-width to all selected ex-perts within each decision. All other components remain unchanged. Each variant independently calibrates its bit-cost weight, with mean bit usage in each phase within 0.8% of the target. Figure 10 shows that our system reduces KL divergence by 14.8–21.6% relative to the fixed-count variant, demon-strating the benefit of runtime count adaptation even with an optimized fixed count. Relative to the uniform-precision variant, it reduces KL divergence by 4.5–13.6%, highlighting the benefit of heterogeneous per-expert precision. Together, these results support the joint adaptation of expert count and precision. 
+
+Impact of individual components. We evaluate four cumu-lative optimization stages. Static-𝐾 ∗ + DPA dynamically allocates expert precisions with an empirically optimized fixed expert count. + Joint Selection jointly selects expert count and precision under a fixed bit budget for each token and layer. + Sensitivity-Aware Allocation incorporates layer sensitivity and token importance to adaptively allocate bits across layers and tokens. Ours (Full) further incorpo-rates 𝜆 feedback for budget control and the prefill-specific sensitivity rule using 𝐹 mask .   
+
+> 11 B8B10 B12
+> Target Bit Budget
+> 0.25 .5 .75 1
+> Normalized KL Divergence
+> Static-K*+ DPA + Joint Selection + Sensitivity-Aware Allocation Ours (Full) Oracle
+
+Figure 11: Cumulative ablation normalized to Static-𝐾 ∗
+
++ DPA at each budget. Hatched bars denote the exact-error oracle. 
+
+Figure 11 shows that joint selection alone provides lim-ited gains under a fixed per-decision bit budget. Sensitivity-aware allocation enables more effective use of the expanded configuration space, reducing KL divergence by a further 16.6–20.6%. The full system achieves a 24.3–27.2% reduction relative to Static-𝐾 ∗ + DPA, highlighting the complementary roles of joint selection and adaptive budget allocation. 
+
+Effectiveness of the error predictor. We compare against an oracle that uses exact layer-output errors instead of predic-tions, with an independently calibrated bit-cost weight. Our system captures 70.5–75.8% of the oracle’s KL reduction over Static-𝐾 ∗ + DPA. 
+
+## 5.8 Runtime Overhead 
+
+We profile configuration selection and attention-statistics collection on Nano and Pixel at ¯ 𝐵 = 8, 10 , 12. Decision costs remain nearly constant at 4.62 ms/token on Nano and range from 10.54 to 11.10 ms/token on Pixel, accounting for 4.41– 5.57% and 2.46–3.36% of the corresponding uninstrumented TPOT, respectively. The exported decision tables and score-correction MLP parameters occupy 93.9 MB and 0.47 MB, respectively. 
+
+## 6 Related Work 
+
+Expert offloading. Existing MoE offloading systems reduce expert transfer overhead through caching and prefetching by exploiting expert activation patterns [15, 18, 19, 26, 40, 49, 54, 63]. SliceMoE [7] further enables bit-slice-grained expert caching. Recent systems adapt expert execution to cache residency [30, 50, 65]: MoE-APEX [50] reduces cache-miss overhead through adaptive expert precision and skipping, while SMoE [65] and CECAR [30] employ cache-aware rout-ing. Rather than adapting to cache residency, our approach optimizes expert count and precision based on their pre-dicted impact on model quality under a shared bit budget, complementing caching and prefetching by reducing expert weight demand itself. 
+
+Adaptive expert activation. Prior work dynamically adjusts expert counts based on routing scores, activation thresholds, or learned routing mechanisms [23, 28, 41, 56, 58, 59]. Adap-MoE [62] and Alloc-MoE [39] further exploit layer sensitivity to adapt expert activation. LDA [31] mitigates distribution shifts introduced by expert skipping through output calibra-tion. Rather than adapting expert count alone, we explic-itly explore the trade-off between more low-precision and fewer high-precision experts, accounting for configuration-dependent post-calibration errors. 
+
+Mixed-precision MoE inference. EdgeMoE [57], MxMoE [16], and GEMQ [13] assign expert precisions offline. ProQuant [5] jointly optimizes expert pruning and precision during offline model compression, while MC-MoE [24] and EAC-MoE [6] combine offline mixed-precision quantization with run-time expert pruning. Other approaches adapt precision during inference [8, 25, 32, 38, 51, 52, 61]: D2MoE [51] employs a learned precision router, DPA-MoE [32] dynami-cally allocates precision to a fixed number of experts, and DyMoE [25] combines runtime precision adaptation with depth-dependent expert retention schedules. Multi-precision representations [42–44] such as AnyBCQ [43] enable effi-cient access to expert weights at different precisions. Unlike approaches that optimize expert configurations offline or constrain runtime adaptation through fixed expert counts, retention schedules, or cache residency, our system jointly optimizes expert count and per-expert precision at runtime for each token and MoE layer under a shared average bit budget. Post-calibration error prediction and phase-aware sensitivity estimation enable quality-aware bit allocation. 
+
+## 7 Conclusion 
+
+This paper presented an on-device MoE inference system that jointly optimizes expert count and per-expert preci-sion at runtime under a shared average bit budget. Our system combines calibration-aware error prediction, phase-aware sensitivity estimation, and online budget control to reduce expert weight demand while preserving model quality. Compared with dynamic precision allocation using empiri-cally optimized fixed expert counts, we improve accuracy by 5.61 pp on average over GSM8K and MBPP at matched bud-gets ¯ 𝐵 = 8, 10 , 12, and reduce decoding latency by 25.0% on average at comparable accuracy. Compared with MoE-APEX, we achieve an average decoding speedup of 2.25 × and 50.7% lower decoding energy per token across two mobile devices, with only a 1.44 pp accuracy reduction. These benefits extend across different MoE architectures and memory capacities. 
+
+> 12
+
+## References 
+
+[1] Jacob Austin, Augustus Odena, Maxwell Nye, Maarten Bosma, Henryk Michalewski, David Dohan, Ellen Jiang, Carrie Cai, Michael Terry, Quoc Le, and Charles Sutton. 2021. Program Synthesis with Large Language Models. arXiv:2108.07732 [cs.PL] https://arxiv.org/abs/2108. 07732 [2] Hicham Badri and Appu Shaji. 2023. Half-Quadratic Quantization of Large Machine Learning Models. https://dropbox.github.io/hqq_blog/ Code: https://github.com/dropbox/hqq. [3] Santiago Balseiro, Haihao Lu, and Vahab Mirrokni. 2020. Dual Mirror Descent for Online Allocation Problems. In Proceedings of the 37th International Conference on Machine Learning (ICML) (Proceedings of Machine Learning Research, Vol. 119) . PMLR, Virtual Event, 613–628. https://proceedings.mlr.press/v119/balseiro20a.html [4] Shiyi Cao, Shu Liu, Tyler Griggs, Peter Schafhalter, Xiaoxuan Liu, Ying Sheng, Joseph E. Gonzalez, Matei Zaharia, and Ion Stoica. 2025. MoE-Lightning: High-Throughput MoE Inference on Memory-constrained GPUs. In Proceedings of the 30th ACM International Conference on Ar-chitectural Support for Programming Languages and Operating Systems, Volume 1 (ASPLOS) . Association for Computing Machinery, New York, NY, USA, 715–730. doi:10.1145/3669940.3707267 [5] Jiaqi Chen, Xianglong Yan, Chengzhu Bao, Xie Chen, and Yulun Zhang. 2026. ProQuant: Preserving Expert Quality over Quan-tity in Ultra-Low-Bit Quantization of Mixture-of-Experts Models. arXiv:2610.30779 [cs.AI] https://arxiv.org/abs/2610.30779 [6] Yuanteng Chen, Yuantian Shao, Peisong Wang, and Jian Cheng. 2025. EAC-MoE: Expert-Selection Aware Compressor for Mixture-of-Experts Large Language Models. In Proceedings of the 63rd Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) . Association for Computational Linguistics, Vienna, Aus-tria, 12942–12963. doi:10.18653/v1/2025.acl-long.633 [7] Yuseon Choi, Sangjin Kim, Jungjun Oh, Gwangtae Park, Byeongcheol Kim, and Hoi-Jun Yoo. 2026. SliceMoE: Bit-Sliced Expert Caching un-der Miss-Rate Constraints for Efficient MoE Inference. In Proceedings of the 63rd ACM/IEEE Design Automation Conference (DAC) . Associ-ation for Computing Machinery, New York, NY, USA, 235:1–235:7. doi:10.1145/3770743.3804191 [8] Kexin Chu, Dawei Xiang, Zixu Shen, Yiwei Yang, Zecheng Lin, and Wei Zhang. 2025. Dynamic Expert Quantization for Scalable Mixture-of-Experts Inference. arXiv:2511.15015 [cs.PF] https://arxiv.org/abs/ 2511.15015 [9] Peter Clark, Isaac Cowhey, Oren Etzioni, Tushar Khot, Ashish Sabhar-wal, Carissa Schoenick, and Oyvind Tafjord. 2018. Think you have Solved Question Answering? Try ARC, the AI2 Reasoning Challenge. arXiv:1803.05457 [cs.AI] https://arxiv.org/abs/1803.05457 [10] Karl Cobbe, Vineet Kosaraju, Mohammad Bavarian, Mark Chen, Hee-woo Jun, Lukasz Kaiser, Matthias Plappert, Jerry Tworek, Jacob Hilton, Reiichiro Nakano, Christopher Hesse, and John Schulman. 2021. Train-ing Verifiers to Solve Math Word Problems. arXiv:2110.14168 [cs.LG] https://arxiv.org/abs/2110.14168 [11] Tri Dao, Daniel Y. Fu, Stefano Ermon, Atri Rudra, and Christopher Ré. 2022. FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness. In Advances in Neural Information Processing Systems (NeurIPS) , Vol. 35. Curran Associates, Inc., New Orleans, LA, USA, 16344–16359. doi:10.52202/068431-1189 [12] DeepSeek-AI, Aixin Liu, Bei Feng, Bin Wang, Bingxuan Wang, Bo Liu, Chenggang Zhao, Chengqi Deng, Chong Ruan, Damai Dai, et al. 2024. DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model. arXiv:2405.04434 [cs.CL] https://arxiv.org/abs/2405. 04434 [13] Jianing Deng, Song Wang, Dongwei Wang, Zijie Liu, Tianlong Chen, Huanrui Yang, and Jingtong Hu. 2026. GEMQ: Global Expert-Level Mixed-Precision Quantization for MoE LLMs. In Proceedings of the 43rd International Conference on Machine Learning (ICML) (Proceedings of Machine Learning Research, Vol. 306) . PMLR, Seoul, South Korea, 24313–24333. https://proceedings.mlr.press/v306/deng26t.html [14] Zhen Dong, Zhewei Yao, Daiyaan Arfeen, Amir Gholami, Michael W. Mahoney, and Kurt Keutzer. 2020. HAWQ-V2: Hessian Aware trace-Weighted Quantization of Neural Networks. In Advances in Neural Information Processing Systems (NeurIPS) , Vol. 33. Curran Associates, Inc., Virtual Event, 18518–18529. https://papers.nips.cc/paper/2020/ hash/d77c703536718b95308130ff2e5cf9ee-Abstract.html [15] Zhixu Du, Shiyu Li, Yuhao Wu, Xiangyu Jiang, Jingwei Sun, Qilin Zheng, Yongkai Wu, Ang Li, Hai Helen Li, and Yiran Chen. 2024. SiDA: Sparsity-Inspired Data-Aware Serving for Efficient and Scalable Large Mixture-of-Experts Models. In Proceedings of Machine Learn-ing and Systems (MLSys) , Vol. 6. mlsys.org, Santa Clara, CA, USA, 224–238. https://proceedings.mlsys.org/paper_files/paper/2024/hash/ 698cfaf72a208aef2e78bcac55b74328-Abstract-Conference.html [16] Haojie Duanmu, Xiuhong Li, Zhihang Yuan, Size Zheng, Jiangfei Duan, Xingcheng Zhang, and Dahua Lin. 2025. MxMoE: Mixed-Precision Quantization for MoE with Accuracy and Performance Co-Design. In 
+
+Proceedings of the 42nd International Conference on Machine Learning (ICML) (Proceedings of Machine Learning Research, Vol. 267) . PMLR, Vancouver, Canada, 14793–14806. https://proceedings.mlr.press/v267/ duanmu25a.html [17] Abhinav Dutta, Sanjeev Krishnan, Nipun Kwatra, and Ramachandran Ramjee. 2024. Accuracy is Not All You Need. In Advances in Neural Information Processing Systems (NeurIPS) , Vol. 37. Curran Associates, Inc., Vancouver, Canada, 124347–124390. doi:10.52202/079017-3950 [18] Artyom Eliseev and Denis Mazur. 2023. Fast Inference of Mixture-of-Experts Language Models with Offloading. arXiv:2312.17238 [cs.LG] https://arxiv.org/abs/2312.17238 [19] Zhiyuan Fang, Xingfan Yu, Yuegui Huang, Zicong Hong, Yufeng Lyu, Wuhui Chen, Yue Yu, and Fan Yu. 2026. Fate: Fast Edge Inference of Mixture-of-Experts Models via Cross-Layer Gate. In Proceedings of the ACM Web Conference 2026 (WWW) . Association for Computing Machinery, New York, NY, USA, 5537–5546. doi:10.1145/3774904. 3792527 [20] William Fedus, Barret Zoph, and Noam Shazeer. 2022. Switch Trans-formers: Scaling to Trillion Parameter Models with Simple and Effi-cient Sparsity. Journal of Machine Learning Research 23, 120 (2022), 1–39. https://jmlr.org/papers/v23/21-0998.html [21] Georgi Gerganov and ggml-org contributors. 2026. llama.cpp: LLM Inference in C/C++. https://github.com/ggml-org/llama.cpp. Commit 54cde71. [22] Dan Hendrycks, Collin Burns, Steven Basart, Andy Zou, Mantas Mazeika, Dawn Song, and Jacob Steinhardt. 2021. Measuring Mas-sive Multitask Language Understanding. In Proceedings of the 9th International Conference on Learning Representations (ICLR) . OpenRe-view.net, Virtual Event, Austria. https://mlanthology.org/iclr/2021/ hendrycks2021iclr-measuring/ [23] Quzhe Huang, Zhenwei An, Nan Zhuang, Mingxu Tao, Chen Zhang, Yang Jin, Kun Xu, Kun Xu, Liwei Chen, Songfang Huang, and Yansong Feng. 2024. Harder Task Needs More Experts: Dynamic Routing in MoE Models. In Proceedings of the 62nd Annual Meeting of the Associ-ation for Computational Linguistics (Volume 1: Long Papers) . Associa-tion for Computational Linguistics, Bangkok, Thailand, 12883–12895. doi:10.18653/v1/2024.acl-long.696 [24] Wei Huang, Yue Liao, Jianhui Liu, Ruifei He, Haoru Tan, Shiming Zhang, Hongsheng Li, Si Liu, and Xiaojuan Qi. 2025. Mixture Compressor for Mixture-of-Experts LLMs Gains 
+
+> 13
+
+More. In The Thirteenth International Conference on Learn-ing Representations (ICLR) . OpenReview.net, Singapore, 68628– 68648. https://proceedings.iclr.cc/paper_files/paper/2025/hash/ abc1943857a42935ceacff03c524bb44-Abstract-Conference.html [25] Yuegui Huang, Zhiyuan Fang, Weiqi Luo, Ruoyu Wu, Wuhui Chen, and Zibin Zheng. 2026. DyMoE: Dynamic Expert Orchestration with Mixed-Precision Quantization for Efficient MoE Inference on Edge. arXiv:2603.19172 [cs.LG] https://arxiv.org/abs/2603.19172 [26] Ranggi Hwang, Jianyu Wei, Shijie Cao, Changho Hwang, Xiaohu Tang, Ting Cao, and Mao Yang. 2024. Pre-gated MoE: An Algorithm-System Co-Design for Fast and Scalable Mixture-of-Expert Inference. In 2024 ACM/IEEE 51st Annual International Symposium on Computer Architecture (ISCA) . IEEE, Buenos Aires, Argentina, 1018–1031. doi:10. 1109/ISCA59077.2024.00078 [27] Albert Q. Jiang, Alexandre Sablayrolles, Antoine Roux, Arthur Mensch, Blanche Savary, Chris Bamford, Devendra Singh Chaplot, Diego de las Casas, Emma Bou Hanna, Florian Bressand, et al. 2024. Mixtral of Experts. arXiv:2401.04088 [cs.LG] https://arxiv.org/abs/2401.04088 [28] Peng Jin, Bo Zhu, Li Yuan, and Shuicheng Yan. 2025. MoE++: Accelerating Mixture-of-Experts Methods with Zero-Computation Experts. In The Thirteenth International Conference on Learn-ing Representations (ICLR) . OpenReview.net, Singapore, 50832– 50856. https://proceedings.iclr.cc/paper_files/paper/2025/hash/ 7efe88bb4138d602e56637cfcf713654-Abstract-Conference.html [29] Keisuke Kamahori, Tian Tang, Yile Gu, Kan Zhu, and Baris Kasikci. 2025. Fiddler: CPU-GPU Orchestration for Fast Inference of Mixture-of-Experts Models. In The Thirteenth International Confer-ence on Learning Representations (ICLR) . OpenReview.net, Singapore, 56099–56115. https://proceedings.iclr.cc/paper_files/paper/2025/hash/ 8cd1ce03ea58b3d7dfd809e4d42f08ea-Abstract-Conference.html [30] Byeongju Kim, Hoonki Lee, Byungjun Kim, Inyul Ra, Yongjin Kim, Yongseong Lee, and Sangyeob Kim. 2026. CECAR: Cache & Expert Co-Aware Routing Accelerates On-Device Inference of MoE LLMs. In 
+
+Advances in Neural Information Processing Systems (NeurIPS) . https: //arxiv.org/abs/2611.20119 [31] Dohyeon Kim, Bedionita Soro, and Sung Ju Hwang. 2026. Distribution-Consistent Inference for Dynamic Sparse Mixture-of-Experts. In Find-ings of the Association for Computational Linguistics: EMNLP 2026 .Association for Computational Linguistics, Budapest, Hungary, 49812– 49836. doi:10.18653/2026.findings-emnlp.2320 [32] Jaeyun Kim, Hoonki Lee, Susie Shin, Hyunmin Kim, Dahyun Lee, and Sangyeob Kim. 2026. DPA-MoE: A Runtime Precision Control Framework for MoE Inference. In Findings of the Association for Com-putational Linguistics: EMNLP 2026 . Association for Computational Lin-guistics, Budapest, Hungary, 22761–22778. doi:10.18653/2026.findings-emnlp.1076 [33] Philipp Koehn. 2004. Statistical Significance Tests for Machine Trans-lation Evaluation. In Proceedings of the 2004 Conference on Empirical Methods in Natural Language Processing . Association for Computa-tional Linguistics, Barcelona, Spain, 388–395. https://aclanthology. org/W04-3250/ [34] Frederik Kunstner, Philipp Hennig, and Lukas Balles. 2019. Lim-itations of the empirical Fisher approximation for natural gra-dient descent. In Advances in Neural Information Processing Systems (NeurIPS) , Vol. 32. Curran Associates, Inc., Vancouver, Canada, 4156–4167. https://proceedings.neurips.cc/paper/2019/hash/ 46a558d97954d0692411c861cf78ef79-Abstract.html [35] Sangwoo Kwon, Seong Hoon Seo, Jae W. Lee, and Yeonhong Park. 2025. DP-LLM: Runtime Model Adaptation with Dynamic Layer-wise Precision Assignment. In Advances in Neural Information Processing Systems (NeurIPS) , Vol. 38. Curran Associates, Inc., San Diego, CA, USA, 144921–144945. doi:10.52202/085713-4849 [36] Dmitry Lepikhin, HyoukJoong Lee, Yuanzhong Xu, Dehao Chen, Orhan Firat, Yanping Huang, Maxim Krikun, Noam Shazeer, and Zhifeng Chen. 2021. GShard: Scaling Giant Models with Conditional Computation and Automatic Sharding. In Proceedings of the 9th In-ternational Conference on Learning Representations (ICLR) . OpenRe-view.net, Virtual Event, Austria. https://openreview.net/forum?id= qrwe7XHTmYb [37] Yuhang Li, Ruihao Gong, Xu Tan, Yang Yang, Peng Hu, Qi Zhang, Fengwei Yu, Wei Wang, and Shi Gu. 2021. BRECQ: Pushing the Limit of Post-Training Quantization by Block Reconstruction. In 
+
+Proceedings of the 9th International Conference on Learning Repre-sentations (ICLR) . OpenReview.net, Virtual Event, Austria. https: //openreview.net/forum?id=POWv6hDd9XH [38] Yutong Lin, Yingdi Shan, Shaoyuan Chen, Yuanyong Chen, Yongwei Wu, and Mingxing Zhang. 2026. PagedMoE: Cross-Precision Expert Caching for Token-Level Dynamic Precision in SSD-Resident MoE Inference. arXiv:2611.03173 [cs.AR] https://arxiv.org/abs/2611.03173 [39] Baihui Liu, Kaiyuan Tian, Wei Wang, Zhaoning Zhang, Linbo Qiao, and Dongsheng Li. 2026. Alloc-MoE: Budget-Aware Expert Activation Allocation for Efficient Mixture-of-Experts Inference. In Proceedings of the 64th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) . Association for Computational Linguistics, San Diego, California, United States, 9653–9667. doi:10.18653/v1/2026. acl-long.437 [40] Fangxin Liu, Ning Yang, Zongwu Wang, Chenyang Guan, Haomin Li, Yu Feng, Liqiang Lu, Xiang Li, Siran Yang, Jiamang Wang, Lin Qu, Li Jiang, and Haibing Guan. 2026. STEP: Adaptive Spatio-Temporal Expert Prefetching for Low-Latency and Memory-Efficient MoE In-ference. In 2026 ACM/IEEE 53rd Annual International Symposium on Computer Architecture (ISCA) . IEEE, Raleigh, NC, USA, 1336–1350. doi:10.1109/ISCA66397.2026.00101 [41] Xudong Lu, Qi Liu, Yuhui Xu, Aojun Zhou, Siyuan Huang, Bo Zhang, Junchi Yan, and Hongsheng Li. 2024. Not All Experts are Equal: Ef-ficient Expert Pruning and Skipping for Mixture-of-Experts Large Language Models. In Proceedings of the 62nd Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) . Asso-ciation for Computational Linguistics, Bangkok, Thailand, 6159–6172. doi:10.18653/v1/2024.acl-long.334 [42] Pranav Ajit Nair, Puranjay Datta, Jeff Dean, Prateek Jain, and Aditya Kusupati. 2025. Matryoshka Quantization. In Proceedings of the 42nd International Conference on Machine Learning (ICML) (Proceedings of Machine Learning Research, Vol. 267) . PMLR, Vancouver, Canada, 45484–45506. https://proceedings.mlr.press/v267/nair25a.html [43] Gunho Park, Jeongin Bae, Beomseok Kwon, Byeongwook Kim, Se Jung Kwon, and Dongsoo Lee. 2026. AnyBCQ: Hardware Efficient Flexible Binary-Coded Quantization for Multi-Precision LLMs. In Proceedings of the Fourteenth International Conference on Learning Representations (ICLR) . OpenReview.net, Rio de Janeiro, Brazil, 125106–125122. https: //openreview.net/forum?id=XPIEkFdEDi [44] Yeonhong Park, Jake Hyun, Sanglyul Cho, Bonggeun Sim, and Jae W. Lee. 2024. Any-Precision LLM: Low-Cost Deployment of Multiple, Different-Sized LLMs. In Proceedings of the 41st International Con-ference on Machine Learning (ICML) (Proceedings of Machine Learn-ing Research, Vol. 235) . PMLR, Vienna, Austria, 39682–39701. https: //proceedings.mlr.press/v235/park24e.html [45] Pratyush Patel, Esha Choukse, Chaojie Zhang, Aashaka Shah, Íñigo Goiri, Saeed Maleki, and Ricardo Bianchini. 2024. Splitwise: Efficient Generative LLM Inference Using Phase Splitting. In 2024 ACM/IEEE 51st Annual International Symposium on Computer Architecture (ISCA) .IEEE, Buenos Aires, Argentina, 118–132. doi:10.1109/ISCA59077.2024. 00019 
+
+> 14
+
+[46] Colin Raffel, Noam Shazeer, Adam Roberts, Katherine Lee, Sharan Narang, Michael Matena, Yanqi Zhou, Wei Li, and Peter J. Liu. 2020. Exploring the Limits of Transfer Learning with a Unified Text-to-Text Transformer. Journal of Machine Learning Research 21, 140 (2020), 1–67. https://jmlr.org/papers/v21/20-074.html [47] Mark Rofin, Jalal Naghiyev, and Michael Hahn. 2026. Understanding the Emergence of Seemingly Useless Features in Next-Token Predic-tors. In Proceedings of the Fourteenth International Conference on Learn-ing Representations (ICLR) . OpenReview.net, Rio de Janeiro, Brazil, 58993–59020. https://openreview.net/forum?id=eBAMg7w96m [48] Noam Shazeer, Azalia Mirhoseini, Krzysztof Maziarz, Andy Davis, Quoc Le, Geoffrey Hinton, and Jeff Dean. 2017. Outrageously Large Neural Networks: The Sparsely-Gated Mixture-of-Experts Layer. In 
+
+Proceedings of the 5th International Conference on Learning Represen-tations (ICLR) . OpenReview.net, Toulon, France. https://openreview. net/forum?id=B1ckMDqlg [49] Xiaoniu Song, Zihang Zhong, Rong Chen, and Haibo Chen. 2024. ProMoE: Fast MoE-based LLM Serving using Proactive Caching. arXiv:2410.22134 [cs.DC] https://arxiv.org/abs/2410.22134 [50] Peng Tang, Jiacheng Liu, Xiaofeng Hou, Yifei Pu, Jing Wang, Pheng-Ann Heng, Chao Li, and Minyi Guo. 2026. MoE-APEX: An Efficient MoE Inference System with Adaptive Precision Expert Offloading. In 
+
+Proceedings of the 31st ACM International Conference on Architectural Support for Programming Languages and Operating Systems, Volume 2 (ASPLOS) . Association for Computing Machinery, New York, NY, USA, 1185–1200. doi:10.1145/3779212.3790187 [51] Haodong Wang, Qihua Zhou, Zicong Hong, and Song Guo. 2025. D2MoE: Dual Routing and Dynamic Scheduling for Efficient On-Device MoE-based LLM Serving. In Proceedings of the 31st Annual International Conference on Mobile Computing and Networking (Mo-biCom) . Association for Computing Machinery, New York, NY, USA, 574–588. doi:10.1145/3680207.3723493 [52] Renjie Wei, Haochen Huang, Chuyu Qiu, Jinqi Wen, Dehao Xu, and Meng Li. 2026. MatMoE: Matryoshka Mixture-of-Experts with Dy-namic Mixed-Precision Quantization for Efficient Inference. In Proceed-ings of the 45th IEEE/ACM International Conference on Computer-Aided Design (ICCAD) . Association for Computing Machinery, New York, NY, USA, 9 pages. https://arxiv.org/abs/2611.01704 [53] Wilson Wu, John X. Morris, and Lionel Levine. 2024. Do Language Models Plan Ahead for Future Tokens?. In Proceedings of the First Con-ference on Language Modeling (COLM) . OpenReview.net, Philadelphia, PA, USA. https://openreview.net/forum?id=BaOAvPUyBO [54] Leyang Xue, Yao Fu, Zhan Lu, Luo Mai, and Mahesh Marina. 2024. MoE-Infinity: Efficient MoE Inference on Personal Machines with Sparsity-Aware Expert Cache. arXiv:2401.14361 [cs.LG] https://arxiv. org/abs/2401.14361 [55] An Yang, Anfeng Li, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen Yu, Chang Gao, Chengen Huang, Chenxu Lv, Chujie Zheng, Dayiheng Liu, Fan Zhou, Fei Huang, Feng Hu, Hao Ge, Haoran Wei, Huan Lin, Jialong Tang, Jian Yang, Jianhong Tu, Jianwei Zhang, Jianxin Yang, Jiaxi Yang, Jing Zhou, Jingren Zhou, Junyang Lin, Kai Dang, Keqin Bao, Kexin Yang, Le Yu, Lianghao Deng, Mei Li, Mingfeng Xue, Mingze Li, Pei Zhang, Peng Wang, Qin Zhu, Rui Men, Ruize Gao, Shixuan Liu, Shuang Luo, Tianhao Li, Tianyi Tang, Wenbiao Yin, Xingzhang Ren, Xinyu Wang, Xinyu Zhang, Xuancheng Ren, Yang Fan, Yang Su, Yichang Zhang, Yinger Zhang, Yu Wan, Yuqiong Liu, Zekun Wang, Zeyu Cui, Zhenru Zhang, Zhipeng Zhou, and Zihan Qiu. 2025. Qwen3 Technical Report. arXiv:2505.09388 [cs.CL] https: //arxiv.org/abs/2505.09388 [56] Yuanhang Yang, Shiyi Qi, Wenchao Gu, Chaozheng Wang, Cuiyun Gao, and Zenglin Xu. 2024. XMoE: Sparse Models with Fine-grained and Adaptive Expert Selection. In Findings of the Association for Computa-tional Linguistics: ACL 2024 . Association for Computational Linguis-tics, Bangkok, Thailand, 11664–11674. doi:10.18653/v1/2024.findings-acl.694 [57] Rongjie Yi, Liwei Guo, Shiyun Wei, Ao Zhou, Shangguang Wang, and Mengwei Xu. 2025. EdgeMoE: Empowering Sparse Large Language Models on Mobile Devices. IEEE Transactions on Mobile Computing 
+
+24, 8 (2025), 7059–7073. doi:10.1109/TMC.2025.3546466 [58] Tongtian Yue, Longteng Guo, Jie Cheng, Xuange Gao, Hua Huang, and Jing Liu. 2025. Ada-K Routing: Boosting the Efficiency of MoE-based LLMs. In The Thirteenth International Conference on Learn-ing Representations (ICLR) . OpenReview.net, Singapore, 89619–89635. https://openreview.net/forum?id=9CqkpQExe2 [59] Zihao Zeng, Yibo Miao, Hongcheng Gao, Hao Zhang, and Zhijie Deng. 2024. AdaMoE: Token-Adaptive Routing with Null Experts for Mixture-of-Experts Language Models. In Findings of the Association for Com-putational Linguistics: EMNLP 2024 . Association for Computational Linguistics, Miami, Florida, USA, 6223–6235. doi:10.18653/v1/2024. findings-emnlp.361 [60] Yujie Zhang, Shivam Aggarwal, and Tulika Mitra. 2025. DAOP: Data-Aware Offloading and Predictive Pre-Calculation for Efficient MoE In-ference. In 2025 Design, Automation & Test in Europe Conference (DATE) .IEEE, Lyon, France, 1–7. doi:10.23919/DATE64628.2025.10992741 [61] Zihao Zheng, Xiuping Cui, Size Zheng, Maoliang Li, Jiayu Chen, Yun Liang, and Xiang Chen. 2026. DynaMo: Runtime Switchable Quan-tization for MoE with Cross-Dataset Adaptation. In 2026 Design, Au-tomation & Test in Europe Conference (DATE) . IEEE, Verona, Italy, 1–7. doi:10.23919/DATE69613.2026.11539395 [62] Shuzhang Zhong, Ling Liang, Yuan Wang, Runsheng Wang, Ru Huang, and Meng Li. 2024. AdapMoE: Adaptive Sensitivity-based Expert Gating and Management for Efficient MoE Inference. In Proceedings of the 43rd IEEE/ACM International Conference on Computer-Aided Design (ICCAD) . Association for Computing Machinery, New York, NY, USA, 51:1–51:9. doi:10.1145/3676536.3676741 [63] Shuzhang Zhong, Yanfan Sun, Ling Liang, Runsheng Wang, Ru Huang, and Meng Li. 2025. HybriMoE: Hybrid CPU-GPU Scheduling and Cache Management for Efficient MoE Inference. In 2025 62nd ACM/IEEE Design Automation Conference (DAC) . IEEE, San Francisco, CA, USA, 1–7. doi:10.1109/DAC63849.2025.11133274 [64] Yinmin Zhong, Shengyu Liu, Junda Chen, Jianbo Hu, Yibo Zhu, Xu-anzhe Liu, Xin Jin, and Hao Zhang. 2024. DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving. In 18th USENIX Symposium on Operating Systems Design and Implementation (OSDI 24) . USENIX Association, Santa Clara, CA, USA, 193–210. https://www.usenix.org/conference/osdi24/presentation/ zhong-yinmin [65] Guoying Zhu, Meng Li, Haipeng Dai, Xuechen Liu, Weijun Wang, Keran Li, Jun Xiao, Ligeng Chen, and Wei Wang. 2026. SMoE: An Algorithm-System Co-Design for Pushing MoE to the Edge via Expert Substitution. In 2026 ACM/IEEE 53rd Annual International Symposium on Computer Architecture (ISCA) . IEEE, Raleigh, NC, USA, 1302–1318. doi:10.1109/ISCA66397.2026.00099 [66] Xiongwei Zhu, Xiaojian Liao, Tianyang Jiang, Yusen Zhang, Liang Wang, and Limin Xiao. 2026. ReMoE: Boosting Expert Reuse through Router Fine-Tuning in Memory-Constrained MoE LLM Inference. In 
+
+Proceedings of the 43rd International Conference on Machine Learning (ICML) (Proceedings of Machine Learning Research, Vol. 306) . PMLR, Seoul, South Korea, 167311–167336. https://proceedings.mlr.press/ v306/zhu26ab.html

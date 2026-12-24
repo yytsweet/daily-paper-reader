@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-23</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-24</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 21 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 19 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>9</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-23 19:39:23 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-24 19:13:40 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日21篇论文精读9篇、速读12篇，聚焦VLA低比特策略失效机制与硬件感知LLM压缩的智能优化。最值得看：低比特VLA在LIBERO-Spatial上存在层隔离与条件恢复问题，硬件感知压缩可借智能体优化提效。建议普通读者先看两篇9分精读论文的结论与适用边界，再按兴趣浏览VLA剪枝、跨形态迁移等8分速读。</p>
+<p>今日共筛出 19 篇论文，其中精读 7 篇、速读 12 篇，重点集中在视觉语言模型量化、VLA 推理效率与机器人控制方向。最值得看的是满分精读 TRPQuant 用 token 重排与通道剪枝做 LVLM 量化，以及 9.0 分的 MARLIN-VLA 用中间层运动感知表征应对受扰动对接；速读中 SIFT-VLA 的免注意力图剪枝也与 FlashAttention 兼容，实用性较高。建议普通读者先读 TRPQuant 的剪枝与量化协同思路，再挑一篇 VLA 推理加速论文对照，评估能否迁移到自己的模型部署场景。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -78,12 +78,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">9 篇</strong>
+    <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Where Low-Bit VLA Policies Fail: Layer Isolation and Conditional Recovery on LIBERO-Spatial">Where Low-Bit VLA Policies Fail: Layer Isolation and Conditional Recovery on LIBERO-Spatial</span></li><li><span class="dpr-home-dashboard-paper-title" title="Agentic Optimization for Hardware-Aware Large Language Model Compression">Agentic Optimization for Hardware-Aware Large Language Model Compression</span></li><li><span class="dpr-home-dashboard-paper-title" title="MemSeek: Learning Whole-Body Search and Spatial-Memory Recall for Humanoid VLAs">MemSeek: Learning Whole-Body Search and Spatial-Memory Recall for Humanoid VLAs</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="TRPQuant: Token Rearrangement and Channel Pruning for Quantizing Large Vision-Language Models">TRPQuant: Token Rearrangement and Channel Pruning for Quantizing Large Vision-Language Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="MARLIN-VLA: Motion-Aware Representation Learning with Intermediate-Layer Networks for Disturbed Docking">MARLIN-VLA: Motion-Aware Representation Learning with Intermediate-Layer Networks for Disturbed Docking</span></li><li><span class="dpr-home-dashboard-paper-title" title="Quantize, Repair, Check: How Far LLM Embedders and Rerankers Can Go Below 16 Bits">Quantize, Repair, Check: How Far LLM Embedders and Rerankers Can Go Below 16 Bits</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">quantization <strong>5</strong></span><span class="dpr-home-dashboard-tag">vla-control <strong>4</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>4</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>3</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,7 +94,7 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="KA-VLA: A Kinematics-Aware Vision-Language-Action Model for Cross-Embodiment Transfer">KA-VLA: A Kinematics-Aware Vision-Language-Action Model for Cross-Embodiment Transfer</span></li><li><span class="dpr-home-dashboard-paper-title" title="CP-VLA: Coding Prior-Guided Visual Token Pruning for Efficient Vision-Language-Action Models">CP-VLA: Coding Prior-Guided Visual Token Pruning for Efficient Vision-Language-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="Bayesian-RUA: Posterior-Guided Epistemic Control Across Robot-Use Agents">Bayesian-RUA: Posterior-Guided Epistemic Control Across Robot-Use Agents</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="See2Push: Distilling Privileged Policies into Point-Cloud Policies for Non-Prehensile Loco-Manipulation">See2Push: Distilling Privileged Policies into Point-Cloud Policies for Non-Prehensile Loco-Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="Knowing How Far Is Not Knowing Which Way: Robotics Progress Ranking Model for Test-Time Steering">Knowing How Far Is Not Knowing Which Way: Robotics Progress Ranking Model for Test-Time Steering</span></li><li><span class="dpr-home-dashboard-paper-title" title="SIFT-VLA: Attention-Map-Free Relevance-Diversity Pruning for FlashAttention-Compatible Vision-Language-Action Inference">SIFT-VLA: Attention-Map-Free Relevance-Diversity Pruning for FlashAttention-Compatible Vision-Language-Action Inference</span></li></ul>
   </div>
   <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>12</strong></span></div>
 </section>
