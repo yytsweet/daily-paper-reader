@@ -1,0 +1,603 @@
+Title: Closing the Quantization Gap at Runtime: Online Error Compensation and Dynamic Precision for MoE Speculative Decoding
+
+URL Source: https://arxiv.org/pdf/2612.40254v1
+
+Published Time: Fri, 25 Dec 2026 01:54:53 GMT
+
+Number of Pages: 9
+
+Markdown Content:
+# Closing the Quantization Gap at Runtime: Online Error Compensation and Dynamic Precision for MoE Speculative Decoding 
+
+Youhuizi Li *, Jiapeng Zhou, Yuyu Yin, Yichen Li 
+
+Hangzhou Dianzi University, Hangzhou, China 
+
+{huizi, jpz}@hdu.edu.cn 
+
+# Abstract 
+
+Quantized self-speculative decoding accelerates Mixture-of-Experts (MoE) language models by drafting with low-bit routed experts and verifying in parallel with full-precision weights, yet low-bit quantization sharply degrades mean ac-cepted length E[τ ]. Through a layer- and component-level di-agnostic study on Granite-3.1-3B-A800M-Instruct ,we show that after sharing verified target KV caches, roughly 
+
+90% of the remaining acceptance gap arises from numeri-cal expert output error rather than routing mismatch, while strong prompt-to-prompt expert shift (cross-prompt Top-12 Jaccard 0.46 ) limits offline static mixed-precision schemes. We introduce two calibration-free runtime mechanisms that exploit structure native to MoE self-speculative decoding: (i) 
+
+VECD-MoE , which uses verified target observations inside each expert’s routing cone to maintain a per-request, dual-linear low-rank compensator over SwiGLU gate_up and 
+
+down projections with zero permanent extra weight bits, real-ized via either pre-solved ridge regression ( VECD-Dual ) or an inversion-free orthogonal online LoRA ( VECD-GS ); and (ii) 
+
+Dynamic Tiered Precision , a calibration-free runtime frame-work that reallocates equal bit budgets across routing ranks or speculative step depths. Under strict lossless verification (γ = 6 ), VECD-MoE cuts draft-to-target KL divergence by 
+
+48% –50% , outperforms out-of-sample static mixed-precision baselines across greedy ( T = 0 .0) and stochastic ( T = 0 .6)decoding, stacks orthogonally onto stronger 4-bit and 3-bit quantizers (4-bit exceeding uniform 5-bit; 3-bit exceeding uni-form 4-bit), and generalizes cleanly to unseen prompts. To acquire exact same-input quantization residuals without extra weight memory traffic, we design a fused dual-output Triton verification kernel that emits both BF16 outputs and exact residuals from a single weight read at 0.987 × standard BF16 verification latency ( 1.84 × faster than two-pass evaluation). 
+
+# 1 Introduction 
+
+Autoregressive decoding of sparse Mixture-of-Experts (MoE) language models is fundamentally bounded by weight memory traffic: even though each token activates only top-k out of E
+
+experts per layer, low-batch serving must stream routed expert 
+
+> *Corresponding author.
+
+parameters from high-bandwidth memory (HBM) at every step. Quantized self-speculative decoding alleviates this bottleneck without training a separate draft network by drafting γ tokens with low-bit experts and verifying them in parallel with the native BF16 model, guaranteeing mathematically identical output distributions (Leviathan et al., 2023; Chen et al., 2023; Zhao et al., 2025; Wang et al., 2025). In practice, low-bit quantization of routed experts severely weakens draft-to-target alignment. On Granite-3.1-3B-A800M-Instruct (32 MoE layers, 40 experts top-8, γ = 6 ), symmetric group-128 round-to-nearest (RTN) drops mean ac-cepted length E[τ ] from 5.37 (BF16) to 3.76 –3.83 at 4 bits and 
+
+2.07 at 3 bits, inducing frequent rollbacks that erode the band-width advantage of quantized drafting (Ma et al., 2026). Prior efforts attack quantization loss via offline post-training quan-tization (PTQ) or offline static mixed-precision bit allocation (Frantar et al., 2023; Lin et al., 2024; Hu et al., 2025; Fu et al., 2025; Chen et al., 2026). Our diagnostic analysis (Section 3) reveals two structural limits of offline static compression in MoE self-speculative decoding: 1. Expert output numerical error dominates over routing mismatch. Once drafts share the target’s verified BF16 KV cache, injecting a 32-layer exact Target Routing Ora-cle adds only +0 .12 to E[τ ] (4.29 → 4.41 ). Nearly 90% 
+
+of the remaining gap to BF16 ( 5.37 ) stems from smooth, layer-wide numerical error in quantized expert outputs (31% –38% relative L2 across layers 1–30). 2. Cross-prompt expert shift limits static bit allocation. 
+
+Pairwise Top-12 expert Jaccard across prompts is only 
+
+0.463 . Static offline precision assignments overfit calibra-tion prompt distributions and lose much of their advan-tage out of sample, particularly when target KV caches are shared. Yet MoE self-speculative decoding exposes two underused runtime signals. First, every MoE router partitions RH into 
+
+E narrow polyhedral routing cones ; activations hitting expert 
+
+e within a request cluster inside a low-dimensional subspace, while target prefill and every verification pass already evaluate exact BF16 expert outputs. Second, per-token routing weights and draft step indices provide instant, calibration-free impor-tance signals: top-2 routed experts carry 54 .2% of squared gate-weight energy per token, and earlier speculative steps govern the survival of the entire draft chain. We exploit these runtime properties through two comple-mentary, calibration-free mechanisms (Figure 1): 1arXiv:2612.40254v1 [cs.AI] 24 Dec 2026 Target Wx                                                                                                                              
+
+> Quant WQx+̂ eAvg 4.00 bpw →+0.41 E[τ]Avg 4.00 bpw →+0.36 E[τ]
+> T0T1T2T3T4
+> BF16 Prefill
+> Warm-start (Q,B)
+> Prefill Init
+> Round 1 Draft (W4 + VECD / Tiers)
+> x1x2x3x4x5x6
+> Commit τ+1 tokens Discard suffix
+> Fused Verify ( 0.987 × ) & Causal Commit
+> Single-Read Fused Residual
+> Read WBF16 once →in-register (W)
+> Δ = ( WBF16 −WQ)xT(err < 5 × 10 −9 )
+> CGS2 / Ridge update on τ+ 1 tokens
+> Zero Cross-Layer Drift
+> Naive Wx T−WQxDcollapses ( 2.27 )
+> Causal Subspace Update
+> Round 2 Draft (W4 + Updated VECD)
+> x5x6x7x8x9x10
+> +y11
+> Full-window acceptance ( τ= 6 )
+> Higher E[τ]& Lossless Output
+> Innovation 1: Online Dual-Linear Compensation (VECD-MoE / VECD-GS)
+> MoE Routing Cones l,e
+> Same-prompt rank-rsubspace
+> Causal R2≤0.56 (2.7 × vs Dense)
+> SwiGLU Dual-Linear Split
+> 1. gate_up Q(x) +̂ egu (x)
+> ↓z= SiLU( g) ⊙ u↓
+> 2. down Q(z) +̂ edn (z)
+> Zero-Bit Online Operators
+> VECD-Dual (Pre-Solved Ridge)
+> Wout = ( XX ⊤+λI r)−1 E
+> Draft: (xX ⊤)Wout (0 inv.)
+> VECD-GS (CGS2 Online LoRA)
+> QQ ⊤=I,B=QΔW⊤, ‖ u‖>0.1‖ x‖
+> Draft: (xQ ⊤)B(0 inv. verify & draft)
+> KL −50% ; 40–161 MB freed on exit
+> Innovation 2: Calibration-Free Dynamic Precision
+> Routing-Rank Tiers Step-Depth Tapering
+> Closed-Loop Self-Speculative Execution with Fused Dual-Output Verification ( γ= 6 )
+> Top-2 = 54.2% of ∑g2
+> j
+> 55544333
+> Sensitivity ∂E[τ]/∂ pj↓
+> 5b 5b 4b 4b 3b 3b
+> prefix
+> x1x2x3x4x5x6
+> y4
+> x5x6x7x8x9x10
+> ✓✓✓×−−✓✓✓✓✓✓
+
+Figure 1: Framework overview. Top-left (Innovation 1): MoE routers restrict each expert’s per-prompt activations to a narrow routing cone 
+
+Cl,e ; splitting SwiGLU into gate_up and down linear sub-operators enables ephemeral rank-r online compensation via pre-solved ridge (VECD-Dual ) or inversion-free CGS2 orthogonal online LoRA ( VECD-GS ) with zero permanent extra weight bits. Top-right (Innovation 2): 
+
+Calibration-free dynamic tiered precision reallocates an equal bit budget along sorted routing ranks ( Rank-Dyn ) or speculative step depths (Step-Taper ). Bottom: Closed-loop execution with a single-read fused dual-output Triton verification kernel ( 0.987 × BF16) that updates buffers strictly on the τ + 1 committed tokens. 
+
+• Online Verification-Elicited Expert Error Compensa-tion ( VECD-MoE ). Without training, calibration data, or permanent extra weight bits, we decouple each SwiGLU expert into its two linear projections ( gate_up_proj ,
+
+down_proj ) and maintain ephemeral per-request rank-r
+
+compensators updated strictly from verified committed to-kens, via either pre-solved ridge regression ( VECD-Dual ,zero inversion at draft) or diversity-gated two-pass Classi-cal Gram-Schmidt orthogonal online LoRA ( VECD-GS ,zero inversion at both verify and draft). A fused dual-output Triton verification kernel computes exact same-input quantization residuals in registers from a single BF16 weight load. • Calibration-Free Dynamic Tiered Precision. Under a strict equal-bit budget with zero offline calibration, we formulate a general dynamic precision allocation frame-work along routing ranks ( Rank-Dyn ) and speculative step depths ( Step-Taper ), and demonstrate its zero-calibration composition with lightweight VECD-MoE .
+
+# 2 Related Work 
+
+Post-Training Quantization and MoE Compression. Gen-eral LLM PTQ mitigates weight quantization error via Hessian-guided rounding (Frantar et al., 2023), activation-aware scaling (Lin et al., 2024), outlier isolation (Dettmers et al., 2022; Xiao et al., 2023), or Hadamard/orthogonal rotations (Ashkboos et al., 2024; Liu et al., 2025). Static low-rank residual meth-ods such as LQER (Zhang et al., 2024a) attach offline SVD adapters that permanently enlarge stored weights. For MoE models, MoEQuant (Hu et al., 2025), EAQuant (Fu et al., 2025), and ProQuant (Chen et al., 2026) advance offline cal-ibration and static per-expert precision assignment. Unlike all offline PTQ methods, VECD-MoE operates online with-out calibration data, adds zero permanent bits, and composes orthogonally on top of rotated, clipped, or mixed-precision weights. 
+
+Speculative and MoE Self-Speculative Decoding. Specula-tive decoding (Leviathan et al., 2023; Chen et al., 2023) guar-antees exact target sampling via parallel verification; auxiliary-head and online-distillation approaches (Cai et al., 2024; Liu et al., 2024) rely on extra draft parameters or gradient up-dates. Self-speculative decoding eliminates separate draft net-works through layer skipping (Zhang et al., 2024b) or quan-tization: QSpec (Zhao et al., 2025) shares full-precision tar-get KV caches during quantized drafting, QuantSpec (Tiwari et al., 2025) introduces hierarchical quantized KV caches, BitNest (Yang et al., 2026) nests draft bit-planes inside tar-get weights, and OPQSpec (Ma et al., 2026) optimizes offline outlier-preserved mixed-precision allocation alongside parallel pre-verification. In MoE-specific speculative systems, Specter (Wang et al., 2025), S2-MoE (Huang et al., 2026), and EcoSpec (Xie et al., 2026) overlap quantized drafting with expert of-floading or trade expert count against verification cost. None leverage target verification outputs inside MoE routing cones to cancel quantized expert error online without training or extra 2permanent weights. 
+
+# 3 Diagnostic Analysis 
+
+To identify why low-bit MoE self-speculative decoding loses accepted tokens, we conduct a component-level diagnostic study on Granite-3.1-3B-A800M-Instruct (Granite Team, IBM, 2024) (32 MoE layers, E = 40 experts, top-
+
+k = 8 , γ = 6 , T = 0 .0, strict lossless rejection). Following Zhao et al. (2025); Wang et al. (2025), only routed expert pro-jections ( gate_up_proj and down_proj ) use symmetric group-128 RTN; routers, attention, embeddings, norms, and KV caches remain BF16. Four empirical findings (Figure 2) motivate our design: 
+
+1. Expert numerical error dominates over routing error. 
+
+Uniform 4-bit RTN lowers E[τ ] from 5.37 (BF16) to 3.83 (W5 reaches 4.91 ; W3 collapses to 2.07 ). Sharing verified target BF16 KV caches lifts W4 by +0 .46 (4.29 ), but adding a full 32-layer exact Target Routing Oracle adds only +0 .12 (4.41 ). Restoring individual projections or layer blocks yields smooth, distributed gains ( +0 .30 to +0 .52 ; Figure 2a), consistent with layer-wise MoE relative L2 error sitting uniformly at 30 .5% –
+
+38 .0% across layers 1–30 (Figure 2b). Recovering acceptance therefore requires cancelling expert numerical error across all layers. 
+
+2. Rejections concentrate at narrow logit boundaries. 
+
+Across W4 rejection events, median top-1 vs. top-2 draft logit margin is 4.125 on accepted tokens versus 0.375 on rejected tokens ( 11 × separation), with 69 .3% of rejected target tokens ranked 2nd in the draft logits ( 89 .3% top-3, 97 .1% top-5). Even modest expert error reduction therefore flips marginal rank-2 errors back to acceptance. 
+
+3. Prompt-to-prompt expert shift vs. within-token concen-tration. Cross-prompt Top-12 expert Jaccard is only 0.463 
+
+(local top-12 covers 64 .6% of activations vs. 57 .2% globally), limiting offline static bit allocation. Conversely, per-token squared routing energy concentrates heavily in top-ranked experts: (g2(1) + g2(2) )/∑︁ 8 
+
+> j=1
+
+g2(j) = 0 .542 (vs. 0.250 uni-form). Keeping each token’s dynamic top-2 experts in BF16 yields +0 .594 on W4 ( 4.422 ) versus +0 .287 for random-2 BF16 ( 4.115 )—a +0 .307 pure routing-rank advantage—and rescues W3 by +1 .364 (3.430 ). 
+
+4. Errors are causally predictable inside MoE routing cones. 
+
+Lag-1 temporal residual cosine across consecutive tokens is weak ( 0.05 –0.22 ), ruling out simple bias smoothing. However, conditioning on each expert’s routed input within a prompt at verification lag = 6 (causal window s ≤ t − 6, strict per-prompt reset), rank-r ridge projection explains up to R2causal =0.471 of W4 down_proj error across all top-8 hits ( 0.561 
+
+on top-2 hits with history; 0.435 on W3; Figure 2c), whereas cross-expert permutation drives R2 ≤ − 0.30 , confirming an operator-specific low-rank signal inside each routing cone. 
+
+# 4 Methodology 
+
+4.1 Preliminaries 
+
+In lossless speculative decoding (Leviathan et al., 2023; Chen et al., 2023), a quantized draft ˆq proposes γ tokens ˜x1: γ and the BF16 target p evaluates all γ +1 positions in parallel, accepting 
+
+˜xj with probability min(1 , p j (˜ xj )/ˆqj (˜ xj )) for T > 0 (or exact argmax match for T = 0 ) and sampling a target correction on first rejection. Single-token acceptance satisfies a(p, ˆq) = 1 − TV( p, ˆq), tying draft-target TV and KL divergence directly to E[τ ] (Ma et al., 2026). Each MoE layer l routes hidden state x ∈ RH via router Rl
+
+to top-k experts Il(x) = TopK( Rlx) with normalized weights 
+
+gl,e (x), computing MoE l(x) =∑︁ e∈I l(x) gl,e (x)fl,e (x),where each SwiGLU expert consists of two linear projections: 
+
+[g; u] = W gu  
+
+> l,e
+
+x, z = SiLU( g) ⊙ u, fl,e (x) = W dn  
+
+> l,e
+
+z. (1) For a fixed low-bit quantizer Q(·), denote WQ = Q(W ) and exact quantization error ∆W = W − WQ.
+
+4.2 Online Verification-Elicited Compensation (VECD-MoE )
+
+Routing-Cone Geometry and SwiGLU Dual-Linear Split. 
+
+Expert (l, e ) receives inputs exclusively inside its routing cone 
+
+Cl,e = {x : e ∈ TopK( Rlx)}, causing same-prompt acti-vations to align directionally (mean maximum causal cosine 
+
+0.59 –0.65 ). Letting ΠS be the orthogonal projector onto the subspace Sl,e spanned by verified past inputs to a linear map 
+
+W , the quantization residual decomposes as 
+
+∆W x = ∆ W ΠS x
+
+⏞ ⏟⏟ ⏞ 
+
+> exact on Sl,e
+
++∆ W (I − ΠS )x, (2) which eliminates the entire in-subspace error without perma-nent extra weight bits (Section A). Because SiLU( g)⊙u breaks end-to-end linearity while compensating only down_proj 
+
+leaves two-thirds of expert weights uncompensated, we de-couple every SwiGLU expert into its two exact linear sub-operators :
+
+[ˆ g; ˆ u] = W gu 
+
+> Q,l,e
+
+x + ˆ egu (x), ˆz = SiLU(ˆ g) ⊙ ˆu, 
+
+ˆy = W dn  
+
+> Q,l,e
+
+ˆz + ˆ edn (ˆ z). (3) Dual-linear decoupling triples live acceptance gains relative to 
+
+down_proj -only compensation. 
+
+Realization A: Pre-Solved Causal Ridge ( VECD-Dual ). 
+
+For each sub-operator ( gate_up , down ) of expert (l, e ), a per-request sliding window holds k ≤ r verified input-residual 30 2 4 6              
+
+> Mean Accepted Length E[τ](γ= 6 )
+> Uniform-W3 Uniform-W4 W4+BF16 Gate W4+Shared KV W4+BF16 Down W4+BF16 Up W4+SKV+Rout. Uniform-W5 BF16 Ceiling
+> 2.07 3.83 4.15 4.29 4.33 4.34 4.41 4.91 5.37
+> (a) Structural gap attribution
+> 0715 23 31
+> MoE Layer Index
+> 010 20 30 40
+> Output Rel-L2 Error (%)
+> (b) Layer-wise error & routing
+> Out. Rel-L2(%) Routing Jaccard
+> 1248
+> Subspace Rank r(lag = 6 )
+> −0.6 −0.4 −0.2 0.0 0.2 0.4 0.6
+> Causal  R 2causal
+> 0.561
+> 0.471 -0.526
+> (c) Causal cone predictability
+> W4 down (Top-2 hist) W4 down (all Top-8) W3 down (all Top-8) W4 whole expert Permuted control
+> 0.850 0.875 0.900 0.925 0.950 0.975 1.000
+> Clean Routing Jaccard
+
+Figure 2: Empirical X-ray on Granite-3.1-3B-A800M-Instruct (γ = 6 , T = 0 .0). (a) Structural oracle attribution: after sharing target BF16 KV ( W4+Shared KV , 4.29 ), a 32-layer exact Target Routing Oracle adds only +0 .12 (4.41 ), leaving ∼ 90% of the gap to BF16 (5.37 ) in expert output error. (b) MoE output relative L2 error ( 30 .5% –38 .0% across layers 1–30) vs. clean routing Jaccard. (c) Causal error predictability at verification lag = 6 : within-cone ridge regression explains up to R2causal = 0 .471 (all top-8) and 0.561 (top-2 with history) of 
+
+down_proj error vs. permuted negative control R2 ≤ − 0.30 .
+
+pairs X ∈ Rk×din , E ∈ Rk×dout . On commit, we pre-solve the tiny k × k regularized system ( ρ = 10 −3): 
+
+Wout =(︁ XX ⊤ + λI k)︁ −1 E, λ = ρ tr( XX ⊤) 
+
+> k
+
+. (4) At draft time, compensation requires zero matrix inver-sion : ˆe(x) = (xX ⊤)Wout . Our compact configuration 
+
+VECD-Lite stores (X, W out ) in BF16 at rank r = 4 for the top-4 routed experts per token ( 40 .0 MB total ephemeral scratchpad across 32 layers, 1.56% of 8-expert W4 weight bandwidth). 
+
+Realization B: Inversion-Free Orthogonal Online LoRA (VECD-GS ). To eliminate matrix solves during verification as well and prevent near-collinear inputs from saturating rank 
+
+r, VECD-GS maintains an orthonormal basis Q ∈ Rk×din 
+
+(QQ ⊤ = Ik) and its exact linear error image B = Q∆W ⊤ us-ing diversity-gated two-pass Classical Gram-Schmidt (CGS2). Given verified (x, d ) with d = ∆ W x and target slot s (append-ing for k < r or ring-replacing the oldest slot for k = r,keeping rows Qkeep , B keep excluding s), two passes from 
+
+(u, v ) = ( x, d ) compute 
+
+c = Qkeep u, u ← u − Q⊤
+
+> keep
+
+c, v ← v − B⊤
+
+> keep
+
+c, (5) and commit Q[s] ← u/ ∥u∥2, B[s] ← v/ ∥u∥2 iff ∥u∥2 >θ∥x∥2 (θ = 0 .10 , ∥u∥2 > 10 −6). Linearity of ∆W preserves both QQ ⊤ = I and B⊤ = ∆ W Q ⊤ to machine precision (verified empirically to 2.4 × 10 −7 orthonormality and 5.1 ×
+
+10 −7 relative linear error even after full-rank ring replacement), reducing draft compensation to a pure inversion-free online LoRA: 
+
+ˆe(x) = ( xQ ⊤)B = ∆ W (Q⊤Qx ). (6) 
+
+Algorithm 1 Closed-Loop Dual-Linear VECD-MoE 
+
+1: Input: Prompt x1: C0 , weights W , WQ, window γ, rank r,gate θ.
+
+2: Zero per-request ephemeral state (Q, B, cnt , ptr ) ← 0.
+
+3: Prefill x1: C0−1 in BF16; warm-start (Q, B ) on suffix to-kens via Equation (5) (or Equation (4)). 
+
+4: while generation not finished do 
+
+5: Draft ( γ steps): Evaluate Equation (3) with ˆe(x) = (xQ ⊤)B (or (xX ⊤)Wout ). 
+
+6: Fused Verify ( M = γ + 1 ): Single BF16 weight load emits yBF16 = W x T and in-register ∆ = ( W −
+
+WQ)xT .
+
+7: Run exact lossless accept/correct → τ + 1 committed tokens. 
+
+8: Causal Commit: Update (Q, B ) only on the τ + 1 
+
+committed tokens; discard rejected suffix. 
+
+9: end while 
+
+10: Release ephemeral (Q, B ) on request completion. 
+
+Same-Input Residual Requirement and Fused Single-Read Verification. Approximating residuals by reusing draft out-puts ( W x T − WQxD) injects cross-layer hidden-state drift 
+
+WQ(xT − xD ) and collapses E[τ ] from 3.76 to 2.27 (Sec-tion 5.2). Computing exact (W − WQ)xT via two sepa-rate passes nearly doubles verification latency ( 1.815 ×). Be-cause small-batch MoE verification ( M = γ + 1 ) is strictly HBM-bandwidth bound, our fused dual-output Triton kernel loads each BF16 tile of W once , synthesizes group-128 RTN 
+
+WQ = Q(W ) on-the-fly in registers, and outputs both yBF16 
+
+and exact ∆ = ( W − WQ)xT with zero extra HBM weight reads (Algorithm 1). 44.3 Calibration-Free Dynamic Tiered Precision 
+
+Orthogonal to online error compensation, we formulate a gen-eral calibration-free framework for reallocating an equal aver-age bit budget ¯b using runtime routing and speculative-chain signals: 
+
+Routing-Rank Tiered Precision ( Rank-Dyn ). Approxi-mating expert quantization MSE at bit-width bj as σ2(bj ) ∝
+
+4−bj , minimizing total layer output MSE ∑︁ kj=1 g2(j)σ2(bj ) sub-ject to 1
+
+> k
+
+∑︁ kj=1 bj = ¯b yields the reverse-waterfilling schedule 
+
+b∗ 
+
+> j
+
+= ¯b + log 2(︃ g(j)
+
+˜g)︃ , ˜g =(︂ 
+
+> k
+
+∏︂ 
+
+> j=1
+
+g(j))︂ 
+
+> 1/k
+
+. (7) Because top-ranked experts carry the bulk of squared gate energy, discretizing Equation (7) allocates higher precision to top ranks and lower precision to tail ranks with zero calibration (e.g., [5 , 5, 5, 4, 4, 3, 3, 3] for k = 8 , ¯b = 4 .0). 
+
+Step-Depth Precision Tapering ( Step-Taper ). In a γ-step draft chain with conditional step acceptance rates 
+
+p1, . . . , p γ , E[τ ] = ∑︁ γm=1 ∏︁ mi=1 pi has strictly decreasing marginal sensitivity: 
+
+∂E [τ ]
+
+∂p j
+
+=(︂∏︂ 
+
+> i<j
+
+pi)︂ ⎛⎝1 + 
+
+> γ
+
+∑︂ 
+
+> m=j+1
+> m
+
+∏︂ 
+
+> l=j+1
+
+pl
+
+⎞⎠ . (8) Front-loading precision along early draft steps (e.g., 
+
+[5 , 5, 4, 4, 3, 3] for γ = 6 , ¯b = 4 .0) aligns bit expenditure with Equation (8) and composes directly with lightweight 
+
+VECD-MoE under bit-nested weight layouts (Yang et al., 2026). 
+
+# 5 Experimental Validation 
+
+5.1 Setup 
+
+We evaluate Granite-3.1-3B-A800M-Instruct (32 MoE layers, 40 experts top-8, symmetric group-128 RTN on routed experts, BF16 target) on an NVIDIA RTX 4090 us-ing PyTorch 2.11 and Triton 3.6 (Tillet et al., 2019) across disjoint multi-domain bilingual development and held-out evaluation splits ( γ = 6 , strict lossless rejection with zero cross-prompt state leakage). Alongside Uniform-W4/W3 ,
+
+MSE-Clip , and block-128 Hadamard-Clip , we compare against two out-of-sample (2-fold CV) static 4.0-bit baselines: 
+
+Static-Hotness (allocation by expert frequency) and 
+
+Static-MP (frequency-weighted L2 sensitivity allocation inspired by recent MoE PTQ work such as Chen et al. (2026)). Closed-loop E[τ ], TV, and KL use simulated RTN quantization (matching real packed uint8 INT4 within 9.8 × 10 −4 max error); hardware verification latencies are timed independently on real packed INT4 and BF16 Triton kernels. 
+
+5.2 Main Results and Mechanistic Controls 
+
+Table 1 and Figure 3 summarize our core results: • Dual-linear compensation and compact memory Pareto. Decoupling both SwiGLU maps lifts E[τ ]
+
+to 4.459 in BF16 (+0 .699 vs. W4, +0 .227 vs. 
+
+Static-MP ), while 40-MB VECD-Lite (r = 4 , Top-4, BF16) attains 4.415 (+0 .655 ). With shared target KV caches, VECD-Dual climbs to 4.628 (surpassing the 32-layer Target Routing Oracle at 4.408 ) and reaches 4.824 
+
+when stacked onto Static-MP .• Distribution alignment and mechanistic controls. 
+
+VECD-Dual cuts Mean KL by 50 .5% (0.104 → 0.051 )at T = 0 .0 and 47 .8% (0.166 → 0.086 ) at T = 0 .6
+
+(winning all 3 shared RNG seeds with zero overlap). All three mechanistic controls verify our formulation: per-muting errors across experts degrades acceptance to 3.464 
+
+(−0.296 ); collapsing experts into one layer-pooled cone recovers only +0 .255 (2.7× smaller, confirming the MoE routing-cone advantage); and reusing draft outputs col-lapses to 2.268 , confirming the necessity of exact same-input residuals. 
+
+5.3 Orthogonal Stacking, Dynamic Precision, and Held-Out Generalization 
+
+Table 2 and Figure 4a establish three additional properties: • Orthogonal stacking and 3-bit rescue. Stacking 
+
+VECD-Dual onto W4 Hadamard-Clip with shared KV reaches 5.042 , outperforming uniform 5-bit RTN (4.908 ) at 20% lower bit width. At 3 bits, VECD-Dual 
+
+lifts W3 Hadamard-Clip to 3.842 , surpassing 4-bit 
+
+Uniform-W4 (3.760 ). Longer prompts (mean 174 vs. 
+
+73 tokens) further widen the margin to +0 .774 .• Calibration-free dynamic precision. Both 
+
+Step-Taper (4.122 , +0 .362 ) and Rank-Dyn 
+
+(4.167 , +0 .407 ) substantially beat Static-Hotness 
+
+(3.706 ) with zero calibration; composing Rank-Dyn 
+
+with 40-MB VECD-Lite attains 4.447 (+0 .687 ) at strict 4.000 average bits. • Held-out unseen generalization. On disjoint unseen prompts, VECD-Dual (r = 4 ) and VECD-GS (r = 8 )outperform both W4 ( 3.634 ) and Static-MP (3.930 )under greedy decoding, rescue W3 by +0 .551 (13/16 wins), and achieve statistically significant stochastic ( T =0.6) gains: VECD-GS (r = 16 ) reaches 4.322 (+0 .515 
+
+vs. W4, +0 .416 vs. Static-MP , 13/16 wins) and 4.436 
+
+stacked ( +0 .530 , 13/16 wins), while all permuted controls remain strictly below baseline. 
+
+5.4 Fused Verification Kernel and Overhead Analysis 
+
+To verify the hardware feasibility of exact same-input resid-ual extraction, we benchmark real packed uint8 INT4 5Table 1: Main comparison on Granite-3.1-3B-A800M-Instruct (γ = 6 , strict 4.000 permanent weight bits). Static mixed-precision baselines use out-of-sample 2-fold CV. Top: greedy ( T = 0 .0) with independent draft KV; middle: greedy with shared target BF16 KV; bottom: lossless stochastic sampling ( T = 0 .6, 3 shared RNG seeds). 
+
+Method (4.000 Permanent Bits) KV Mode E[τ ] ↑ ∆ vs Uni. ∆ vs Static-MP Mean TV ↓ Mean KL ↓ Scratchpad / Role 
+
+Uniform-W4 RTN (T = 0 .0) Draft KV 3.760 +0.000 −0.472 0.106 0.104 0 MB 
+
+Static-Hotness (OOS) Draft KV 3.706 −0.054 −0.526 0.114 0.130 0 MB 
+
+Static-MP (OOS) Draft KV 4.232 +0.472 +0.000 0.092 0.081 0 MB 
+
+VECD-MoE (down -only, r = 8 ) Draft KV 3.911 +0.151 −0.321 — — Single-linear ablation 
+
+VECD-Lite (r = 4 , Top-4, BF16) Draft KV 4.415 +0.655 +0.183 — — 40.0 MB (1.56% W4 BW) 
+
+VECD-Dual (r = 16 , FP32) Draft KV 4.383 +0.623 +0.152 0.073 0.051 322.6 MB ( KL −50.5% )
+
+VECD-Dual (r = 16 , BF16) Draft KV 4.459 +0.699 +0.227 — — 161.4 MB 
+
+VECD-Dual (r = 16 ) + Static-MP Draft KV 4.605 +0.845 +0.374 0.068 0.051 Orthogonal stacking 
+
+Permuted / Layer-Pooled / Draft-Reuse Draft KV 3.464 / 4.015 / 2.268 −0.296 / +0.255 / −1.492 — — — Causal / Cone / Drift ctrls 
+
+Uniform-W4 / Static-MP (T = 0 .0) Shared KV 4.299 / 4.285 +0.000 / −0.014 +0.014 / +0.000 — / 0.074 — / 0.057 Target BF16 KV 
+
+VECD-Lite / VECD-Dual (r = 16 ) Shared KV 4.548 / 4.628 +0.249 / +0.329 +0.263 / +0.343 — — 40 MB / > Routing Oracle 
+
+VECD-Dual (r = 16 ) + Static-MP Shared KV 4.824 +0.525 +0.539 0.062 0.042 Stacked w/ Shared KV 
+
+Uniform-W4 / Static-MP (T = 0 .6) Draft KV 3.992 ±.06 / 4.152 ±.09 +0.000 / +0.161 −0.161 / +0.000 .112 / .099 .166 / .140 3 shared RNG seeds 
+
+VECD-Dual (r = 16 ) / + Static-MP Draft KV 4.509 ±.10 / 4.568 ±.10 +0.518 / +0.577 +0.357 / +0.416 .078 / .079 .086 / .098 3/3 wins ( KL −47.8% )0 200 400 600 
+
+Ephemeral Scratchpad (MB)  
+
+> 3.4 3.6 3.8 4.0 4.2 4.4 4.6
+> Mean Accepted Length  E[τ]
+> Static-MP (4.23)
+> Uniform-W4 (3.76) Permuted Ctrl (3.46)
+> Lite (40MB) 4.41 BF16 r=16 (4.46)
+> Pooled (4.02)
+
+(a) Rank–memory & cone control 
+
+> VECD-Dual (FP32) VECD-Lite (BF16, 40MB) VECD-Dual r=16 (BF16) Layer-Pooled (1 cone)
+> W3 RTN W3 HadC W4 RTN W4 StMP W4 MSE W4 HadC SKV StMP SKV HadC
+> 1.5 2.0 2.5 3.0 3.5 4.0 4.5 5.0 5.5
+> Mean Accepted Length  E[τ]
+
+(b) Orthogonal stacking (3-bit & 4-bit)     
+
+> Base Quantizer + VECD-Dual (r=16)
+> Uniform-W5 (4.91)
+> 2.95 3.84 4.38 4.61 4.70 4.77 4.82 5.04
+> Uni. W4 Static MP VECD W4 VECD +StMP Perm. Ctrl
+> 3.00 3.25 3.50 3.75 4.00 4.25 4.50 4.75 5.00
+> E[τ] at  T = 0.6  (3 Seeds)
+> 3.99 4.15 4.51 4.57 3.54
+> KL cut: T=0.0: -50.5% T=0.6: -47.8%
+
+(c) Stochastic sampling ( T = 0.6 )
+
+Figure 3: Core empirical validation on Granite-3.1-3B-A800M-Instruct . (a) Rank–memory Pareto ( VECD-Lite at 40 MB reaches 
+
+4.415 ) vs. single-cone layer-pooled ( 4.015 ) and permuted controls ( 3.464 ). (b) Orthogonal stacking across 3-bit and 4-bit quantizers: 4-bit Hadamard-Clip + VECD (Shared KV) reaches 5.042 (> uniform W5, 4.908 ) and 3-bit Hadamard-Clip + VECD reaches 3.842 (> uniform W4, 
+
+3.760 ). (c) Stochastic T = 0 .6 across 3 shared RNG seeds (dots; KL −47 .8% ). 
+
+weights (group-128 scales/zeros) and our fused dual-output Tri-ton verification kernel on real Granite-3.1-3B-A800M-Instruct layer-0 weights on an RTX 4090 (cold HBM weight pool > 72 MB L2, 5 median trials × 200 reps; Fig-ure 4b): • Packing fidelity: Real packed INT4 achieves 3.765 ×
+
+VRAM compression ( 188 .7 → 50 .1 MB/layer) with max absolute error ≤ 9.77 × 10 −4 against simulated RTN. • Zero-overhead fused verification: Naive two-pass residual computation raises layer verification time from 
+
+508 .1 μs (standard BF16) to 922 .1 μs ( 1.815 ×). Our single-read fused Triton kernel emits both yBF16 and exact 
+
+∆ = ( WBF16 − WQ)xT (max absolute error 4.66 × 10 −9
+
+for gate_up , 6.05 × 10 −9 for down ) in 501.7 μs—
+
+0.987 × standard BF16 verify and 1.84 × faster than two-pass. • Low ephemeral memory and compute floor: At draft time, VECD-Lite requires only 40 .0 MB of ephemeral per-request scratchpad ( 1.56% of 8-expert W4 weight traf-fic), with an isolated CUDA-Graph BF16 compute floor of 6.4–7.0 μs/layer. Integrating vectorized Marlin-style INT4 dequantization (Frantar et al., 2025) with fused low-rank draft kernels for end-to-end tokens/second serving is part of ongoing systems development. 
+
+# 6 Conclusion and Future Work 
+
+We diagnosed why quantized MoE self-speculative decoding suffers severe acceptance degradation—layer-wide numerical expert error coupled with strong cross-prompt expert shift— and proposed two calibration-free runtime mechanisms. Online verification-elicited dual-linear compensation ( VECD-MoE /6Uniform W4 Static Hotness Step-Taper Rank-Dyn VECD-Lite Rank-Dyn +VECD  
+
+> 3.2 3.4 3.6 3.8 4.0 4.2 4.4 4.6 4.8
+> Mean Accepted Length  E[τ] (4.00 bpw)
+> 3.76 3.71
+> 4.12 (+0.36) 4.17 (+0.41) 4.41 (+0.65) 4.45 (+0.69)
+
+(a) Calibration-free dynamic precision & synergy        
+
+> Standard BF16 Verify Naive Two-Pass Verify Fused Dual-Out Triton Verify
+> 0200 400 600 800 1000 1200 1400
+> Layer Verify Latency ( μs, Cold HBM)
+> 508.1 μs1.000 ×
+> 922.1 μs1.815 ×
+> 501.7 μs0.987 ×
+> (1.84 ×vs 2-pass)
+> Packed INT4: 3.77 ×VRAM comp. Residual err < 6.1 × 10 −9
+> VECD floor: 6.4–7.0 μs/layer
+
+(b) Fused dual-output verify ( M = 7 , 24 experts) 
+
+> gate_up_proj down_proj
+
+Figure 4: (a) Calibration-free dynamic tiered precision ( Step-Taper , Rank-Dyn ) and zero-calibration composition with 40-MB 
+
+VECD-Lite at strict 4.000 average bits. (b) RTX 4090 layer-0 verification microbenchmark (real Granite-3.1-3B-A800M-Instruct 
+
+weights, cold HBM pool > 72 MB L2, M = 7 , 24 unique experts): our single-read fused dual-output Triton kernel runs in 501 .7 μs ( 0.987 ×
+
+standard BF16 verify; 1.84 × faster than naive two-pass). 
+
+Table 2: Orthogonal quantizer stacking, 3-bit rescue, calibration-free dynamic precision, and held-out unseen prompt evaluation ( γ = 6 ).                                                                                        
+
+> Setting / Method Bits Base Ours ∆
+> Orthogonal Quantizer Stacking & 3-Bit Rescue ( VECD-Dual )
+> W4 MSE-Clip /HadClip (Draft KV) 4.0 4.222 / 4.391 4.698 /4.771 +0.476 / +0.380
+> W4 HadClip (Shared KV) 4.0 4.299 †5.042 +0.743
+> W3 RTN /W3 HadClip (Draft KV) 3.0 2.066 / 3.091 2.951 /3.842 +0.885 /+0.751
+> Long prompts (174 tok): W4 →VECD (r32 )4.0 3.620 4.395 +0.774
+> Calibration-Free Dynamic Tiered Precision (Strict 4.000 Avg Bits)
+> Step-Taper [5,5,4,4,3,3] 4.0 3.760 4.122 +0.362
+> Rank-Dyn [5,5,5,4,4,3,3,3] 4.0 3.760 4.167 +0.407
+> Rank-Dyn +VECD-Lite (40 MB) 4.0 3.760 4.447 +0.687
+> Held-Out Unseen Prompts (Zero Overlap, n= 16 , Draft KV)
+> Greedy W4: VECD-Dual (r4) / VECD-GS (r8)4.0 3.634 4.080 / 4.058 +0.446 / +0.425 Greedy W3: VECD-Dual (r4, 13/16 wins) 3.0 1.993 2.544 +0.551
+> Stochastic T= 0 .6:VECD-GS (r16 , vs W4) 4.0 3.807 4.322 +0.515
+> Stochastic T= 0 .6:VECD-GS +Static-MP 4.0 3.906 4.436 +0.530
+> †
+
+Baseline is Uniform-W4 (Shared KV); W4 HadClip + VECD (5.042 ) exceeds 
+
+Uniform-W5 (4.908 ). Held-out T = 0.6 VECD-GS wins 13/16 prompts vs. 
+
+Static-MP (paired 95% bootstrap CI [+0 .166 , +0 .870] ). 
+
+VECD-GS ) exploits MoE routing-cone geometry and free tar-get verification signals to halve draft-target KL divergence, beat out-of-sample static mixed-precision baselines across greedy and stochastic decoding, stack orthogonally onto stronger 3-bit and 4-bit quantizers, and acquire exact residuals at 0.987 ×
+
+standard BF16 verification latency via a single-read fused Tri-ton kernel. Complementarily, routing-rank and step-depth dynamic tiered precision provide calibration-free equal-budget gains that compose cleanly with lightweight online compensa-tion. Future work will broaden validation across diverse MoE architectures (top-2 and shared-expert families) and public long-horizon benchmarks, introduce regularized rank adapta-tion for VECD-GS , and complete single-kernel draft fusion for end-to-end wall-clock acceleration. 
+
+# References 
+
+Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L. Croci, Bo Li, Pashmina Cameron, Martin Jaggi, Dan Alis-tarh, Torsten Hoefler, and James Hensman. QuaRot: Outlier-free 4-bit inference in rotated LLMs. In Advances in Neu-ral Information Processing Systems (NeurIPS) , volume 37, 2024. Tianle Cai, Yuhong Li, Zhengyang Geng, Hongwu Peng, Ja-son D. Lee, Deming Chen, and Tri Dao. Medusa: Simple LLM inference acceleration framework with multiple de-coding heads. In Proceedings of the 41st International Conference on Machine Learning (ICML) , 2024. Charlie Chen, Sebastian Borgeaud, Geoffrey Irving, Jean-Baptiste Lespiau, Laurent Sifre, and John Jumper. Ac-celerating large language model decoding with speculative sampling. arXiv preprint arXiv:2302.01318 , 2023. Jiaqi Chen, Xianglong Yan, Chengzhu Bao, Xie Chen, and Yulun Zhang. ProQuant: Preserving expert quality over quantity in ultra-low-bit quantization of mixture-of-experts models. arXiv preprint arXiv:2610.30779 , 2026. Tim Dettmers, Mike Lewis, Younes Belkada, and Luke Zettle-moyer. LLM.int8(): 8-bit matrix multiplication for trans-formers at scale. In Advances in Neural Information Pro-cessing Systems (NeurIPS) , volume 35, pages 30318–30332, 2022. Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alis-tarh. GPTQ: Accurate post-training quantization for genera-tive pre-trained transformers. In The Eleventh International Conference on Learning Representations (ICLR) , 2023. 7Elias Frantar, Roberto L. Castro, Jiale Chen, Torsten Hoe-fler, and Dan Alistarh. MARLIN: Mixed-precision auto-regressive parallel inference on large language models. In 
+
+Proceedings of the 30th ACM SIGPLAN Annual Sympo-sium on Principles and Practice of Parallel Programming (PPoPP) , pages 239–251, 2025. Zhongqian Fu, Tianyi Zhao, Ning Ding, Xianzhi Yu, Xiaosong Li, Yehui Tang, and Yunhe Wang. EAQuant: Enhancing post-training quantization for MoE models via expert-aware optimization. arXiv preprint arXiv:2506.13329 , 2025. Granite Team, IBM. Granite-3.1-3b-a800m-instruct. 
+
+https://huggingface.co/ibm-granite/ granite-3.1-3b-a800m-instruct , 2024. IBM Research; Apache 2.0 license. Xing Hu, Zhixuan Chen, Dawei Yang, Zukang Xu, Chen Xu, Zhihang Yuan, Sifan Zhou, and Jiangyong Yu. MoEQuant: Enhancing quantization for mixture-of-experts large lan-guage models via expert-balanced sampling and affinity guidance. arXiv preprint arXiv:2505.03804 , 2025. Haochen Huang, Shengxuan Qiu, and Meng Li. S2-MoE: Enabling efficient self-speculative decoding for mixture-of-experts on edge devices. arXiv preprint arXiv:2608.15018 ,2026. Yaniv Leviathan, Matan Kalman, and Yossi Matias. Fast in-ference from transformers via speculative decoding. In Pro-ceedings of the 40th International Conference on Machine Learning (ICML) , volume 202, pages 19274–19286. PMLR, 2023. Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen Wang, Guangxuan Xiao, Xingyu Dang, Chuang Gan, and Song Han. AWQ: Activation-aware weight quantization for on-device LLM compression and acceler-ation. In Proceedings of Machine Learning and Systems (MLSys) , volume 6, pages 87–100, 2024. Xiaoxuan Liu, Lanxiang Hu, Peter Bailis, Alvin Cheung, Zhi-jie Deng, Ion Stoica, and Hao Zhang. Online speculative decoding. In Proceedings of the 41st International Con-ference on Machine Learning (ICML) , volume 235, pages 31131–31146. PMLR, 2024. Zechun Liu, Changsheng Zhao, Igor Fedorov, Bilge Soran, Dhruv Choudhary, Raghuraman Krishnamoorthi, Vikas Chandra, Yuandong Tian, and Tijmen Blankevoort. Spin-Quant: LLM quantization with learned rotations. In The Thirteenth International Conference on Learning Represen-tations (ICLR) , 2025. Ziyang Ma, Zihong Zhang, Zuchao Li, and Baoyuan Qi. Outlier-preserved quantization for speculative decoding. 
+
+arXiv preprint arXiv:2612.16478 , 2026. Philippe Tillet, H. T. Kung, and David Cox. Triton: An in-termediate language and compiler for tiled neural network computations. In Proceedings of the 3rd ACM SIGPLAN International Workshop on Machine Learning and Program-ming Languages (MAPL) , pages 10–19, 2019. Rishabh Tiwari, Haocheng Xi, Aditya Tomar, Coleman Hooper, Sehoon Kim, Maxwell Horton, Mahyar Najibi, Michael W. Mahoney, Kurt Keutzer, and Amir Gholami. QuantSpec: Self-speculative decoding with hierarchical quantized KV cache. In Proceedings of the 42nd International Conference on Machine Learning (ICML) , 2025. Wenfeng Wang, Xiaofeng Hou, Xinfeng Xia, Xinkai Wang, Mingxuan Zhang, Peng Tang, Jiacheng Liu, and Chao Li. Specter: Fast MoE inference via quantization-enabled multi-step speculative offloading. arXiv preprint arXiv:2511.14102 , 2025. Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu, Julien De-mouth, and Song Han. SmoothQuant: Accurate and efficient post-training quantization for large language models. In Pro-ceedings of the 40th International Conference on Machine Learning (ICML) , volume 202, pages 38087–38099. PMLR, 2023. Jincheng Xie, Runheng Liu, Heyan Huang, Yawen Ling, Han-bin Dai, Yu Zheng, and Wen Hu. Less experts, faster decod-ing: Cost-aware speculative decoding for mixture-of-experts. 
+
+arXiv preprint arXiv:2607.12696 , 2026. Chence Yang, Ningxi Cheng, Arash Akbari, Qitao Tan, Qingchan Zhu, Ci Zhang, Changdi Yang, Yanzhi Wang, Wei Niu, Jinhui Wang, Jin Lu, and Geng Yuan. BitNest: Bit-nested speculative decoding for memory-efficient LLM inference acceleration. arXiv preprint arXiv:2610.02800 ,2026. Cheng Zhang, Jianyi Cheng, George Anthony Constantinides, and Yiren Zhao. LQER: Low-rank quantization error re-construction for LLMs. In Proceedings of the 41st Interna-tional Conference on Machine Learning (ICML) , volume 235, pages 58845–58859. PMLR, 2024a. Jun Zhang, Jue Wang, Huan Li, Lidan Shou, Ke Chen, Gang Chen, and Sharad Mehrotra. Draft & verify: Lossless large language model acceleration via self-speculative decoding. In Proceedings of the 62nd Annual Meeting of the Associ-ation for Computational Linguistics (ACL) , pages 11263– 11282, 2024b. Juntao Zhao, Wenhao Lu, Sheng Wang, Lingpeng Kong, and Chuan Wu. QSpec: Speculative decoding with comple-mentary quantization schemes. In Proceedings of the 2025 Conference on Empirical Methods in Natural Language Pro-cessing (EMNLP) , 2025. 8A Theoretical Justification and Step-Depth Acceptance Profiles 
+
+Proposition A.1 (Routing-Cone Subspace Error Contraction) . Let W ∈ Rdout ×din be a linear expert sub-operator with quantization error ∆W = W − WQ. Suppose an orthonormal basis Q ∈ Rr×din (QQ ⊤ = Ir) satisfies the linear invariant 
+
+B = Q∆W ⊤, and define the compensated draft operator ˆWQ = WQ + B⊤Q. Then for any draft input x ∈ Rdin ,
+
+∥W x − ˆWQx∥2 = ∥∆W (I − Q⊤Q)x∥2 ≤ ∥ ∆W ∥2 sin ∠(x, row( Q)) ∥x∥2. (9) 
+
+Proof. Substituting B⊤Q = ∆ W Q ⊤Q yields W x − ˆWQx = ( W − WQ − ∆W Q ⊤Q)x = ∆ W (I − Q⊤Q)x. Because 
+
+I − Q⊤Q is the orthogonal projector onto row( Q)⊥, we have ∥(I − Q⊤Q)x∥2 = sin ∠(x, row( Q)) ∥x∥2, and operator-norm submultiplicativity gives the bound. Because MoE routing confines inputs to expert e within the polyhedral cone Cl,e , sin ∠(x, row( Q)) is substantially smaller than in a dense feed-forward layer (corroborated by the 2.7× gain advantage of per-expert cones over the layer-pooled control in Table 1). By Ma et al. (2026), single-token acceptance error is bounded by |a(p, ˆq) − a(p, q )| ≤ TV( q, ˆq), and Pinsker’s inequality links TV( p, ˆq) ≤√︂ 12 DKL (p∥ˆq); cutting DKL in half directly translates into longer accepted draft runs. 
+
+Step-Depth Conditional Acceptance Profiles. Table 3 reports per-step conditional acceptance probabilities p1, . . . , p 6 under a strict 4.000 -bit budget. Consistent with Equation (8), Step-Taper [5,5,4,4,3,3] strongly boosts early steps ( p1 :0.858 → 0.894 , p2 : 0 .890 → 0.949 ) in exchange for modest late-step reductions, producing a +0 .362 net E[τ ] gain, whereas 
+
+VECD-Dual elevates acceptance uniformly across all six positions ( p1 . . . p 6 ≥ 0.900 ). 
+
+Table 3: Per-step conditional acceptance probabilities p1, . . . , p 6 (T = 0 .0, Draft KV, strict 4.000 avg bits). 
+
+Method E[τ ] p1 p2 p3 p4 p5 p6
+
+Uniform-W4 RTN 3.7600 0.8582 0.8898 0.8398 0.8902 0.9079 0.8913 
+
+Step-Taper [5,5,4,4,3,3] 4.1224 0.8939 0.9493 0.8873 0.9116 0.8061 0.7970 
+
+Rank-Dyn [5,5,5,4,4,3,3,3] 4.1673 0.9163 0.8957 0.8676 0.8927 0.9416 0.9028 
+
+VECD-Dual (r = 16 , W4 RTN) 4.3833 0.9000 0.9393 0.9000 0.9270 0.9264 0.9267 
+
+VECD-Dual (r = 16 ) + W4 HadClip 4.7706 0.9312 0.9604 0.9275 0.9213 0.9627 0.9416 
+
+9

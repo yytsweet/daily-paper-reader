@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-24</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-25</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 19 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 27 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>15</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-24 19:13:40 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-25 19:38:20 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日共筛出 19 篇论文，其中精读 7 篇、速读 12 篇，重点集中在视觉语言模型量化、VLA 推理效率与机器人控制方向。最值得看的是满分精读 TRPQuant 用 token 重排与通道剪枝做 LVLM 量化，以及 9.0 分的 MARLIN-VLA 用中间层运动感知表征应对受扰动对接；速读中 SIFT-VLA 的免注意力图剪枝也与 FlashAttention 兼容，实用性较高。建议普通读者先读 TRPQuant 的剪枝与量化协同思路，再挑一篇 VLA 推理加速论文对照，评估能否迁移到自己的模型部署场景。</p>
+<p>2026-12-25 日报精选 27 篇论文，精读 15 篇、速读 12 篇，聚焦量化与机器人视觉-语言-动作模型。最值得关注的是低比特后训练量化《DuetQ》（10.0/10）与 MoE 投机解码运行时量化误差补偿（9.0/10），前者联合优化码本与分配来缩小量化差距，后者用在线误差补偿和动态精度来提速。普通读者可先读这两篇精读，再顺着 LIBERO-Belt 和 Fast Monitor 关注 VLA 在动态环境下的鲁棒性与监控问题。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -78,12 +78,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">7 篇</strong>
+    <strong class="dpr-home-dashboard-count">15 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="TRPQuant: Token Rearrangement and Channel Pruning for Quantizing Large Vision-Language Models">TRPQuant: Token Rearrangement and Channel Pruning for Quantizing Large Vision-Language Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="MARLIN-VLA: Motion-Aware Representation Learning with Intermediate-Layer Networks for Disturbed Docking">MARLIN-VLA: Motion-Aware Representation Learning with Intermediate-Layer Networks for Disturbed Docking</span></li><li><span class="dpr-home-dashboard-paper-title" title="Quantize, Repair, Check: How Far LLM Embedders and Rerankers Can Go Below 16 Bits">Quantize, Repair, Check: How Far LLM Embedders and Rerankers Can Go Below 16 Bits</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="DuetQ: Jointly Optimizing Codebooks and Assignments for Low-Bit Post-Training Quantization">DuetQ: Jointly Optimizing Codebooks and Assignments for Low-Bit Post-Training Quantization</span></li><li><span class="dpr-home-dashboard-paper-title" title="Closing the Quantization Gap at Runtime: Online Error Compensation and Dynamic Precision for MoE Speculative Decoding">Closing the Quantization Gap at Runtime: Online Error Compensation and Dynamic Precision for MoE Speculative Decoding</span></li><li><span class="dpr-home-dashboard-paper-title" title="GLUQuant: Leveraging Expert Activation Geometry for 2-Bit Diffusion MoEs">GLUQuant: Leveraging Expert Activation Geometry for 2-Bit Diffusion MoEs</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>4</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>3</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>10</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>5</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,9 +94,9 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="See2Push: Distilling Privileged Policies into Point-Cloud Policies for Non-Prehensile Loco-Manipulation">See2Push: Distilling Privileged Policies into Point-Cloud Policies for Non-Prehensile Loco-Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="Knowing How Far Is Not Knowing Which Way: Robotics Progress Ranking Model for Test-Time Steering">Knowing How Far Is Not Knowing Which Way: Robotics Progress Ranking Model for Test-Time Steering</span></li><li><span class="dpr-home-dashboard-paper-title" title="SIFT-VLA: Attention-Map-Free Relevance-Diversity Pruning for FlashAttention-Compatible Vision-Language-Action Inference">SIFT-VLA: Attention-Map-Free Relevance-Diversity Pruning for FlashAttention-Compatible Vision-Language-Action Inference</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Rethinking High-Fidelity View Synthesis: Simple Homography Augmentation for Viewpoint-Robust VLAs">Rethinking High-Fidelity View Synthesis: Simple Homography Augmentation for Viewpoint-Robust VLAs</span></li><li><span class="dpr-home-dashboard-paper-title" title="LIBERO-Belt: Benchmarking Vision-Language-Action Models When the World Keeps Moving">LIBERO-Belt: Benchmarking Vision-Language-Action Models When the World Keeps Moving</span></li><li><span class="dpr-home-dashboard-paper-title" title="Fast Monitor, Slow Agent: Learning Phase-Aware Monitors for Robot Code Policies via Dynamically Stratified GRPO">Fast Monitor, Slow Agent: Learning Phase-Aware Monitors for Robot Code Policies via Dynamically Stratified GRPO</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>12</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>11</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>1</strong></span></div>
 </section>
 </div>
 

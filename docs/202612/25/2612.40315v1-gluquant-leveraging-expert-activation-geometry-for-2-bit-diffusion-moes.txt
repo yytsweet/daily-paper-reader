@@ -1,0 +1,322 @@
+Title: GLUQuant: Leveraging Expert Activation Geometry for 2-Bit Diffusion MoEs
+
+URL Source: https://arxiv.org/pdf/2612.40315v1
+
+Published Time: Fri, 25 Dec 2026 02:03:32 GMT
+
+Number of Pages: 13
+
+Markdown Content:
+# GLUQuant: Leveraging Expert Activation Geometry for 2-Bit Diffusion MoEs 
+
+Honjar Xing 
+
+MIT 
+
+honjar@mit.edu 
+
+## Abstract 
+
+Diffusion language models denoise a whole canvas of positions at once, and the largest open ones are mixture-of-experts, which puts almost all of their weight in the expert tensors. In DiffusionGemma-26B-A4B [DiffusionGemma Team, 2026] they hold 90 .4 % of the text parameters and 45 .7 of its 50 .5 GB, so the experts are the memory bottleneck and thus quantising them is critical for model compression. That compression pays off up to a certain point. A roofline over the positions a denoising step presents bounds the width worth quantising to, since below it smaller tensors give no further speedup. For this model the bound is 2.07 bits, 
+
+26 × higher than for an autoregressive decode, so what a diffusion MoE needs is a good two-bit quantiser. Our main finding is that those two bits should not be allocated evenly, because the two matrices of a GLU expert read opposite activation geometry. gate_up reads a subspace shared by every expert in its layer, while 
+
+down_proj reads one private to each expert, overlapping no more than unrelated random subspaces do. The GLU causes this and not the router, and the same split appears in an autoregressive MoE. Shared structure is stored once per layer and private structure once per expert, so a private direction takes three times the bits of a shared one. We thus propose GLUQuant, which gives each matrix the basis its own geometry calls for and codes the residual with an E8 nested lattice that carries no side information at all. At 2.02 bits and without fine-tuning it compresses the experts 7.91 ×, brings the model to 10 .6 GB, and runs the expert path 1.76 × faster than bf16. It beats 2-bit GPTQ and expert-level mixed precision on all 8 tasks we score and a distillation-free QuIP# on 6, at fewer bits than any of them. On GSM8K it stays within 0.9 % of dense. The format stores no calibrated state, so swapping the calibration corpus moves it 0.15 points where GPTQ moves 11 .15 .
+
+## 1 Introduction 
+
+Diffusion language models (dLLMs) generate by denoising a whole canvas at once, every position the model writes in one pass, which gives them bidirectional context and parallel token production. The strongest open dLLMs are now mixture-of-experts models, and they are large. DiffusionGemma-26B-A4B [DiffusionGemma Team, 2026] holds 25 .251 B text parameters in 50 .5 GB of bf16 weights, more than a single consumer GPU holds. Sparsity does not rescue it. A denoising step presents a whole canvas at once, and at 256 positions the router reaches 77 .65 of the 128 experts in a layer. Expert weights are 90 .4 % of those parameters and 45 .7 of those 50 .5 GB, so that is what we quantise. We leave the rest in bf16. This paper answers how far the experts should be pushed and where inside an expert the bits should go. 
+
+The Target Width Is Set by the Model. Post-training quantisation has been pushed toward ever lower widths, below one bit in the recent literature. That target comes from autoregressive decoding,  
+
+> 40th Conference on Neural Information Processing Systems (NeurIPS 2026). Workshop: Diffusion Language Models: Foundations, Efficiency, and Reasoning. arXiv:2612.40315v1 [cs.LG] 24 Dec 2026
+
+where a step reads the weights to emit a single token and weight traffic dominates latency all the way down. Weight quantisation is helpful only while a matmul is bound by its weight read. A one-line roofline (§3) turns that into a floor on useful bit width, and the floor grows with the number of positions a step presents at once. One request to a dLLM already puts a whole canvas through every expert matmul where an autoregressive step puts a single token. Therefore the floor for a diffusion MoE sits near two bits without any batching, an order of magnitude above an autoregressive decode. Figure 1 tests that prediction. The packed kernel holds above 2.2× from 16 to 128 positions, where the predicted floor lies below the width we ship. It falls to 1.76 × at the crossing and 1.11 × a doubling past it. Below the floor the tensors keep shrinking, but the sub-one-bit widths the autoregressive literature pursues give a diffusion MoE no speedup at all, so two bits is where it should aim. 
+
+Opposite Activation Geometry in GLU Experts. General-purpose quantisers treat every matrix alike, and the MoE-aware ones allocate precision across experts rather than within one, so neither line of work distinguishes an expert’s two matrices. Quantisation error grows in proportion to the activation energy of the direction it lands in, so what matters is which directions each matrix reads. 
+
+gate_up reads a low-dimensional subspace shared by every expert in its layer, which one per-layer basis of 22 directions serves. down_proj reads a subspace private to each expert, overlapping no more than two unrelated random subspaces do. We attribute this to the GLU rather than to the router. 
+
+down_proj consumes the post-GLU intermediate its own gate_up produced, so its input geometry is built per expert before routing is involved, and feeding twelve experts identical inputs reproduces the split. We measure it on two further MoEs, one autoregressive, which rules out diffusion as the cause. A private basis is stored per expert rather than once per layer, so per rank it takes three times the bits of a shared one. 
+
+GLUQuant. Our core idea is to give each matrix a basis specialised to its own input geometry. To set up our quantisation, each expert row is normalised, its norm kept exactly, then rotated for incoherence. gate_up ’s basis is shared by the layer’s 128 experts and takes 0.002 bits/weight per rank. down_proj ’s is private and takes three times that. We derive the storage of both, and §6.3 shows what two bits should hold: the private basis at rank 2, and nothing else. However, a private basis fits in two bits only if the coder itself carries no side information. A scalar quantiser at group 
+
+128 needs 0.141 bits/weight for side information alone. Therefore we code the residual with the nested lattice E8/4E8 [Conway and Sloane, 1999], one 16 -bit index per eight weights, exactly 2 bits, no group scales and no zero points. We decode those indices in a CUDA kernel that writes straight into the tensor-core operand registers, so no dequantised copy is materialised. We are not aware of prior work reporting opposite activation geometry in an expert’s two matrices, or quantising a diffusion MoE’s experts below 2.5 bits with measured speedup. What Equation 1 adds is the positions-per-step term, which separates the two decoding regimes. On DiffusionGemma-26B-A4B GLUQuant reaches 2.02 bits with no fine-tuning and no re-quantisation between tasks, compressing the expert tensors 7.91 × and the text model 4.76 ×. It beats 2-bit GPTQ on all 8 tasks we score, and a distillation-free QuIP# on 6 of them at fewer bits. 
+
+## 2 Related work 
+
+Post-training quantisation of LLMs runs from scalar methods with group scales [Frantar et al., 2023, Lin et al., 2024] through rotation-based incoherence processing [Chee et al., 2023, Tseng et al., 2024a, Ashkboos et al., 2024] to trellis-coded and learned-codebook vector quantisation [Tseng et al., 2024b, Egiazarian et al., 2024], and for image diffusion models to low-rank outlier absorption [Li et al., 2025]. Closest to this paper are MC-MoE [Huang et al., 2025], which quantises MoE experts with mixed precision, and Quant-dLLM [Zhang et al., 2026], which targets 2-bit weights for dense diffusion LMs. What is new here is where the target width comes from, together with a statement about MoE structure that none of these methods is positioned to make. The two matrices of a GLU [Shazeer, 2020] expert have opposite activation geometry, and therefore require opposite treatment, and the two treatments differ in storage per rank. The rotation, the lattice and the low-rank split are standard tools we build on. The general-purpose quantisers do not model MoE structure at all. MC-MoE does, but it allocates precision across experts, so an expert’s two matrices are still treated alike. Quant-dLLM targets dLLMs, but on dense models, where there is no expert structure to allocate across, which 2is the allocation this paper argues against, so we run it. We take its mechanism, scoring experts by importance and promoting the important ones, and apply it with our own scalar quantiser at a matched budget; it is that allocation we compare against, not a reproduction of their published system. We compare in addition against GPTQ, AWQ and QuIP#, the strongest published methods that apply at a fixed 2-bit expert budget. We run each on this model ourselves and count its side information the same way we count our own format’s (Appendix B). Our QuIP# comparison needs one qualification. QuIP#, QTIP and AQLM [Tseng et al., 2024a,b, Egiazarian et al., 2024] each end with a block-wise distillation step and we run none, so our bare incoherence-processing-plus-lattice runs are a floor on what those methods achieve, and are labelled as such throughout. 
+
+## 3 The Bit-Width Floor for Expert Matmuls 
+
+A denoising step presents N canvas positions to every dense matmul. An expert sees only the rows routed to it. With top-k routing and Edistinct experts touched, the expert matmul reads Edistinct nK (b/ 8) 
+
+weight bytes at b bits per weight to do 2N k nK FLOPs, so its arithmetic intensity is I(b) = 16 N k/ (b E distinct ) FLOP/byte. Setting I(b) equal to the machine’s ridge point I∗ [Williams et al., 2009] gives the width below which compression gives no further speedup. The balance itself is standard. The part specific to a dLLM is N :
+
+bfloor = 16 N k Edistinct I∗ (1) We measure Edistinct directly to decide where the floor lands. Under this model’s real routing a 
+
+256 -position canvas touches 77 .65 of 128 experts per layer, and a 16 -position one touches 39 .35 
+
+(uniform routing would give essentially all 128 , and 82 .4 at 16 ). The router is concentrated, so the count grows with the logarithm of the canvas, at 9.66 experts per doubling ( R2 = 0 .996 , replicated on a second capture). That sublinearity puts the floor near two bits. Weight traffic per step grows far more slowly than the position count does. The measured count has two caveats. It spans a trajectory rather than one step, 5760 observations per canvas. And it reads position subsets of one 256 -canvas run, so we re-ran it natively at each canvas. The counts come out 2.7 experts higher throughout, the slope is 9.56 per doubling against 9.66 , and the floor moves by 3.0 % . We carry the higher of the two, which is the conservative one for a budget. Equation 1 has two consequences for this model. First, the expert path is the only part of a step on the memory side. It runs at 26 .4 FLOP/byte against an H200 ridge of 989 /4.8 = 206 , while attention, the router and the output head all see 256 positions per matmul and are compute-bound. The expert path is also where 90 .4 % of the text parameters are. Therefore all of the gain from weight-only quantisation comes from there. Second, diffusion raises the floor by a factor of 26 at batch one. Equation 1 is linear in the positions a step presents, and that is what separates a denoising step from an autoregressive decode. One user’s one request already puts a whole canvas through every expert matmul, where an AR model puts a single token. At canvas 256 the floor is 2.05 bits for DiffusionGemma against 0.08 for an AR MoE decoding one token at a time. Batching an AR model raises N the same way, so a dLLM only arrives here sooner. Block-wise decoding moves it the other way. With a cache across blocks a step presents the block instead of the canvas, and Equation 1 then gives 0.40 bits at block 32 and 0.66 at block 64 . Both lie well below the canvas figure and well above the autoregressive one, and we have measured neither. At the operating point this model runs we fix a budget of 2.07 bits, 1 % above the floor. 
+
+Validating the Floor. Equation 1 makes a testable prediction about the packed kernel. Compression should give a speedup while the floor sits below the width being shipped, and stop once the floor rises above it. Figure 1 evaluates this over the range at which the model is served. Specifically, the expert path holds 2.21 to 2.29 × from 16 to 128 active positions, where the floor lies between 0.12 and 1.14 
+
+bits and therefore well under the shipped width. It then falls to 1.76 × at 256 positions and 1.11 × at 
+
+512 . The speedup falls where the floor rises, which is the direction Equation 1 predicts. 316 32 64 128 256 512 active positions per denoising step 0123bit floor  ships at 2.02 bits predicted floor, uniform routing predicted floor, real routing measured expert-path 
+
+1.0 1.5 2.0 2.5 speedup over bf16 
+
+> speedup
+
+Figure 1: Measured kernel speedup against the floor predicted by Equation 1. Edistinct is measured over active-position subsets of this model’s 256 -position canvas. The 512 point extrapolates the fitted curve. We draw two floors because the two inputs come from different routing. The speedups are benchmarked under uniform routing, which touches more experts and so implies the lower floor, while this model’s own router is concentrated and implies the upper one. The shipped width is crossed somewhere in the shaded band, and the measured speedup falls from 2.29 × to 1.76 × at its left edge and to 1.11 × at its right. The two curves do not share a routing convention. The speedups are benchmarked under uniform routing, the floor under this model’s own concentrated router. The convention matters for the floor, which falls by 39 % at 256 positions under uniform routing, so we draw both curves and treat the crossing as a band. It has little effect on the speedup. Re-benchmarking the same kernel with the expert pool sized to the measured routing curve moves it by between 0.92 and 1.11 ×, with no systematic direction. The sweep fixes the direction, not the canvas at which the crossing falls. The target is 2 bits rather than the sub-one-bit width the autoregressive literature pursues, because below the floor further compression gives no speedup. And the floor is a property of a model and a canvas rather than a constant, so we recompute it for each deployment. §6.5 does that for a second diffusion MoE and gets 2.48 bits. We fix the budget from here on, so every bit used in one place is taken from another, and we justify each component against the alternative uses of the same bits. 
+
+## 4 Activation Geometry of MoE Experts 
+
+gate_up reads a low-dimensional subspace shared by every expert in a layer. down_proj reads one private to each expert and statistically indistinguishable from an unrelated random subspace. 
+
+4.1 Quantisation Objective 
+
+Write Se = E[xx ⊤] for the activation second moment over the inputs expert e receives, and δe =
+
+We −ˆ︂ We for its quantisation error. The output error is E∥δex∥2 = Tr( δeSeδ⊤ 
+
+> e
+
+), which diagonalising 
+
+Se turns into ∑︁ i λ(e) 
+
+> i
+
+∥δeu(e) 
+
+> i
+
+∥2. Error grows in proportion to the activation energy of the direction it lands in. A basis B therefore helps only in so far as its leading subspace aligns with Se’s, and with 
+
+PB,k the projector onto its top-k directions, 
+
+Ce(B, k ) = Tr (︁ PB,k Se PB,k )︁ 
+
+Tr Se
+
+, Le ≈ Dc(︁ 1 − Ce(B, k ))︁ Tr Se, (2) with Dc the coder’s per-coefficient distortion. The design question is how much of Se a basis captures and how many bits it needs, and the answer differs between the two expert matrices. 
+
+4.2 Shared and Private Activation Subspaces 
+
+Every expert in a layer reads the same residual stream. Their gate_up second moments are corre-spondingly alike. The cosine between an expert’s Se and the layer mean is 0.886 (median 0.963 ), and 4uniform-state absorbing-state auto-regressive 10 0     
+
+> 10 1
+> overlap ÷ null
+> 1832 128
+> rank k
+> 0.4 0.6 0.8 1.0
+> energy captured
+> gate_up down_proj
+
+Figure 2: The two matrices of a GLU expert have opposite activation geometry, and it is not a difference in how much structure they carry. Left : pairwise overlap between two experts’ activation subspaces, as a multiple of what two unrelated random subspaces of the same dimension would show. 
+
+gate_up ’s layer-mean sits 17 .9–24 .2× above that null; down_proj sits on it, in a uniform-state diffusion MoE, an absorbing-state one [Zhu et al., 2025] and an autoregressive one. Right : capture against rank, averaged over every profiled expert of every layer ( n=240 ). The two are comparably concentrated, with down_proj slightly the more so, and they differ in where that structure lives and not in how much of it there is. the subspace is small, about 7 effective directions. One per-layer basis of 22 covers all 128 experts with room over, and because it is shared its storage divides by the expert count ( k×d floats against 
+
+128 · n · d weights, or 0.0000888 k bits per weight). Most of its storage is the coefficients, 0.00189 
+
+bits per rank once weighted by the two tensors’ sizes. 
+
+down_proj reads the post-GLU intermediate, and there the same statistic falls. The cosine to the layer mean is 0.268 (median 0.185 ). A shared basis captures only 1.3–4.5 % of the activation energy of its busiest experts, against 28 –76 % for each expert’s own. We compare against the natural null, the overlap k/d that two unrelated random subspaces of the same dimension would show. Measured against it, down_proj ’s experts sit on the null (Table 3), so two experts’ subspaces overlap no more than two unrelated random draws would. 
+
+4.3 The GLU as the Source of the Asymmetry 
+
+The natural explanation is routing, since experts see different tokens and therefore different inputs. To test this, we feed twelve experts identical inputs, which removes the router from the comparison. Only down_proj can differ under that intervention. gate_up ’s input second moment is the same matrix for every expert by construction, since the expert’s own weights do not enter it. down_proj ’s intermediates do depend on the expert’s own gate_up , and they stay about as unrelated as they are under real routing. Routing is therefore not what makes them private. The cause, rather, is structural. down_proj consumes the intermediate its own gate_up has just produced, so its input geometry forms per expert before any routing. No change to routing or load balancing can remove that, and it should appear in any GLU-family MoE, a prediction rather than an observation about one checkpoint. It holds on both further models we measure. In LLaDA-MoE, an absorbing-state diffusion MoE, and in OLMoE, an autoregressive one, down_proj sits on the random-subspace null in every layer measured while gate_up sits 15 .7–24 .5× above it (Appendix A). Those two are measured on ordinary C4 text in one forward pass, with no masking and no denoising trajectory, so the split is not an artifact of the masked canvas our own second moments come from. 
+
+## 5 GLUQuant 
+
+Section 4 shows which directions each matrix reads. Each answer implies a different treatment: a basis shared across the layer for gate_up , a private basis per expert for down_proj , and a lattice code with no side information for what remains. We derive the two bases and their storage. Section 6.3 5then shows what a fixed budget should hold: the private down_proj basis, and nothing else. Every expert tensor is treated independently and nothing is fine-tuned. 
+
+5.1 Setup and the Shared gate_up Basis 
+
+Each row of an expert matrix is normalised and its norm stored exactly in bf16. The remaining bits encode the unit direction. Almost all of a row’s freedom is angular, so keeping the norm removes a nuisance parameter for 16 bits on a 2816 -long row. The normalised weights are then rotated by a Kronecker–Hadamard transform R for incoherence, following Chee et al. [2023] and Tseng et al. [2024a]. R is orthogonal, so XW ⊤ = ( XR )( R⊤W )⊤, and we apply it to activations once per layer instead of storing it per expert. 
+
+gate_up then gets the top 22 eigendirections of the step-0 activation second moment, shared by the layer’s 128 experts, coefficients at 8 bits, or 0.0625 bits/weight, because a shared basis divides its own storage by the expert count. We take the rank at which the captured energy plateaus; 22 , 28 and 
+
+44 are indistinguishable at step 0. On its own it takes GSM8K from 75 .23 to 91 .58 , but §6.3 puts the bits elsewhere and the configuration we report carries no shared basis. 
+
+5.2 The Private down_proj Basis 
+
+We split off a rank-2 basis of each expert’s own activation second moment and keep its coefficients at 8 bits. The budget of Section 3 admits any rank up to 10 , and Section 6.3 shows the curve is flat across that range. The treatment needs more bits because the structure is private, not because there is less of it. Over every profiled expert, 32 of down_proj ’s own directions capture 77 .9 % of its activation energy against gate_up ’s 73 .1 % . However, a private basis cannot be shared across the layer, so the same rank takes three times as many bits, 0.00568 bits/weight against 0.00189 when weighted by the two tensors’ sizes. We ship rank 2, capturing 46 .7 % .
+
+5.3 The Coder and the Budget 
+
+The remainder is coded with the nested lattice E8/4E8 [Conway and Sloane, 1999], in the spirit of the 
+
+E8 codebook of Tseng et al. [2024a]. |E8/4E8| = 4 8, so one 16 -bit coset index codes eight weights, 
+
+2.000 bits/weight exactly, no group scales and no zero points, where a scalar quantiser at group g
+
+adds (16 + b)/g , or 0.141 bits at g = 128 . The encoder enumerates the 65536 coset representatives instead of rounding and shrinking, which does not define a 2-bit code at all (Appendix F). The coder is swappable. A trellis coder is indistinguishable once the private down_proj basis is in, and far slower to encode. GLUQuant uses 2.0227 bits/weight. The budget of Section 3 is 2.07 , set above the 2.05 -bit floor, but the basis moves in steps of 0.0057 bits per rank and the admissible ranks are flat in accuracy, so the configuration we ship sits 1.2 % under the floor rather than just above it. Appendix B accounts for every component, including the bases themselves. The side structures total 0.0227 bits/weight. 
+
+## 6 Experiments 
+
+6.1 Experimental Setup Model. DiffusionGemma-26B-A4B: 30 layers, 128 experts of 1408 × 2816 and 2816 × 704 , top-8
+
+routing. 
+
+Tasks. We score eight tasks in full: GSM8K [Cobbe et al., 2021], ARC-Challenge [Clark et al., 2018], MATH-500 [Hendrycks et al., 2021, Lightman et al., 2024], MBPP [Austin et al., 2021], CRUXEval [Gu et al., 2024], HumanEval [Chen et al., 2021], PIQA [Bisk et al., 2020] and WinoGrande [Sakaguchi et al., 2020], 164 to 1838 items each. Every GLUQuant figure is the mean of three runs. The mixed-precision baseline is also three; the others are single-run, and every cell gives its count. 
+
+Calibration. All calibration is 256 prompts of C4 validation [Raffel et al., 2020] at denoising step 0,never benchmark data. A 13 -gram shingle check [Brown et al., 2020] against every scored benchmark finds no overlap. The positive control, calibrating on GSM8K’s own test split, lights up 256 items. 6Measurement. Accuracy comes from simulated rounding, memory from exact accounting, latency from the packed kernel over 30 timed iterations after 10 warm-up on an idle host (Appendix D). 
+
+6.2 Ablation Study 
+
+We start from the bare coder and add each component in turn, with C4 calibration throughout, ending on the shipped configuration (Table 1). The two basis rows are alternatives rather than a running total. Normalising, rotating and coding with E8 loses 17 .6 points on GSM8K, a single activation basis returns almost all of them whichever matrix it is applied to, and adding the second returns nothing further. Almost all of that 17 .6 is termination rather than reasoning. The bare coder leaves 229 of 
+
+1319 generations without a parseable answer, and among the generations that do parse it scores 91 .1
+
+against dense’s 92 .9. A basis restores termination, to 92 .1 on the same measure, and what it repairs at two bits is the model’s ability to stop. Table 1: Ablation on GSM8K, C4 calibration throughout, with seed counts. The two basis rows are alternatives rather than a running total, and “both bases” carries the shared basis at k=22 with a private one at k=2 .                          
+
+> rung bits GSM8K dense 16 92.85 (3)
+> + normalise, rotate, E82.011 75.23 (3)
+> + shared gate_up basis, k=22 2.053 91.58 (3)
+> + private down_proj basis, k=7 2.051 91.81 (3)
+> both bases 2.064 91.66 (3)
+> both bases, trellis instead of E82.064 91.86 (3)
+> GLUQuant (private k=2 only) 2.023 91.99 (3)
+
+6.3 Allocating the Bit Surplus 
+
+GLUQuant has one free parameter, the rank of each basis. We sweep it over the ranks the budget of §3 admits, reporting the two routes separately because a rank takes three times as many bits on 
+
+down_proj (Appendix E gives both sweeps in full). The private down_proj basis helps from the first rank. One private direction adds 0.006 bits and takes GSM8K from 75 .2 to 91 .6, and every rank the budget admits lands within 1.04 points of every other. In contrast, gate_up needs more rank before it helps. At rank 8 it scores 66 .5, below the bare lattice, and the unparsed count rises with it, 320 against the bare coder’s 229 , so the regression is the same termination failure and not lost reasoning. It matches the bare lattice near rank 11 , and is still climbing at the top of the budget, 89 .11 at rank 16 against 91 .58 at 22 . Once each route has the rank it needs the two land within a point of each other. Below that they do not, and gate_up at rank 8 is 25 points behind down_proj at rank 2 for the same bits. We take down_proj at rank 2, the lowest rank on the plateau, at 2.023 bits against gate_up ’s best at 2.053 . Across three seeds the two routes sit 91 .99 against 91 .58 , inside a seed spread of 0.5. Which one leads is task-dependent, and HumanEval prefers the shared basis, 92 .48 against 90 .04 , but at the top of the curve neither leads by much. The gap is at low rank, where the same bits make a 25 -point difference. 
+
+6.4 Main Results 
+
+We beat 2-bit GPTQ on every task, by 4.7 to 26 .0 points, and QuIP# on 6 of 8 at 0.11 fewer bits, by 
+
+3.1 points on average and up to 9.3. We lose ARC and MATH-500 by 1.70 and 0.27 . On MATH-500 our 2.02 -bit model matches the dense one, and on GSM8K it is within 0.9 % of it. By the grading of Lin et al. [2026], seven of our eight tasks are negligible or moderate and WinoGrande is the exception. Expert mixed precision is the comparison most relevant to our argument, because it allocates extra bits across experts where we allocate them within each expert. Scoring experts by their measured routing and promoting the top 16 of 128 in each layer puts 63 .9 % of routed traffic at 3 bits and the rest at 2. The scoring is what does the work. Promoting a random 16 experts instead scores 66 .6 on GSM8K against 91 .08 , so this is a real allocator and not an arithmetic effect of mixing two widths. Allocating within an expert does better still, on all 8 tasks, by 0.9 to 5.7 points, at 0.26 fewer bits. 7Table 2: Eight tasks, scored in full. Run counts in parentheses. Bold marks the best result among the methods at or below 2.5 bits.                                                                        
+
+> method bits GSM8K ARC MATH MBPP CRUX HEval PIQA WinoG dense bf16 16 92.85 (3) 89.31 (3) 42.73 (3) 80.80 (3) 85.96 (3) 93.09 (3) 91.77 (3) 75.51 (3)
+> GPTQ 2.28 80.06 (1) 78.50 (1) 38.60 (1) 66.15 (1) 77.38 (1) 64.02 (1) 85.69 (1) 63.93 (1)
+> GPTQ 4.11 93.48 (1) 89.76 (1) 42.60 (1) 78.60 (1) 85.25 (1) 86.59 (1) 92.22 (1) 74.90 (1)
+> QuIP# (no fine-tune) 2.13 88.70 (1) 88.82 (1) 43.60 (1) 70.04 (1) 81.88 (1) 81.71 (1) 89.50 (1) 68.11 (1)
+> expert mixed precision 2.28 91.08 (3) 85.55 (3) 41.93 (3) 76.65 (3) 80.08 (3) 85.17 (3) 84.66 (3) 69.06 (3)
+> GLUQuant (ours) 2.02 91.99 (3) 87.12 (3) 43.33 (3) 79.38 (3) 82.79 (3) 90.04 (3) 90.35 (3) 71.85 (3)
+> ours, % below dense 0.9 2.5 -1.4 1.8 3.7 3.3 1.5 4.8
+
+One margin does not depend on that comparison being fair. Swapping the calibration corpus for one drawn from GSM8K’s own test prompts moves GLUQuant by 0.15 points, inside its own seed spread, where GPTQ moves 11 .15 and AWQ 12 .21 (Appendix C). The scalar baselines fit scales and zero points to the calibration activations. Our side information carries no calibrated state. 
+
+6.5 Transfer to a Second Diffusion MoE 
+
+We quantised LLaDA-MoE-7B-A1B [Zhu et al., 2025], an MoE diffusion LM with 64 experts per layer against DiffusionGemma’s 128 , with the identical pipeline and calibration. On a 500 -question GSM8K subset, one seed, dense scores 79 .0 % and GLUQuant at 2.08 bits scores 72 .4 % , a drop of 
+
+8.4 % relative against 0.9 % on DiffusionGemma. Equation 1 gives this model a floor of 2.48 bits, so 
+
+2.08 is below it, where the extra compression is predicted to give no speedup, and the kernel agrees, 
+
+1.59 × at 128 positions and 1.06 × at 256 . It predicts latency, not accuracy, and the accuracy loss comes from the quantiser. 
+
+6.6 Memory and Speed 
+
+We reduce the text weights from 50 .502 to 10 .600 GB, 4.76 ×, and the expert tensors 7.91 ×.The expert path runs 1.76 × faster than bf16 at the 256 -position canvas this model denoises with (Figure 1). Expert matmuls are 46 .3 % of decoder time, so 1.76 × on that path bounds the decoder at 
+
+1.25 ×. The rest of a step is attention, the router and the head, which §3 shows are compute-bound. 
+
+## 7 Conclusion 
+
+A GLU expert’s two matrices read opposite activation geometry, gate_up a subspace shared by its layer, down_proj one private to each expert. The GLU is responsible and not the router, so it should hold in any GLU-family MoE, and it does in an autoregressive one. Designing to it gives a 2.02 -bit quantiser that beats allocating 0.26 more bits across experts. 
+
+Limitations. Accuracy and speed are measured apart. Every accuracy figure comes from simulated rounding, and every speedup is the packed expert kernel timed on its own, so none of them is an end-to-end generation latency. The operating point also transfers less well than the geometry does. On LLaDA-MoE, at a width below that model’s own floor, the same pipeline loses 8.4 % relative where it loses 0.9 % on DiffusionGemma (§6.5). Appendix D gives these and the remaining limitations in full. 
+
+## References 
+
+Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L. Croci, Bo Li, Pashmina Cameron, Martin Jaggi, Dan Alistarh, Torsten Hoefler, and James Hensman. QuaRot: Outlier-free 4-bit inference in rotated LLMs. In Advances in Neural Information Processing Systems (NeurIPS) , 2024. Jacob Austin, Augustus Odena, Maxwell Nye, Maarten Bosma, Henryk Michalewski, David Dohan, Ellen Jiang, Carrie Cai, Michael Terry, Quoc Le, and Charles Sutton. Program synthesis with large language models. arXiv preprint arXiv:2108.07732 , 2021. 8Yonatan Bisk, Rowan Zellers, Ronan Le Bras, Jianfeng Gao, and Yejin Choi. PIQA: Reasoning about physical commonsense in natural language. In AAAI Conference on Artificial Intelligence , 2020. Tom B. Brown, Benjamin Mann, Nick Ryder, Melanie Subbiah, Jared Kaplan, Prafulla Dhariwal, Arvind Neelakantan, Pranav Shyam, Girish Sastry, Amanda Askell, Sandhini Agarwal, Ariel Herbert-Voss, Gretchen Krueger, Tom Henighan, Rewon Child, Aditya Ramesh, Daniel M. Ziegler, Jeffrey Wu, Clemens Winter, Christopher Hesse, Mark Chen, Eric Sigler, Mateusz Litwin, Scott Gray, Benjamin Chess, Jack Clark, Christopher Berner, Sam McCandlish, Alec Radford, Ilya Sutskever, and Dario Amodei. Language models are few-shot learners. In Advances in Neural Information Processing Systems (NeurIPS) , volume 33, pages 1877–1901, 2020. Jerry Chee, Yaohui Cai, Volodymyr Kuleshov, and Christopher De Sa. QuIP: 2-bit quantization of large language models with guarantees. In Advances in Neural Information Processing Systems (NeurIPS) , 2023. Mark Chen, Jerry Tworek, Heewoo Jun, Qiming Yuan, et al. Evaluating large language models trained on code. arXiv preprint arXiv:2107.03374 , 2021. Peter Clark, Isaac Cowhey, Oren Etzioni, Tushar Khot, Ashish Sabharwal, Carissa Schoenick, and Oyvind Tafjord. Think you have solved question answering? try ARC, the AI2 reasoning challenge. 
+
+arXiv preprint arXiv:1803.05457 , 2018. Karl Cobbe, Vineet Kosaraju, Mohammad Bavarian, Mark Chen, Heewoo Jun, Lukasz Kaiser, Matthias Plappert, Jerry Tworek, Jacob Hilton, Reiichiro Nakano, Christopher Hesse, and John Schulman. Training verifiers to solve math word problems. arXiv preprint arXiv:2110.14168 ,2021. John H. Conway and Neil J. A. Sloane. Sphere Packings, Lattices and Groups . Springer, New York, 3 edition, 1999. DiffusionGemma Team. DiffusionGemma technical report. CoRR , abs/2608.00146, 2026. Vage Egiazarian, Andrei Panferov, Denis Kuznedelev, Elias Frantar, Artem Babenko, and Dan Alistarh. Extreme compression of large language models via additive quantization. In International Conference on Machine Learning (ICML) , volume 235, pages 12284–12303. PMLR, 2024. Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. OPTQ: Accurate quantization for generative pre-trained transformers. In International Conference on Learning Representations (ICLR) . OpenReview.net, 2023. Alex Gu, Baptiste Rozière, Hugh Leather, Armando Solar-Lezama, Gabriel Synnaeve, and Sida I. Wang. CRUXEval: A benchmark for code reasoning, understanding and execution. In International Conference on Machine Learning (ICML) , 2024. Dan Hendrycks, Collin Burns, Saurav Kadavath, Akul Arora, Steven Basart, Eric Tang, Dawn Song, and Jacob Steinhardt. Measuring mathematical problem solving with the MATH dataset. In 
+
+Advances in Neural Information Processing Systems Datasets and Benchmarks Track , 2021. Wei Huang, Yue Liao, Jianhui Liu, Ruifei He, Haoru Tan, Shiming Zhang, Hongsheng Li, Si Liu, and Xiaojuan Qi. Mixture compressor for mixture-of-experts LLMs gains more. In International Conference on Learning Representations (ICLR) . OpenReview.net, 2025. Muyang Li, Yujun Lin, Zhekai Zhang, Tianle Cai, Xiuyu Li, Junxian Guo, Enze Xie, Chenlin Meng, Jun-Yan Zhu, and Song Han. SVDQuant: Absorbing outliers by low-rank component for 4-bit diffusion models. In International Conference on Learning Representations (ICLR) .OpenReview.net, 2025. Hunter Lightman, Vineet Kosaraju, Yura Burda, Harrison Edwards, Bowen Baker, Teddy Lee, Jan Leike, John Schulman, Ilya Sutskever, and Karl Cobbe. Let’s verify step by step. In International Conference on Learning Representations (ICLR) , 2024. Haokun Lin, Haobo Xu, Yichen Wu, Ziyu Guo, Renrui Zhang, Zhichao Lu, Ying Wei, Qingfu Zhang, and Zhenan Sun. Quantization meets dLLMs: A systematic study of post-training quantization for diffusion LLMs. Machine Intelligence Research , 2026. 9Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen Wang, Guangxuan Xiao, Xingyu Dang, Chuang Gan, and Song Han. AWQ: Activation-aware weight quantization for on-device LLM compression and acceleration. In Conference on Machine Learning and Systems (MLSys) , 2024. Niklas Muennighoff, Luca Soldaini, Dirk Groeneveld, Kyle Lo, Jacob Morrison, Sewon Min, Weijia Shi, Pete Walsh, Oyvind Tafjord, Nathan Lambert, Yuling Gu, Shane Arora, Akshita Bhagia, Dustin Schwenk, David Wadden, Alexander Wettig, Binyuan Hui, Tim Dettmers, Douwe Kiela, Ali Farhadi, Noah A. Smith, Pang Wei Koh, Amanpreet Singh, and Hannaneh Hajishirzi. OLMoE: Open mixture-of-experts language models. In International Conference on Learning Representa-tions (ICLR) . OpenReview.net, 2025. Colin Raffel, Noam Shazeer, Adam Roberts, Katherine Lee, Sharan Narang, Michael Matena, Yanqi Zhou, Wei Li, and Peter J. Liu. Exploring the limits of transfer learning with a unified text-to-text transformer. Journal of Machine Learning Research , 21(140):1–67, 2020. Keisuke Sakaguchi, Ronan Le Bras, Chandra Bhagavatula, and Yejin Choi. WinoGrande: An adversarial Winograd schema challenge at scale. In AAAI Conference on Artificial Intelligence ,2020. Noam Shazeer. GLU variants improve transformer. CoRR , abs/2002.05202, 2020. Albert Tseng, Jerry Chee, Qingyao Sun, Volodymyr Kuleshov, and Christopher De Sa. QuIP#: Even better LLM quantization with hadamard incoherence and lattice codebooks. In International Conference on Machine Learning (ICML) , volume 235, pages 48630–48656. PMLR, 2024a. Albert Tseng, Qingyao Sun, David Hou, and Christopher De Sa. QTIP: Quantization with trellises and incoherence processing. In Advances in Neural Information Processing Systems (NeurIPS) ,2024b. Samuel Williams, Andrew Waterman, and David Patterson. Roofline: An insightful visual perfor-mance model for multicore architectures. Communications of the ACM , 52(4):65–76, 2009. doi: 10.1145/1498765.1498785. Tianao Zhang, Zhiteng Li, Xianglong Yan, Haotong Qin, Yong Guo, and Yulun Zhang. Quant-dLLM: Post-training extreme low-bit quantization for diffusion large language models. In International Conference on Learning Representations (ICLR) . OpenReview.net, 2026. Fengqi Zhu, Zebin You, Yipeng Xing, Zenan Huang, Lin Liu, Yihong Zhuang, Guoshan Lu, Kangyu Wang, Xudong Wang, Lanning Wei, Hongrui Guo, Jiaqi Hu, Wentao Ye, Tieyuan Chen, Chenchen Li, Chengfu Tang, Haibo Feng, Jun Hu, Jun Zhou, Xiaolu Zhang, Zhenzhong Lan, Junbo Zhao, Da Zheng, Chongxuan Li, Jianguo Li, and Ji-Rong Wen. LLaDA-MoE: A sparse MoE diffusion language model. CoRR , abs/2509.24389, 2025. 
+
+## A Activation Geometry Across Architectures 
+
+Table 3 gives the per-layer ranges behind Figure 2’s left panel, with the models named. down_proj 
+
+sits on the random-subspace null in every layer of all three. gate_up sits well above it in all three. Table 3: Pairwise subspace overlap between two experts’ activation second moments, as a multiple of the random-subspace null k/d . down_proj sits on the null in every model and every layer measured, while gate_up is 15 .7–24 .5× above it, layer by layer. Two diffusion formulations and one autoregressive model, so diffusion is not the cause.                   
+
+> model class gate_up ÷null down_proj ÷null DiffusionGemma-26B-A4B uniform-state diffusion MoE 21 .0×∼1×
+> LLaDA-MoE-7B-A1B [Zhu et al., 2025] absorbing-state diffusion MoE 23 .6–24 .5×1.001 –1.032 ×
+> OLMoE-1B-7B [Muennighoff et al., 2025] autoregressive MoE 15 .7–19 .9×0.97 –1.02 ×
+
+10 B Detailed Bit Budget 
+
+Table 4 accounts for every component of the configuration we report, the bases included, so the 
+
+2.0227 figure can be checked line by line. Table 4: Where the 2.0227 bits go. Every side structure is counted, including the bases themselves. The private down_proj basis is counted per expert. The shipped configuration carries no shared basis. component gate_up down_proj 
+
+E8/4E8 lattice code, no side information 2.00000 2.00000 row norm, exact in bf16 0.00568 0.02273 private per-expert basis, k=2 at 8 bits — 0.03409 
+
+total 2.00568 2.05682 
+
+## C Calibration Robustness 
+
+Every method in the comparison is calibrated, so its accuracy may depend on the corpus it was calibrated against. To measure that dependence, we swap the corpus and re-evaluate on GSM8K at 2
+
+bits. The two corpora are deliberately the extremes. C4 is held out and shares no 13 -gram with the benchmark, while the left-hand column fits on the first 256 questions of GSM8K’s own test split —questions only, no answers, but 19 .4 % of the set being scored. That is the arrangement Section 6.1 rules out for the main results, and it appears here because it is the most favourable calibration any of these methods could be given, so a method that barely moves between the two is not being flattered by it. method bits GSM8K test prompts C4 (held out) GPTQ ( g=128 ) 2.14 87 .04 75 .89 (swing 11 .15 )AWQ 2.10 55 .88 43 .67 (swing 12 .21 )GLUQuant 2.02 91 .84 91 .99 (swing 0.15 )Why the gap is structural. The scalar baselines fit per-group scales and zero points to the calibration activations, so a distribution shift moves every group’s parameters, while our side information is a subspace of the activation second moment and the code itself carries no calibrated state. 
+
+## D Limitations 
+
+Measurement methodology. The accuracy numbers come from simulated rounding and the speed numbers from the packed kernel. Values are placed on the scheme’s grid and written back in bf16 for evaluation, which is exact for accuracy and says nothing about memory or time. The memory figures are exact accounting and the latency figures are wall-clock on the CUDA implementation. No number mixes the two. 
+
+Baseline strength. Our lattice baselines lower-bound the published methods they resemble. QuIP#, QTIP and AQLM each finish with a block-wise distillation step, worth 0.71 WikiText2 perplexity to QuIP# on Llama-2-13B at 2 bits and up to 2.03 on Llama-2-7B [Tseng et al., 2024a], and we run none. Our bare incoherence-processing-plus-lattice runs are a floor on those methods, not reproductions of them. 
+
+Denoising step. Every activation second moment in this paper is measured at step 0, and every basis is fitted there and then held fixed for the whole trajectory. A denoising trajectory visits a range of mask ratios, and we have not checked that the shared-versus-private split or the effective ranks are stable across it. The end-to-end accuracies are the evidence that a step-0 basis is good enough to deploy. They are not evidence that the geometry is constant along the trajectory. 
+
+Scope of generality. The generality claim covers the geometry rather than the operating point. Section 4 is measured on three architectures, but on two of them it is the diagnostic statistic only. 11 Table 5: Surplus on gate_up (shared basis).                        
+
+> rank kbits/weight GSM8K unparsed
+> 0(no basis) 2.0114 75.23 229
+> 82.0265 66.49 320
+> 12 2.0341 78.62 †133
+> 16 2.0417 89.11 32
+> 22 2.0530 91.58 5
+> 32 2.0720 91.30 3
+
+Table 6: Surplus on down_proj (private basis).                               
+
+> rank kbits/weight GSM8K unparsed
+> 0(no basis) 2.0114 75.23 229
+> 12.0170 91.61 8
+> 22.0227 91.99 1
+> 32.0284 91.66 †1
+> 42.0341 90.95 12
+> 72.0511 91.81 0
+> 12 2.0795 91.76 0GSM8K, full test set, same protocol as Table 2. †fewer than three seeds. Each route is swept one rank past the
+> 2.07 -bit budget, so the last row of each table is outside it. The two tables are not matched. A rank on one route has no counterpart on the other.
+
+Applied end to end at 2 bits to a model with a quarter the expert parameters — and below the floor Equation 1 gives for it — the method loses 8.4 % relative against 0.9 % on our own. 
+
+Per-task variation. One task, WinoGrande, exceeds the field’s “moderate” band. Part of that gap is output-format collapse rather than lost reasoning, but only part: the dense model leaves 2 of 1267 
+
+generations unparsed and ours 10 , which is 0.7 of the 3.7 points. And the 2-bit floor of Section 3 is a formula rather than a constant. It moves with the canvas and with the accelerator’s ridge point, and we give it so it can be recomputed. 
+
+## E Both Routes, Swept 
+
+Tables 5 and 6 give the sweeps behind §6.3. The private route reaches its plateau at rank 1; the shared route does not reach it until rank 22 .
+
+## F Ablation Study on Design Alternatives 
+
+We evaluate five alternative designs. Each is a natural substitute for a component of GLUQuant, and none matches it. 
+
+Rounding onto E8 and shrinking into V (4 E8). It does not define a 2-bit code. The closed Voronoi cell is not a fundamental domain of the quotient, so 41 .8 % of encoder outputs share a coset with a second interior point and have no unique index. Enumerating the coset representatives once and encoding to the nearest removes the ambiguity and is more accurate besides, MSE 1.80 against 2.06 .
+
+Using the surplus on the coder rather than on geometry. The frontier of Section 6.3 asks where a surplus should go between the two expert matrices. It does not ask whether the surplus should go to geometry at all. An alternative is to use the extra bits in the conventional way, on finer group scales. Table 7 holds that budget above ours and uses it exactly that way. Every configuration shown uses more bits than GLUQuant and every one is worse, including the best of them at 2.14 bits — calibrated on the task’s own prompts, which is the most favourable setting we can give it — which still gives up 4.95 points to our 2.02 .Table 7: The surplus should go to geometry. Each row is the best configuration at that budget across method and calibration. All are scalar quantisers with no activation basis, and all use more bits than we do. GSM8K, same protocol as Table 2.                      
+
+> how the budget is spent coder bits GSM8K
+> activation geometry (ours) E8/4E82.023 91.99
+> finer group scales GPTQ (task) 2.102 84.08 finer group scales GPTQ (task) 2.141 87.04 finer group scales round-to-nearest 2.156 68.99 finer group scales round-to-nearest 2.250 39.73 finer group scales GPTQ (C4) 2.281 80.06
+
+12 Reallocating precision instead of adding it. Rather than using surplus bits on a few protected directions, one can give every direction precision proportional to √λ — reverse water-filling — by whitening before coding. This is measurably worse at every strength we tried, and the reason is structural. The rotation that makes the residual codeable is the same operation that makes it isotropic, and reallocation requires precisely the anisotropy that the rotation removes. A per-channel diagonal, the sharpest form of it, loses 18 points on GSM8K. 
+
+A shared basis for down_proj . It captures 1.3–4.5 % of the activation energy of the busiest experts against 28 –76 % for each expert’s own, and out of sample a private basis wins on 344 of 344 (layer, expert) pairs. 
+
+A per-expert rotation instead of a basis. The nearest Kronecker product to each expert’s second moment captures 9–26 % of ∥He∥2 
+
+> F
+
+, and at matched cost whitens less well than a plain diagonal. 13

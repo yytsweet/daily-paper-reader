@@ -1,0 +1,1384 @@
+Title: KVSteer: Configuration-Aware Mixed-Precision KV Cache Allocation for Sparse MoE Models
+
+URL Source: https://arxiv.org/pdf/2612.40477v1
+
+Published Time: Fri, 25 Dec 2026 02:22:39 GMT
+
+Number of Pages: 24
+
+Markdown Content:
+# KVSteer: Configuration-Aware Mixed-Precision KV Cache Allocation for Sparse MoE Models 
+
+An He 1 Yao Wang 1 Yufei Chen 1 Haibin Zhang 1
+
+## Abstract 
+
+Cross-layer mixed-precision quantization redis-tributes a fixed key-value (KV) cache budget across layers to mitigate performance losses from low-bit compression. Most existing methods pri-oritize layers by local reconstruction error or static estimates of layer sensitivity. In sparse mixture-of-experts (MoE) models, we find that layer groups with larger reductions in local KV error do not always yield larger end-to-end functional gains. Precision changes can also alter downstream ex-pert selection, amplifying or eroding these gains. More importantly, even when the cache budget is fixed, raising the precision of the same layer group can reduce functional loss in one configu-ration and increase it in another. These findings shift our focus from estimating the sensitivity of individual layer groups to optimizing functional performance over complete configurations. We propose KVSteer, a certified adaptive functional search method. KVSteer uses functional feed-back from natural execution to guide precision swaps between layer groups and reduces search costs through shared-prefix reuse and certified candidate elimination. On each of the six sparse MoE models we evaluate, KVSteer yields lower average KL divergence than precision allocation based on local sensitivity. In our main exper-iments, KVSteer achieves the highest average downstream task score at all three budgets and reduces average KL divergence by 7.2% relative to the strongest baseline at 5 bits. KVSteer also achieves a 3.31 × forward-pass speedup while pre-serving the search results. 
+
+## 1. Introduction 
+
+Sparse MoE models scale capacity through sparse activation. This computational sparsity does not directly reduce KV cache memory use during autoregressive inference. Low-bit 
+
+> 1
+
+Xidian University. 
+
+Preprint. December 25, 2026. 
+
+quantization reduces cache memory, but a uniform bit width cannot exploit differences in layer sensitivity to quantization. Cross-layer mixed-precision quantization can use memory saved in some layers to raise precision in others, potentially improving functional performance at no extra cache cost. Which layers are important? Which configuration works better?                                      
+
+> 1Evaluate layers individually
+> 2Rank by sensitivity
+> 3Allocate precision
+> ΔJ
+> G1 G2 G3 G4 G5 G6
+> G4 > G2 > G5 > ...
+> G1 G2 G3 G4 G5 G6
+> 231G1 G2 G3 G4 G5 G6 J = 0.24
+> G1 G2 G3 G4 G5 G6 J = 0.12
+> G1 G2 G3 G4 G5 G6 J = 0.19
+> G1 G2 G3 G4 G5 G6 Evaluate complete configuration Obtain functional feedback Adjust and repeat
+> Functional feedback J Adjust configuration
+
+Figure 1. Layer-wise sensitivity ranking and configuration-level functional optimization for mixed-precision allocation. 
+
+Realizing this benefit hinges on identifying the layers that should receive higher precision. Some KV-cache methods rank precision increases by reductions in local KV recon-struction error. In sparse MoE models, however, we find that greater local numerical recovery need not yield a larger end-to-end functional gain. We also find that changing KV precision can alter downstream expert routing, which can amplify or erode a promotion’s functional gain. Mixed-precision allocation selects layer groups jointly, and each change in precision alters the configuration for subsequent promotions. We find that even at equal cache budgets, pro-moting the same group can reduce functional loss in one configuration and increase it in another. Thus, even rankings based on measured functional gains can become invalid as allocation proceeds. We therefore optimize functional performance directly over complete precision configurations. Group interactions make it difficult to infer the net gain of a precision swap from separate promotion and demotion estimates. Limited cali-bration data further complicate comparisons between closely matched configurations. As the configuration evolves, the search must repeatedly compare new candidates. Full evalu-ation requires numerous forward passes, while premature pruning risks discarding beneficial swaps. We propose KVSteer, a certified adaptive functional search 1arXiv:2612.40477v1 [cs.AI] 24 Dec 2026 KVSteer: Configuration-Aware KV Cache Allocation 
+
+method for KV-cache precision allocation in sparse MoE models. Under natural execution, KVSteer measures func-tional loss by how far the output distribution deviates from that obtained with an unquantized KV cache. Its objective accounts for uncertainty in paired gain estimates. The search generates candidates through budget-preserving swaps of layer groups. It predicts each swap’s net gain from the candidate’s functional responses relative to the current con-figuration and adjusts the evaluation order as observations accumulate. For exact feedback at lower cost, it reuses the state up to the first layer where precision differs and replays the network from that layer onward. Nonnegative functional losses and a monotone configuration score allow KVSteer to derive deterministic lower bounds from partial observations and prune inferior candidates early. The search updates the configuration based on certified comparisons until no layer-group swap meets the improvement criterion. Our main contributions are as follows. • We show that in sparse MoE models, local KV recovery does not always align with end-to-end functional gains and that these gains depend on the configuration. We thus shift mixed-precision allocation from estimating layer-group sensitivity to optimizing functional performance over complete KV-cache configurations. • We propose KVSteer to guide precision search with func-tional feedback from the current configuration. Exact evaluation and certified comparisons reduce search cost. KVSteer stops when no layer-group swap meets the im-provement criterion. • KVSteer improves functional fidelity over local sensitivity-based allocation across six sparse MoE models and achieves the highest average downstream task scores at all three evaluated budgets, reducing average KL by up to 7.2% relative to the strongest baseline. 
+
+## 2. Related Work and Background 
+
+2.1. Precision Valuation and Allocation in KV-Cache Quantization 
+
+Low-bit quantization reduces KV-cache memory, which grows linearly with sequence length and concurrency during autoregressive inference. KIVI (Liu et al., 2024), KVQuant (Hooper et al., 2024), SKVQ (Duanmu et al., 2024), and RotateKV (Su et al., 2025) use fine-grained quan-tization, outlier handling, or rotations to limit accuracy loss at a uniform bit width. AQUA-KV predicts keys and values across layers and quantizes the prediction residuals (Shutova et al., 2025). MiKV and ZipCache allocate precision by to-ken importance (Yang et al., 2024; He et al., 2024). Within layers, ChanMix and MixKVQ allocate precision according to channel sensitivity and query relevance (Liao & Wen, 2026; Zhang et al., 2026). RateQuant allocates bits across attention heads using a separate rate–distortion curve for each quantizer (Zuo et al., 2026). Transformer layers also differ in their sensitivity to KV quantization. Choosing bit widths across layers or blocks is a discrete optimization problem under a memory budget. KVTuner (Li et al., 2025) uses multi-objective search to balance accuracy and memory across layers. KVmix (Li et al., 2026) estimates layer importance from gradients, while PM-KVQ (Liu et al., 2026) and NVIDIA AutoQuant KV (NVIDIA Model Optimizer Team, 2026) use sensitiv-ity scores in integer programs. Across search strategies, allocation quality depends on how well a method estimates configuration gains. The large space and cost of direct evalu-ation lead some dense-model methods to approximate gains with local errors or static, additive layer sensitivities. 
+
+2.2. Conditional Execution in Sparse MoE Models 
+
+Dense Transformers follow the same computation path for every token. Sparse MoE models select experts dynamically from each token’s hidden state. In Switch Transformer (Fe-dus et al., 2022), Mixtral (Jiang et al., 2024), and DeepSeek-MoE (Dai et al., 2024), a top-k router selects the active experts. Quantization can change these selections. VSRAQ aligns routing scores and expert rankings to preserve routing decisions after quantization (Park et al., 2026). Attention updates hidden states using the cached keys and values, so KV quantization can also change downstream expert selec-tion. MoEZip uses routing sensitivity to guide KV-cache eviction (Kim & Baek, 2026). Sparse MoE quantization research has focused mainly on expert weights, using parameter sensitivity, expert activa-tion patterns, and input–expert affinities to allocate preci-sion (Huang et al., 2025; Chen et al., 2025; Duanmu et al., 2025; Deng et al., 2026). Yang et al. (2026) show that rout-ing changes induce nonadditive interactions among expert weight quantization errors and jointly adjust expert preci-sion to reduce functional loss. Expert weights are static. KV caches grow with the input, so quantization can affect later expert routing through attention. Can valuation methods for dense models capture the functional gains of KV precision changes in sparse MoE models? 
+
+## 3. Functional Response and Configuration Dependence in Mixed-Precision Allocation 
+
+We measure the end-to-end gain of a KV promotion and how it depends on the precision of other layer groups. 
+
+3.1. Functional Response to Precision Changes 
+
+We test whether local recovery predicts end-to-end gain by ranking groups by KV error and KL reductions. We partition the 48 Transformer layers of Qwen3-30B-A3B-2KVSteer: Configuration-Aware KV Cache Allocation G1 G2 G3 G4 G5 G6 G7 G8 G9 G10 G11 G12                    
+
+> KV layer group
+> 0.0 0.1 0.2 0.3 0.4
+> KL reduction
+> Gap = routing effect M
+> Enhancement Erosion Route-locked gain D
+> Natural-routing gain N
+> Extra recovery Recovery erosion
+> Figure 2. Routing amplification and erosion (GSM8K, n= 32 ). G5 G7 G8 G9 G10 G11 G12
+> KV layer group
+> -2 0246Marginal KL reduction ( 10 −2 )
+> CA= {G1, G4, G6}
+> CB= {G1, G2, G3} Figure 3. Promotion gains by configuration (GSM8K, n= 32 ).
+
+Instruct-2507-FP8 (Qwen Team, 2025) into 12 groups of four consecutive layers each (G1 through G12). Starting from an all-Q4 KV cache, we promote one group at a time to Q8 while keeping the model weights fixed. We measure local numerical recovery by the reduction in KV reconstruc-tion error during prefill and decode separately. To measure functional recovery, we compute the KL divergence from the reference output distribution with an unquantized KV cache to the model’s output distribution under natural exe-cution. KL reduction measures functional gain. Table 1 shows the top three groups under each metric, ranked by the mean reduction over 32 GSM8K inputs. All three rankings place G1 first, but the local and functional rankings diverge at the second position. G3 ranks second for both prefill and decode reconstruction error reduction, yet only ninth for functional gain (Appendix A). For rankings on three other models, see Appendix A.2. KV quantization can alter downstream expert selection through attention. To examine how routing affects pro-motion gains, we compare natural execution ( Natural ) with a fixed-routing control ( Route-lock ). Both use natural rout-ing during prefill. During decoding, Natural selects experts based on current hidden states, while Route-lock reuses the all-Q4 baseline’s expert selections. Let S denote the set of groups at Q8. We write N (S) and D(S) for the mean reductions in output KL relative to the all-Q4 baseline un-der Natural and Route-lock, respectively. We measure the difference as M (S) = N (S) − D(S). Its sign indicates  
+
+> Table 1. Top three layer groups by metric on GSM8K.
+
+Ranking Metric Top-3 Layer Groups  
+
+> KV Reconstruction Error Reduction (Prefill)
+
+## G1 → G3 → G2 
+
+> KV Reconstruction Error Reduction (Decode)
+
+## G1 → G3 → G6 
+
+> Output KL Reduction
+
+## G1 → G6 → G4
+
+whether natural routing amplifies or erodes the gain. Figure 2 shows that promoting G4 reduces mean output KL by 0.0586 under Natural and by 0.0056 under Route-lock, giving M ({G4}) = +0 .0530 . For G9, the reduction is smaller under Natural (0.0580) than under Route-lock (0.0911), giving M ({G9}) = −0.0331 . We call the first effect routing amplification and the second routing erosion. Appendix B extends this analysis to other datasets and mod-els. Changes in routing can amplify or erode promotion gains and thereby change the relative priorities of layer groups. Together with the ranking discrepancy, these results suggest that end-to-end functional gain under natural execu-tion measures the value of a promotion more directly than local KV reconstruction error does. 
+
+3.2. Configuration-Dependent Functional Gains 
+
+Even with end-to-end functional gains as a measure of a group’s promotion value, we still need to determine whether that gain is independent of other groups’ preci-sions. We construct different background configurations and compare the gain from promoting the same group across them. Let L(S) denote the mean KL divergence from the unquantized-KV reference distribution to the output dis-tribution of configuration S under natural execution. For a group g / ∈ S, we define its functional gain under back-ground S as ∆g (S) = L(S) − L (S ∪ { g}). We construct two backgrounds with the same precision budget. In CA,we assign Q8 to the top three groups by functional gain in Table 1. In CB , we use the top three by prefill reconstruc-tion error reduction. The resulting sets of Q8 groups are 
+
+CA = {G1, G 4, G 6}, CB = {G1, G 2, G 3}. Seven groups remain at Q4 in both backgrounds (G5 and G7 through G12). We promote each group to Q8 in turn and compare its gains 
+
+∆g (CA) and ∆g (CB ).As Figure 3 shows, the two rankings of the seven groups by mean gain have a Spearman correlation of only 0.321 . The mean gains of G7, G8, and G11 even change sign across backgrounds. For example, promoting G11 to Q8 reduces 3KVSteer: Configuration-Aware KV Cache Allocation 
+
+mean output KL by 0.0335 under CA but increases it by 0.0246 under CB . Even when measured end to end, the functional gain of a promotion depends on the background configuration. A ranking under one configuration may there-fore fail to transfer to another. See Appendix C.1 for other datasets and Appendix C.2 for other models. 
+
+3.3. End-to-End Functional Response and Conditional Interactions 
+
+Our experiments show that local numerical recovery can diverge from end-to-end functional recovery and that the gain of a layer group depends on the configuration. To explain both observations, we examine how changes in model outputs translate into functional gains. For a given input and a position along a fixed output prefix, let p⋆ be the reference distribution with an unquantized KV cache. Let zS and pS = softmax( zS ) denote the logits and pre-dictive distribution under natural execution with configu-ration S. Promoting group g / ∈ S changes the logits by 
+
+δzg (S) = zS∪{ g} − zS . The resulting reduction in KL divergence admits the exact decomposition (Appendix D.1) 
+
+δfunc  
+
+> g
+
+(S) = DKL (p⋆∥pS ) − DKL (p⋆∥pS∪{ g})= ( p⋆ − pS )⊤δzg (S)
+
+⏞ ⏟⏟ ⏞
+
+> correction alignment
+
+− DKL (pS ∥pS∪{ g})
+
+⏞ ⏟⏟ ⏞
+
+> curvature penalty
+
+. (1) In Equation (1), the correction alignment measures how much the logit change corrects the current prediction er-ror, and the curvature penalty captures the nonnegative cost of that change. A promotion reduces KL loss only when the alignment exceeds the penalty. The reduction in local KV reconstruction error measures neither term directly. In sparse MoE models, a precision change can also alter down-stream expert selection, affecting the logit response and the resulting gain. Greater local recovery can therefore yield a smaller end-to-end functional gain (Appendix D.2). Both the residual p⋆ − pS and the logit response δzg (S)
+
+in Equation (1) depend on the background S. Changing the precision of other groups can alter the error that the promotion must correct as well as the change in logits that promoting g produces. The functional gain of a group varies with the precision configuration because it measures the marginal response to promoting that group. This depen-dence also appears in interactions between groups. For two distinct groups g, h / ∈ S, we measure the gain of promoting 
+
+g before and after promoting h and define their interaction as 
+
+Ig,h (S) = ∆ g (S ∪ { h}) − ∆g (S).
+
+If gains were additive, promoting h would leave the gain of 
+
+g unchanged, giving Ig,h (S) = 0 . In the pairwise experi-ments (Appendix C.3, Table 8), the mean gain of the same promotion can change sign depending on which other group is already at high precision. These sign reversals imply nonzero interactions. As shown in Appendix D.3.2, such interactions rule out expressing the functional gain of every configuration as a sum of fixed per-group gains. 
+
+## 4. KVSteer: Certified Adaptive Functional Search 
+
+Section 3 shows that local numerical recovery does not reli-ably predict the functional gain of promoting a layer group. Even rankings based on functional gains can become out-dated as interactions between groups change their relative value across configurations. We therefore optimize complete precision configurations using functional feedback collected under natural execution throughout the search. We introduce KVSteer, a certified adaptive functional search method (Figure 4). KVSteer iteratively adjusts precision through budget-preserving layer-group swaps, using ob-served functional responses to guide the search. Shared-prefix reuse and certified candidate pruning reduce the cost of repeated evaluations. 
+
+4.1. Configuration-Level Functional Objective Search space and budget constraint. We partition the model’s L Transformer layers into G = L/r groups of r
+
+consecutive layers each and denote the set of groups by G.Each group stores its KV cache at either low precision qL or high precision qH . The set of high-precision groups S ⊆ G 
+
+thus uniquely specifies the entire configuration. A budget of k high-precision groups defines the feasible set Ck = {S ⊆ G | | S| = k}. Mixed-precision allocation amounts to finding the configuration in Ck with the best functional performance. 
+
+End-to-end functional loss. We measure functional per-formance by the discrepancy between the configuration’s output distribution and the reference distribution with an unquantized KV cache. All configurations follow the same token trajectory for each calibration input, and each selects experts according to its own hidden states. For the ith cali-bration input of task d, let Td,i be the number of evaluation positions. The functional loss of configuration S on this in-put is ℓS,d,i = 1
+
+> Td,i
+
+∑︁ Td,i  
+
+> t=1
+
+DKL (p⋆d,i,t ∥pS,d,i,t ). Here p⋆d,i,t 
+
+and pS,d,i,t are the output distributions at position t under the unquantized-KV reference and configuration S, respec-tively. To give all tasks equal weight, we first average the losses within each task and then average over the D tasks, 
+
+F (S) = 1
+
+> D
+
+∑︁ Dd=1 1
+
+> nd
+
+∑︁ nd 
+
+> i=1
+
+ℓS,d,i , where nd is the number of calibration inputs for task d.
+
+Configuration score. With limited calibration data, the mean loss F (S) alone may fail to distinguish configurations with similar performance. Direct estimates of loss variabil-4KVSteer: Configuration-Aware KV Cache Allocation Feasible Configuration Space 𝒞 k 
+
+> Swap Neighborhood 𝒩 (S)
+> SS′
+
+St St+1 St+2 
+
+0.20 0.16 0.12                         
+
+> C1 0.18
+> C2 0.15
+> C3 0.13
+> C4 0.09
+> Current Configuration S
+> Candidate Configuration S′
+> Q8 Q4 Q8 Q4 Q8 Q4
+> Q8 Q4 Q4 Q8 Q8 Q4
+> Shared Prefix Initial Configuration S 0
+> Candidate Configuration S′ Cached States Exact Suffix Replay b(S′, S 0)p★p(S′)
+> ℓ1 ℓ2 ℓ3 ℓ4 000
+> KL Certified Candidate Evaluation
+> Evaluated inputs
+> St
+> St+1
+> G5 ↔ G6
+> + Gain
+> G5 ↔ G6
+> − Gain Accept improvement
+> Bm,C (S') Jbest,C
+> Round bounds
+
+Figure 4. Overview of KVSteer. 
+
+ity can also reflect intrinsic differences in difficulty across inputs. We use the current search center C as the reference within each round and measure the paired gain on each in-put as gS|C,d,i = ℓC,d,i − ℓS,d,i . Let sS|C,d be the sample standard deviation of these gains within task d, with nd ≥ 2.Adding the stratified standard error (SE) of the mean paired gain to the mean loss gives the Paired-SE score 
+
+JC (S) = F (S) + SE C (S),
+
+SE C (S) = 1
+
+D
+
+⌜⃓⃓ ⎷ D∑︂ 
+
+> d=1
+
+s2
+
+> S|C,d
+
+nd
+
+. (2) When mean losses are similar, this score favors configura-tions whose estimated gains have lower uncertainty. 
+
+Optimization objective and evaluation cost. KVSteer seeks to reduce functional loss over Ck through successive precision adjustments. The feasible set contains (︁ Gk)︁ con-figurations, and fully scoring each configuration requires a forward pass on every calibration input. 
+
+4.2. Exact Natural Functional Evaluation Shared-prefix reuse. With fixed token trajectories and de-terministic execution, configurations share identical states before the first layer with differing KV precision. KVS-teer identifies that boundary from the precision assign-ments alone, without predicting downstream expert rout-ing. Let ql(S) denote the KV-cache precision at layer l
+
+under configuration S. For a candidate S̸ = S0, the first layer at which it differs from the initial configuration S0
+
+is b(S, S 0) = min {l | ql(S)̸ = ql(S0)}. When fully eval-uating S0, KVSteer saves the hidden states entering each layer group at every prefill and decode position for each cal-ibration input. To evaluate S, KVSteer loads the boundary states and resumes at b(S, S 0).
+
+Suffix replay. KVSteer replays the suffix during prefill to rebuild the candidate’s initial KV cache. At each decode step along the fixed token trajectory, it retrieves the cached boundary input and replays the suffix, recomputing expert routing and updating the cache. 
+
+Evaluation equivalence. Under deterministic execution, shared-prefix reuse preserves boundary inputs and prefill replay reproduces the initial KV cache. Each decode step starts from the same boundary input and cache history, yield-ing the same states and cache updates. As shown in Ap-pendix E.1, at every evaluation position t of calibration input (d, i ), zReplay  
+
+> S,d,i,t
+
+= zFull 
+
+> S,d,i,t
+
+, preserving ℓS,d,i and JC (S)
+
+for the same reference C.
+
+4.3. Certified Candidate Comparison 
+
+Shared-prefix reuse reduces the cost per input, but com-puting a complete score still requires all calibration inputs. Determining whether a candidate can win may require only a subset. KVSteer derives a deterministic lower bound on 
+
+JC (S) from partial observations to prune candidates that cannot outperform the incumbent. 
+
+Objective lower bound. Since KL divergence is nonnega-tive, setting unobserved losses to zero gives a lower bound on F (S). The stratified SE in JC (S), however, can decrease as a loss increases. Nonnegativity alone is therefore insuffi-cient to bound the full score in this way. Increasing any one loss in task d by δ ≥ 0 increases F (S) by δ/ (Dn d), and we show that the SE can decrease by at most this amount. With the search center C fixed within each round and nd ≥ 2
+
+for every task, JC (S) is thus nondecreasing in each input loss (Appendix E.2). After m input evaluations, KVSteer forms the vector ℓ(m) 
+
+> S
+
+by retaining measured losses and zeroing unobserved entries. By nonnegativity and mono-5KVSteer: Configuration-Aware KV Cache Allocation GSM GPQA CRUX RULER                 
+
+> 0.233 0.351 0.120 0.136 0.891 0.741 0.356 0.536 0.217 0.214 0.138 0.148 0.236 0.274 0.104 0.136
+> 0.202 0.224 0.104 0.134
+> GSM GPQA CRUX RULER
+> 0.144 0.211 0.085 0.105 0.798 0.706 0.306 0.417
+> 0.116 0.170 0.066 0.066 0.135 0.186 0.070 0.066
+> 0.125 0.137 0.065 0.076
+> GSM GPQA CRUX RULER
+> 0.073 0.116 0.057 0.050 0.054 0.094 0.067 0.048 0.054 0.076 0.052 0.032
+> 0.047 0.068 0.053 0.035 0.051 0.075 0.048 0.030
+> 0.03 0.10 0.30 0.90
+> KL ↓
+> 5-bit 6-bit 7-bit
+> KVTuner KVmix PM-KVQ AutoQuant KV
+> KVSteer
+
+Figure 5. Comparison of task-wise natural KL across mixed-precision allocation methods under a shared quantization backend and configuration space. 5 6 7
+
+> Average KV Bits
+> 0.03 0.05 0.10 0.20 0.40 0.80
+> Macro-average KL (↓)
+> KVTuner KVmix PM-KVQ AutoQuant KV
+> KVSteer
+
+Figure 6. Macro-average natural KL by budget (four equal task weights). 
+
+tonicity, evaluating the score on this vector gives a lower bound on the full score, B∗ 
+
+> m,C
+
+(S) = JC (ℓ(m) 
+
+> S
+
+) ≤ JC (S).Replacing zeros with measured losses tightens B∗ 
+
+> m,C
+
+(S)
+
+monotonically to JC (S).
+
+Certified pruning. Let Jbest ,C denote the lowest fully evaluated score in the current round. If B∗ 
+
+> m,C
+
+(S) > J best ,C ,even zero remaining losses cannot beat the incumbent, so KVSteer stops evaluating the candidate. 
+
+Input scheduling. Input order affects how quickly a can-didate’s lower bound crosses the pruning threshold. Each input’s contribution depends on its unknown loss and the current observation vector ℓ(m) 
+
+> S
+
+. KVSteer estimates the increase by inserting the surrogate loss ˜︁ ℓS,u into this vector. It maximizes the estimated bound increase per unit cost, 
+
+u∗ = arg max 
+
+> u∈U m
+
+JC(︁ ℓ(m) 
+
+> S
+
++˜︁ ℓS,u eu)︁ − B∗ 
+
+> m,C
+
+(S)
+
+cu
+
+. (3) Here Um contains unevaluated inputs, eu is the standard basis vector for u, and cu is its estimated cost. The measured loss at u∗ updates the bound. Surrogates guide scheduling, while measured losses certify pruning. 
+
+4.4. Certified Search with Configuration-Conditioned Feedback 
+
+KVSteer uses the functional feedback collected during cer-tified comparison to prioritize promising swaps and guide subsequent configuration updates. Appendix F provides the pseudocode and implementation details. 
+
+Configuration-conditioned feedback. KVSteer starts at S0
+
+and generates candidates around the current search center S.Each swap demotes one high-precision group and promotes one low-precision group, preserving the precision budget. The resulting neighborhood is 
+
+N (S) = {(S \ { g−}) ∪ { g+} | g− ∈ S, g + ∈ G \ S}. (4) 
+
+Each round considers k(G − k) candidates. Nonaddi-tive interactions prevent separate promotion and demo-tion estimates from reliably predicting a swap’s joint ef-fect. KVSteer therefore measures the functional response of the complete swap relative to the current center. For 
+
+S′ ∈ N (S) and calibration input u, this response is 
+
+ru(S′ | S) = ℓS′,u − ℓS,u . With the center’s losses cached, each new observation immediately provides feedback for subsequent scheduling. 
+
+Feedback-driven candidate scheduling. Input schedul-ing accelerates pruning by raising candidate lower bounds. Candidate scheduling can further accelerate pruning by find-ing better configurations early and lowering Jbest ,S . Since candidates differ in evaluation progress and task coverage, their partial observations are difficult to compare directly. KVSteer uses the current center’s losses as a baseline and estimates task-specific loss shifts from observed swap re-sponses. Let Od(S′) be the set of inputs in task d already evaluated for S′. The task-d loss shift estimate is ˆ︁ 
+
+δd(S′ | S) = ∑︁ u∈Od(S′) ru(S′ | S)
+
+|Od(S′)| + ρ . (5) The shrinkage parameter ρ > 0 limits overcorrection when few observations are available. For each unevaluated input 
+
+u in task d, KVSteer adds the estimated shift to the center’s measured loss and clips the result at zero to obtain the surrogate loss ˜︁ ℓS′,u = max(0 , ℓ S,u +ˆ︁ δd(S′ | S)) . KVSteer combines the measured and surrogate losses into a complete loss vector and applies JS to predict the candidate’s score. A candidate with no observations receives the initial prediction 
+
+JS (S) = F (S).The same surrogate losses guide candidate and input scheduling. After probing across tasks, KVSteer selects the active candidate with the lowest predicted score and its next input via Equation (3). Each measured loss updates the predicted score and lower bound. Whenever a fully evaluated candidate improves Jbest ,S , KVSteer rechecks all remaining candidates for pruning. 6KVSteer: Configuration-Aware KV Cache Allocation 
+
+Certified configuration updates. After certifying the com-parisons in the current neighborhood, KVSteer moves to the lowest-scoring candidate if its score under the current center is below F (S), then rebuilds the neighborhood. When a can-didate reappears, KVSteer reuses its measured losses and updates its functional responses, predicted score, and lower bound relative to the new center without additional inference. KVSteer stops when complete scores and certified lower bounds rule out every improvement in the current neigh-borhood. Every accepted swap satisfies JC (S) < F (C).Since the SE penalty is nonnegative, each update strictly decreases F (S). The feasible set is finite. Under exact comparisons, the search thus terminates at S⋆ satisfying 
+
+JS⋆ (S⋆) ≤ JS⋆ (S′), ∀S′ ∈ N (S⋆) (Appendix E.3). 
+
+## 5. Experiments 
+
+We evaluate functional fidelity, precision allocation, and search efficiency. 
+
+Research Questions 
+
+RQ1 (Functional performance): How well does KVSteer preserve functional fidelity and downstream performance under a fixed KV-cache budget? 
+
+RQ2 (Function-driven configuration selection): Does end-to-end evaluation improve precision allocation? Does optimizing complete configurations yield further gains? 
+
+RQ3 (Certified search efficiency): Can KVSteer reduce search cost while preserving the correctness of evaluations and configuration comparisons? 
+
+5.1. Experimental Setup Datasets. We use GSM8K (Cobbe et al., 2021) for math reasoning, GPQA-Main (GPQA-M) (Rein et al., 2024) for scientific reasoning, CRUXEval-O (CRUX-O) (Gu et al., 2024) for code reasoning, and RULER (Hsieh et al., 2024) for long-context retrieval and comprehension. 
+
+Models and Quantization Settings. Following Section 3, we evaluate Qwen3-30B-A3B-Instruct-2507-FP8 using 12 layer groups and Q4/Q8 KV-cache quantization. Assigning Q8 to 3, 6, or 9 groups yields nominal average bit widths of 5, 6, and 7 bits, respectively. We test five more sparse MoE models near 6 bits (Appendix G.1). 
+
+Baselines. Uniform Q4 and Uniform Q8 serve as fixed-precision references. Our controls are random allocation (RA) and allocation by local sensitivity (LS).                                                                                   
+
+> Table 2. Downstream task scores (%) on Qwen3-30B-A3B in the shared Q4/Q8 configuration space.
+> Bits Method GSM8K GPQA-MCRUX-ORULER Avg.
+> 5KVTuner 75.00 42.00 55.00 92.85 66.21 KVmix 63.00 33.00 30.00 66.55 48.14 PM-KVQ 75.00 48.00 53.00 85.85 65.46 AutoQuant KV 77.00 43.00 58.00 84.73 65.68
+> KVSteer 79.00 47.00 57.00 88.45 67.86
+> 6KVTuner 78.00 50.00 55.00 80.90 65.97 KVmix 78.00 37.00 39.00 79.70 58.42 PM-KVQ 77.00 46.00 56.00 91.99 67.75 AutoQuant KV 78.00 44.00 60.00 89.65 67.91
+> KVSteer 78.00 45.00 60.00 89.95 68.24
+> 7KVTuner 84.00 47.00 57.00 89.97 69.49 KVmix 83.00 46.00 59.00 93.91 70.48 PM-KVQ 83.00 47.00 59.00 92.78 70.44 AutoQuant KV 77.00 45.00 62.00 92.53 69.13
+> KVSteer 82.00 48.00 63.00 91.99 71.25
+
+KVTuner (Li et al., 2025), KVmix (Li et al., 2026), PM-KVQ (Liu et al., 2026), and NVIDIA Auto-Quant KV (NVIDIA Model Optimizer Team, 2026) repre-sent mixed-precision methods from academia and industry. 
+
+5.2. End-to-End Functional Performance (RQ1) Functional Fidelity. KVSteer’s fidelity advantage is clear-est at the tightest precision budget (Figures 5 and 6). At 5 bits, it reduces macro-average natural KL by 7.2% over the strongest baseline. 
+
+Downstream Task Performance. KVSteer achieves the highest macro-average task score at all three budgets, ex-ceeding the strongest baseline by 1.65, 0.33, and 0.77 per-centage points, respectively (Table 2). These gains support using output fidelity to preserve task performance. 
+
+Cross-Model Performance. LS yields higher natural KL than RA on three of five additional models, showing that LS varies in effectiveness across models (Figure 7). By evaluating complete configurations, KVSteer lowers natural KL versus both baselines on all five models, by 37.12% on average versus each model’s stronger baseline. It also exceeds LS on all five in task score, by 7.26 percentage points on average (Figure 8, Appendix G.1). 
+
+Across Precision Pairs. Functional feedback guides each choice. KVSteer lowers macro-average natural KL versus RA at Q2/Q4, Q2/Q8, and Q4/Q16. Gains peak at Q2/Q8: 75.4% lower KL and a 16.13-point gain in macro-average task score versus LS (Appendix G.2). 7KVSteer: Configuration-Aware KV Cache Allocation GLM Gemma DeepSeek GPT-OSS OLMoE 00.5 1.0 1.5 2.0     
+
+> Normalized Natural KL (  ↓ )
+> RA LS KVSteer −26.9% −17.7% −83.0% −33.4% −24.5%
+
+Figure 7. Natural KL normalized to the better of RA and LS. GLM Gemma DeepSeek GPT-OSS OLMoE 020 40 60 80    
+
+> Average Task Score (%)  LS KVSteer +1.16 +0.58 +18.46 +9.85 +6.23
+
+Figure 8. Cross-model task scores and gains over LS (pp). GSM8K GPQA-M CRUX-O RULER Avg. 00.04 0.08 0.12 0.16 0.20   
+
+> Natural KL (  ↓ )
+> LS SF KVSteer
+> −6.7% −5.8%
+
+Figure 9. Natural KL on Qwen3-30B-A3B at 6 bits. 
+
+Table 3. Overall search efficiency. 
+
+Method Full Inputs Time (h) Speedup 
+
+Full Evaluation 109 3488 4.93 1.00 ×
+
++ Prefix Reuse 109 3488 3.91 1.26 ×
+
++ Certified Elimination 4 2153 1.89 2.60 ×
+
++ Adaptive Scheduling 4 1855 1.81 2.72 ×
+
+KVSteer 4 1489 1.49 3.31 ×
+
+5.3. Effectiveness of Configuration-Level Functional Optimization (RQ2) 
+
+To examine functional evaluation and group interactions, we introduce Static Functional (SF). SF allocates precision by individual promotion gains, leaving interactions among jointly promoted groups out of the ranking. 
+
+Effect of Functional Evaluation. Replacing the LS crite-rion with end-to-end gains reduces macro-average natural KL by 6.66% (Figure 9). SF raises KL on GSM8K and GPQA-M, illustrating how better valuation can improve average fidelity while static rankings still misestimate the gains of joint configurations. 
+
+Effect of Configuration-Level Optimization. Joint search with Paired-SE reduces macro-average natural KL by a fur-ther 5.82% versus SF. KVSteer reverses SF’s degradation on GSM8K, lowering KL by 19.71% versus SF. It achieves the lowest KL on three of four tasks and lowers macro-average natural KL by 12.10% versus LS. Functional evaluation thus guides both group valuation and complete configuration op-timization (Appendix G.3). 
+
+Cross-Task Generalization. Across four leave-one-task-out folds on a fixed configuration pool, functional valuation raises mean rank correlation with held-out KL from 0.810 to 0.887 and reduces mean held-out natural KL by 3.99% versus LS (Appendix G.3). 
+
+5.4. Certified Search Efficiency (RQ3) Overall Search Efficiency. At the same evaluation count, prefix reuse reduces forward time by 20.66% (Table 3). Cer-tified pruning saves the most computation, cutting full con-G1 G3 G5 G7 G9 G11 First Differing Layer Group 0123456
+
+> Forward Time (s)
+> Full Evaluation Prefix Reuse
+> 80.26% Reduction
+
+Figure 10. Forward time by first differing group. 0 8 16 24 32 
+
+> Observed Inputs
+> 020 40 60 80 100
+> Resolved Candidates (%)
+> Full Certified + Adaptive
+
+Figure 11. Resolution of matched eliminations. 
+
+figuration evaluations from 109 to 4. Adaptive scheduling and cross-round loss reuse further cut measured observa-tions. KVSteer uses 42.69% of the input evaluations for the same search path and final configuration, speeding up forward computation by 3.31 ×.
+
+Effectiveness of Certified Evaluation. Across 105 prun-ing decisions, fixed-order certification requires 19.29 of 32 inputs on average to rule out a candidate (Figure 11). Scheduling by observed feedback reduces that count to 16.45 (14.7%). Both strategies prune correctly. 
+
+Efficiency and Exactness of Prefix Reuse. Savings grow with the shared prefix. At the first precision difference in G11, skipping 40 layers saves 80.26% of forward time (Fig-ure 10). Replay matches full execution in logits, functional losses, and verified expert selections (Appendix G.4). Prefix reuse stays exact when suffix routing changes. 
+
+## 6. Conclusion 
+
+In sparse MoE models, local KV recovery can diverge from end-to-end functional gains, and each layer group’s gain depends on the precision configuration. These findings motivate a shift from valuing layer groups independently by sensitivity to optimizing complete precision configura-tions. KVSteer uses feedback under natural execution to guide cross-layer allocation. Shared-prefix reuse and certi-fied comparison deliver a 3.31 × forward-pass speedup with the same search path and final configuration. Across six sparse MoE models, configuration-level optimization helps preserve model function under tight KV-cache budgets. 8KVSteer: Configuration-Aware KV Cache Allocation 
+
+## AI Disclosure Statement 
+
+Generative AI tools were used to assist with methodological discussions, mathematical derivations, experimental imple-mentation and analysis, and manuscript preparation. All reported experimental results were verified against actual execution records, and all mathematical arguments were reviewed by the authors. The authors take full responsibility for the content of this work. 
+
+## Impact Statement 
+
+This work aims to improve the resource efficiency of sparse MoE inference through configuration-level KV-cache pre-cision allocation. Preserving model functionality under limited memory budgets may facilitate the deployment of large language models on resource-constrained hardware. 
+
+## References 
+
+Chen, Z., Hu, X., Yang, D., Xu, Z., Chen, X., Yuan, Z., Zhou, S., and Yu, J. MoEQuant: Enhancing quantiza-tion for mixture-of-experts large language models via expert-balanced sampling and affinity guidance. In Pro-ceedings of the 42nd International Conference on Ma-chine Learning , volume 267 of Proceedings of Machine Learning Research , pp. 8245–8260. PMLR, 2025. URL 
+
+https://proceedings.mlr.press/v267/c hen25aa.html .Cobbe, K., Kosaraju, V., Bavarian, M., Chen, M., Jun, H., Kaiser, L., Plappert, M., Tworek, J., Hilton, J., Nakano, R., Hesse, C., and Schulman, J. Training verifiers to solve math word problems. arXiv preprint arXiv:2110.14168, 2021. URL https://arxiv.org/abs/2110.1 4168 .Dai, D., Deng, C., Zhao, C., Xu, R. X., Gao, H., Chen, D., Li, J., Zeng, W., Yu, X., Wu, Y., Xie, Z., Li, Y. K., Huang, P., Luo, F., Ruan, C., Sui, Z., and Liang, W. DeepSeekMoE: Towards ultimate expert specialization in mixture-of-experts language models. In Proceedings of the 62nd Annual Meeting of the Association for Compu-tational Linguistics (Volume 1: Long Papers) , pp. 1280– 1297. Association for Computational Linguistics, 2024. doi: 10.18653/v1/2024.acl-long.70. URL https: //aclanthology.org/2024.acl-long.70/ .DeepSeek-AI. DeepSeek-V2: A strong, economical, and ef-ficient mixture-of-experts language model. arXiv preprint arXiv:2405.04434, 2024. URL https://arxiv.or g/abs/2405.04434 .Deng, J., Wang, S., Wang, D., Liu, Z., Chen, T., Yang, H., and Hu, J. GEMQ: Global expert-level mixed-precision quantization for MoE LLMs. In Proceedings of the 43rd International Conference on Machine Learning , volume 306 of Proceedings of Machine Learning Research , pp. 24313–24333. PMLR, 2026. URL https://procee dings.mlr.press/v306/deng26t.html .Duanmu, H., Yuan, Z., Li, X., Duan, J., Zhang, X., and Lin, D. SKVQ: Sliding-window key and value cache quantization for large language models. In First Con-ference on Language Modeling , 2024. URL https: //openreview.net/forum?id=nI6JyFSnyV .Duanmu, H., Li, X., Yuan, Z., Zheng, S., Duan, J., Zhang, X., and Lin, D. MxMoE: Mixed-precision quantization for MoE with accuracy and performance co-design. In 
+
+Proceedings of the 42nd International Conference on Ma-chine Learning , volume 267 of Proceedings of Machine Learning Research , pp. 14793–14806. PMLR, 2025. URL 
+
+https://proceedings.mlr.press/v267/d uanmu25a.html .Fedus, W., Zoph, B., and Shazeer, N. Switch transformers: Scaling to trillion parameter models with simple and effi-cient sparsity. Journal of Machine Learning Research , 23 (120):1–39, 2022. URL https://www.jmlr.org /papers/v23/21-0998.html .Google DeepMind. Gemma 4 model card. Hugging Face, gemma-4-26B-A4B-it, 2026. URL https://huggin gface.co/google/gemma-4-26B-A4B-it .Gu, A., Roziere, B., Leather, H. J., Solar-Lezama, A., Syn-naeve, G., and Wang, S. CRUXEval: A benchmark for code reasoning, understanding and execution. In Proceed-ings of the 41st International Conference on Machine Learning , volume 235 of Proceedings of Machine Learn-ing Research , pp. 16568–16621. PMLR, 2024. URL 
+
+https://proceedings.mlr.press/v235/g u24c.html .He, Y., Zhang, L., Wu, W., Liu, J., Zhou, H., and Zhuang, B. ZipCache: Accurate and efficient KV cache quantization with salient token identification. In Advances in Neural Information Processing Systems , volume 37, 2024. URL 
+
+https://proceedings.nips.cc/paper_fi les/paper/2024/hash/7e57131fdeb81576 4434b65162c88895-Abstract-Conference. html .Hooper, C., Kim, S., Mohammadzadeh, H., Mahoney, M. W., Shao, Y. S., Keutzer, K., and Gholami, A. KVQuant: Towards 10 million context length LLM infer-ence with KV cache quantization. In Advances in Neural Information Processing Systems , volume 37, 2024. URL 
+
+https://proceedings.neurips.cc/paper _files/paper/2024/hash/028fcbcf85435 d39a40c4d61b42c99a4-Abstract-Confere nce.html .9KVSteer: Configuration-Aware KV Cache Allocation 
+
+Hsieh, C.-P., Sun, S., Kriman, S., Acharya, S., Rekesh, D., Jia, F., Zhang, Y., and Ginsburg, B. RULER: What’s the real context size of your long-context language models? In First Conference on Language Modeling , 2024. URL 
+
+https://openreview.net/forum?id=kIoB bc76Sy .Huang, W., Liao, Y., Liu, J., He, R., Tan, H., Zhang, S., Li, H., Liu, S., and Qi, X. Mixture compressor for mixture-of-experts LLMs gains more. In The Thirteenth Inter-national Conference on Learning Representations , 2025. URL https://proceedings.iclr.cc/pape r_files/paper/2025/hash/abc1943857a4 2935ceacff03c524bb44-Abstract-Confere nce.html .Jiang, A. Q., Sablayrolles, A., Roux, A., Mensch, A., Savary, B., Bamford, C., Chaplot, D. S., de las Casas, D., Bou Hanna, E., Bressand, F., Lengyel, G., Bour, G., Lample, G., Renard Lavaud, L., Saulnier, L., Lachaux, M.-A., Stock, P., Subramanian, S., Yang, S., Antoniak, S., Le Scao, T., Gervet, T., Lavril, T., Wang, T., Lacroix, T., and El Sayed, W. Mixtral of experts. arXiv preprint arXiv:2401.04088, 2024. URL https://arxiv.or g/abs/2401.04088 .Kim, M. and Baek, S. MoEZip: Routing-aware KV cache compression for sparse mixture-of-experts LLMs. arXiv preprint arXiv:2610.30206, 2026. URL https://ar xiv.org/abs/2610.30206 .Li, F., Liu, S., Wu, W., Nie, S., and Wang, J. KVmix: Gradient-based layer importance-aware mixed-precision quantization for KV cache. Proceedings of the AAAI Con-ference on Artificial Intelligence , 40(37):31563–31572, 2026. doi: 10.1609/aaai.v40i37.40422. URL 
+
+https://ojs.aaai.org/index.php/AAAI/ article/view/40422 .Li, X., Xing, Z., Li, Y., Qu, L., Zhen, H.-L., Yao, Y., Liu, W., Pan, S. J., and Yuan, M. KVTuner: Sensitivity-aware layer-wise mixed-precision KV cache quantization for efficient and nearly lossless LLM inference. In Proceed-ings of the 42nd International Conference on Machine Learning , volume 267 of Proceedings of Machine Learn-ing Research , pp. 36451–36485. PMLR, 2025. URL 
+
+https://proceedings.mlr.press/v267/l i25dd.html .Liao, C. and Wen, Z. Channel-aware mixed-precision quan-tization for efficient long-context inference. In The Four-teenth International Conference on Learning Represen-tations , 2026. URL https://proceedings.iclr .cc/paper_files/paper/2026/hash/55f5 aa8d997a8071d0651e0009ec49a2-Abstrac t-Conference.html .Liu, T., Li, S., Yang, J., Zhao, T., Zhou, F., Song, X., Dai, G., Yan, S., Yang, H., and Wang, Y. PM-KVQ: Progressive mixed-precision KV cache quantization for long-CoT LLMs. In The Fourteenth International Conference on Learning Representations , 2026. URL https://open review.net/forum?id=Vem6FQvRvq .Liu, Z., Yuan, J., Jin, H., Zhong, S., Xu, Z., Braverman, V., Chen, B., and Hu, X. KIVI: A tuning-free asymmetric 2bit quantization for KV cache. In Proceedings of the 41st International Conference on Machine Learning , volume 235 of Proceedings of Machine Learning Research , pp. 32332–32344. PMLR, 2024. URL https://procee dings.mlr.press/v235/liu24bz.html .Muennighoff, N., Soldaini, L., Groeneveld, D., Lo, K., Mor-rison, J., Min, S., Shi, W., Walsh, P., Tafjord, O., Lam-bert, N., Gu, Y., Arora, S., Bhagia, A., Schwenk, D., Wadden, D., Wettig, A., Hui, B., Dettmers, T., Kiela, D., Farhadi, A., Smith, N. A., Koh, P. W., Singh, A., and Hajishirzi, H. OLMoE: Open mixture-of-experts language models. In The Thirteenth International Confer-ence on Learning Representations , 2025. URL https: //proceedings.iclr.cc/paper_files/pa per/2025/hash/9b224ace8963c9385ad5e2 b5c9039b97-Abstract-Conference.html .NVIDIA Model Optimizer Team. AutoQuant KV: Auto-matic mixed-precision KV cache quantization. NVIDIA Model Optimizer documentation, October 2026. URL 
+
+https://nvidia.github.io/Model-Optim izer/announcements/20261008-autoquant -kv.html .OpenAI. gpt-oss-20b. Hugging Face model card, 2025. URL https://huggingface.co/openai/gp t-oss-20b .Park, H., Lee, G., Piao, T., and Kim, T.-H. Value-and-structure alignment for routing-consistent quanti-zation of mixture-of-experts models. arXiv preprint arXiv:2606.05688, 2026. URL https://arxiv.or g/abs/2606.05688 .Qwen Team. Qwen3 technical report. arXiv preprint arXiv:2505.09388, 2025. URL https://arxiv.or g/abs/2505.09388 .Rein, D., Hou, B. L., Stickland, A. C., Petty, J., Pang, R. Y., Dirani, J., Michael, J., and Bowman, S. R. GPQA: A graduate-level Google-proof Q&A benchmark. In First Conference on Language Modeling , 2024. URL https: //openreview.net/forum?id=Ti67584b98 .Shutova, A., Malinovskii, V., Egiazarian, V., Kuznedelev, D., Mazur, D., Surkov, N., Ermakov, I., and Alistarh, D. Cache me if you must: Adaptive key-value quantization 10 KVSteer: Configuration-Aware KV Cache Allocation 
+
+for large language models. In Proceedings of the 42nd International Conference on Machine Learning , volume 267 of Proceedings of Machine Learning Research , pp. 55451–55473. PMLR, 2025. URL https://procee dings.mlr.press/v267/shutova25a.html .Su, Z., Wei, H., Chen, Z., Shen, W., Li, L., Yu, H., and Yuan, K. RotateKV: Accurate and robust 2-bit KV cache quan-tization for LLMs via outlier-aware adaptive rotations. In Proceedings of the Thirty-Fourth International Joint Conference on Artificial Intelligence , pp. 6200–6208, 2025. doi: 10.24963/ijcai.2025/690. URL https: //ijcai.org/proceedings/2025/690 .Yang, J. Y., Kim, B., Bae, J., Kwon, B., Park, G., Yang, E., Kwon, S. J., and Lee, D. No token left behind: Reli-able KV cache compression via importance-aware mixed precision quantization. arXiv preprint arXiv:2402.18096, 2024. URL https://arxiv.org/abs/2402.1 8096 .Yang, T., Chen, C., Ding, T., and Sun, R. What to measure when allocating precision in MoE models. arXiv preprint arXiv:2612.20436, 2026. URL https://arxiv.or g/abs/2612.20436 .Z.ai. GLM-4.7-Flash. Hugging Face model card, 2026. URL https://huggingface.co/zai-org/G LM-4.7-Flash .Zhang, T., Zeng, Z., Peng, H., Zhuang, H., and Chen, C. MixKVQ: Query-aware mixed-precision KV cache quan-tization for long-context reasoning. In Proceedings of the 64th Annual Meeting of the Association for Compu-tational Linguistics (Volume 1: Long Papers) , pp. 7189– 7204. Association for Computational Linguistics, 2026. doi: 10.18653/v1/2026.acl-long.326. URL https: //aclanthology.org/2026.acl-long.326/ .Zuo, F., Zhou, Z., Cong, H., Xi, X., and Leung, H. F. RateQuant: Optimal mixed-precision KV cache quan-tization via rate-distortion theory. arXiv preprint arXiv:2605.06675, 2026. URL https://arxiv.or g/abs/2605.06675 .11 KVSteer: Configuration-Aware KV Cache Allocation 
+
+Appendix Contents Page 
+
+A. Local and Functional Rankings . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 12 B. Routing Amplification and Erosion . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 14 C. Configuration-Dependent Functional Gains . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 15 D. Mathematical Analysis of Functional Responses . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 16 E. Theoretical Guarantees . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 19 F. Algorithmic Details . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 21 G. Supplementary Experimental Results . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 22 
+
+## A. Local and Functional Rankings 
+
+We report the complete rankings of the 12 KV layer groups of Qwen3-30B-A3B-Instruct-2507-FP8 on all four datasets. Prefill and Decode rank groups by the mean reduction in KV reconstruction mean squared error (MSE), while Functional ranks them by the mean functional gain, measured as the reduction in output KL divergence under natural execution. Rank 1 denotes the highest upgrade priority.  
+
+> Table 4. Complete layer-group rankings under the three criteria.
+
+GSM8K Rank Prefill Decode Functional 
+
+1 G1 G1 G1 
+
+2 G3 G3 G6 
+
+3 G2 G6 G4 
+
+4 G6 G2 G9 5 G9 G9 G8 6 G4 G4 G12 7 G5 G5 G5 8 G8 G8 G10 9 G10 G10 G3 10 G7 G7 G7 11 G11 G11 G2 12 G12 G12 G11 
+
+GPQA-M Rank Prefill Decode Functional 
+
+1 G1 G1 G1 
+
+2 G3 G3 G3 
+
+3 G2 G2 G4 
+
+4 G6 G6 G2 5 G9 G9 G5 6 G4 G4 G9 7 G5 G5 G12 8 G8 G8 G6 9 G10 G10 G7 10 G7 G7 G8 11 G11 G11 G10 12 G12 G12 G11 
+
+CRUX-O Rank Prefill Decode Functional 
+
+1 G1 G1 G1 
+
+2 G3 G3 G4 
+
+3 G2 G2 G10 
+
+4 G6 G6 G12 5 G9 G9 G9 6 G4 G4 G3 7 G5 G5 G7 8 G8 G8 G11 9 G10 G10 G8 10 G7 G7 G6 11 G11 G11 G5 12 G12 G12 G2 
+
+RULER Rank Prefill Decode Functional 
+
+1 G1 G1 G1 
+
+2 G3 G3 G3 
+
+3 G2 G2 G6 
+
+4 G6 G9 G5 5 G9 G6 G2 6 G4 G4 G8 7 G5 G5 G9 8 G8 G8 G7 9 G10 G10 G4 10 G7 G7 G10 11 G11 G11 G11 12 G12 G12 G12 G1 is consistently ranked first across all datasets, while the remaining groups exhibit varying degrees of disagreement between local and functional rankings. 12 KVSteer: Configuration-Aware KV Cache Allocation 
+
+A.1. Agreement Between Rankings 
+
+We further quantify ranking agreement using Spearman’s ρ over all 12 groups and Top-k overlap among the highest-priority groups. Top-k overlap reports the number of shared groups among the top-k positions, shown as shared groups/ k. 
+
+> Table 5. Pairwise agreement between ranking criteria.
+
+Dataset Views Spearman ρ Top-3 overlap Top-4 overlap GSM8K Prefill / Decode 0.993 2/3 4/4 Prefill / Functional 0.392 1/3 2/4 Decode / Functional 0.455 2/3 2/4 
+
+GPQA-M Prefill / Decode 1.000 3/3 4/4 Prefill / Functional 0.769 2/3 3/4 Decode / Functional 0.769 2/3 3/4 
+
+CRUX-O Prefill / Decode 1.000 3/3 4/4 Prefill / Functional 0.007 1/3 1/4 Decode / Functional 0.007 1/3 1/4 
+
+RULER Prefill / Decode 0.993 3/3 3/4 Prefill / Functional 0.874 2/3 3/4 Decode / Functional 0.846 2/3 2/4 The two local rankings remain highly consistent across datasets. Their agreement with the functional ranking is more task-dependent, with the largest discrepancies observed on GSM8K and CRUX-O. 
+
+A.2. Local and Functional Rankings across Models 
+
+We repeat the comparison in Section 3.1 on GLM-4.7-Flash, Gemma 4 26B-A4B-it, and GPT-OSS-20B using the same 32 GSM8K inputs. Each model uses its own fixed all-Q4 token trajectories and layer groups, as defined in Appendix B.2. Prefill and Decode rank groups by the mean reduction in KV reconstruction MSE; Functional ranks them by the mean functional gain, measured as the output KL reduction relative to the unquantized-KV reference under natural execution. Local MSE reductions are averaged equally over keys, values, and layers within each group, then over inputs. All comparisons are within each model.  
+
+> Table 6. Top-3 layer groups on GSM8K across additional models.
+
+Model Criterion Top-3 groups GLM-4.7-Flash Prefill G6 → G7 → G8
+
+Decode G7 → G9 → G8
+
+Functional G2 → G1 → G5
+
+Gemma 4 26B-A4B-it Prefill G14 → G13 → G10 
+
+Decode G9 → G15 → G13 
+
+Functional G10 → G8 → G9
+
+GPT-OSS-20B Prefill G2 → G22 → G1
+
+Decode G22 → G2 → G20 
+
+Functional G2 → G12 → G4
+
+The highest-priority groups differ across criteria in all three models. For example, Gemma’s G14 and G13 rank first and second under Prefill but last two under Functional; GPT-OSS’s G22 ranks first under Decode but nineteenth under Functional. 13 KVSteer: Configuration-Aware KV Cache Allocation Table 7. Ranking agreement on GSM8K across additional models. 
+
+Model Views Spearman ρ Top-3 overlap Top-4 overlap GLM-4.7-Flash Prefill / Decode 0.900 2/3 4/4 Prefill / Functional -0.409 0/3 1/4 Decode / Functional -0.409 0/3 1/4 
+
+Gemma 4 26B-A4B-it Prefill / Decode 0.886 1/3 3/4 Prefill / Functional -0.007 1/3 2/4 Decode / Functional 0.157 1/3 1/4 
+
+GPT-OSS-20B Prefill / Decode 0.971 2/3 3/4 Prefill / Functional 0.292 1/3 1/4 Decode / Functional 0.322 1/3 2/4 Spearman’s ρ uses all groups in each model (11 for GLM, 15 for Gemma, and 24 for GPT-OSS); Top-k overlap is shown as shared groups/ k. The two local rankings are highly correlated, whereas their agreement with the functional ranking is substantially lower in every model. Thus, the discrepancy between local and functional upgrade priorities also occurs beyond Qwen. 
+
+## B. Routing Amplification and Erosion 
+
+B.1. Across Datasets 
+
+We extend the analysis in Figure 2 to GPQA-M, CRUX-O, and RULER under the same protocol. As shown in Figure 12, the routing effect varies across tasks. GPQA-M and CRUX-O exhibit both amplification and erosion across layer groups, whereas all 12 groups on RULER have positive mean routing effects. These results show that routing amplification and erosion are not specific to GSM8K, and their direction and magnitude vary across tasks. G1 G2 G3 G4 G5 G6 G7 G8 G9 G10 G11 G12   
+
+> KV layer group
+> 0.0 0.4 0.8 1.2
+> KL reduction
+> Enhancement Erosion Route-locked gain D
+> Natural-routing gain N
+
+(a) GPQA-M G1 G2 G3 G4 G5 G6 G7 G8 G9 G10 G11 G12    
+
+> KV layer group
+> −0.1 0.0 0.1 0.2
+> KL reduction
+> Enhancement Erosion Route-locked gain D
+> Natural-routing gain N
+
+(b) CRUX-O G1 G2 G3 G4 G5 G6 G7 G8 G9 G10 G11 G12    
+
+> KV layer group
+> 0.0 0.2 0.4 0.6
+> KL reduction
+> Enhancement Erosion Route-locked gain D
+> Natural-routing gain N
+
+(c) RULER 
+
+Figure 12. Routing amplification and erosion on additional datasets. Results are averaged over 32 inputs per dataset; vertical scales differ across panels. 
+
+B.1.1. M EASUREMENT DETAILS 
+
+The reference uses the same FP8 weight checkpoint with unquantized KV caches. KL is computed in the direction 
+
+KL(reference ∥candidate) , averaged over prediction positions and then over inputs. Natural and Route-lock executions use the same fixed all-Q4 token trajectory and the same KV precision configuration. Natural allows expert selections to follow the current hidden states, whereas Route-lock reuses the expert selections of the all-Q4 baseline during decode and retains natural routing during prefill. Under this Route-lock intervention, the projection of router logits also changes mixture weights. Accordingly, M = N − D measures the functional gain difference between Natural and Route-lock and should not be interpreted as an isolated causal effect of expert identity. The 1,024-token prompt limit truncates one GPQA-M input, including its final text and assistant generation marker. Excluding this input changes each group mean M by less than 0.0022 and preserves all signs. 14 KVSteer: Configuration-Aware KV Cache Allocation 
+
+B.2. Across Models 
+
+We further examine whether routing amplification and erosion are specific to the Qwen model used in the main experiments. We evaluate GLM-4.7-Flash, Gemma 4 26B-A4B-it, and GPT-OSS-20B on the same 32 GSM8K inputs, using model-specific all-Q4 trajectories of up to 24 tokens and unquantized KV outputs as references. For each model, we upgrade one KV layer group from Q4 to Q8 and compare its functional gain under Route-lock and Natural. Because the models differ in architecture, group size, and KV cost, we compare D and N only within each model. For GLM, we hold layers 12, 24, and 36 at Q4 and partition the remaining layers in depth order into 11 four-layer groups (one-based indexing). Gemma uses 15 adjacent two-layer groups, and GPT-OSS uses 24 single-layer groups. G1 G2 G3 G4 G5 G6 G7 G8 G9 G10 G11   
+
+> KV layer group
+> 0.000 0.015 0.030 0.045
+> KL reduction
+> Enhancement Erosion Route-locked gain D
+> Natural-routing gain N
+
+(a) GLM-4.7-Flash G1 G3 G5 G7 G9 G11 G13 G15    
+
+> KV layer group
+> 0.00 0.02 0.04 0.06
+> KL reduction
+> Enhancement Erosion Route-locked gain D
+> Natural-routing gain N
+
+(b) Gemma 4 26B-A4B-it G1 G3 G5 G7 G9 G11 G13 G15 G17 G19 G21 G23    
+
+> KV layer group
+> −0.3 0.0 0.3 0.6 0.9
+> KL reduction
+> Enhancement Erosion Route-locked gain D
+> Natural-routing gain N
+
+(c) GPT-OSS-20B 
+
+Figure 13. Routing amplification and erosion across additional MoE models on GSM8K. Results are averaged over 32 inputs per model; vertical scales differ across panels. 
+
+All three models exhibit both positive and negative mean routing effects across layer groups, showing that the observed amplification and erosion are not unique to the Qwen model used in the main analysis. 
+
+## C. Configuration-Dependent Functional Gains 
+
+C.1. Two Background Configurations across Datasets 
+
+We apply the protocol in Section 3.2 to GPQA-M, CRUX-O, and RULER, using 32 inputs per dataset and the same backgrounds CA = {G1, G 4, G 6} and CB = {G1, G 2, G 3}.G5 G7 G8 G9 G10 G11 G12   
+
+> KV layer group
+> -6 -3 0369Marginal KL reduction ( 10 −2 )
+> CA= {G1, G4, G6}
+> CB= {G1, G2, G3}
+
+(a) GPQA-M G5 G7 G8 G9 G10 G11 G12    
+
+> KV layer group
+> -6 -3 0369Marginal KL reduction ( 10 −2 )
+> CA= {G1, G4, G6}
+> CB= {G1, G2, G3}
+
+(b) CRUX-O G5 G7 G8 G9 G10 G11 G12    
+
+> KV layer group
+> -6 -3 0369Marginal KL reduction ( 10 −2 )
+> CA= {G1, G4, G6}
+> CB= {G1, G2, G3}
+
+(c) RULER 
+
+Figure 14. Mean marginal KL reductions under two equal-budget backgrounds. Orange solid bars represent CA and blue hatched bars represent CB . All panels use the same vertical scale. 
+
+Mean functional gains differ between backgrounds, with sign changes observed on CRUX-O and RULER. GPQA-M retains positive mean functional gains for all seven candidate groups. These plots show sample means rather than tests of statistical significance. 
+
+C.2. Across Models 
+
+We repeat the comparison in Section 3.2 on GLM-4.7-Flash, Gemma 4 26B-A4B-it, and GPT-OSS-20B using the same 32 GSM8K inputs and each model’s fixed all-Q4 token trajectories. For each model, we fix CA = {G1, G 4, G 6} and 
+
+CB = {G1, G 2, G 3} before measuring configuration-dependent functional gains, and upgrade every group that remains at Q4 in both backgrounds. Group definitions follow Appendix B.2. The two backgrounds have equal KV precision budgets within each model; for Gemma, both contain two sliding-attention pairs and one mixed-attention pair. 15 KVSteer: Configuration-Aware KV Cache Allocation G5 G7 G8 G9 G10 G11   
+
+> KV layer group
+> 0.0000 0.0025 0.0050 0.0075 0.0100 0.0125
+> Marginal KL reduction  CA= {G1, G4, G6}
+> CB= {G1, G2, G3}
+
+(a) GLM-4.7-Flash G5 G7 G8 G9 G10 G11 G12 G13 G14 G15    
+
+> KV layer group
+> 0.00 0.02 0.04 0.06
+> Marginal KL reduction  CA= {G1, G4, G6}
+> CB= {G1, G2, G3}
+
+(b) Gemma 4 26B-A4B-it G5 G8 G10 G12 G14 G16 G18 G20 G22 G24    
+
+> KV layer group
+> −0.2 0.0 0.2 0.4 0.6 0.8
+> Marginal KL reduction  CA= {G1, G4, G6}
+> CB= {G1, G2, G3}
+
+(c) GPT-OSS-20B 
+
+Figure 15. Configuration-dependent functional gains across additional MoE models on GSM8K (32 inputs per model). Orange solid bars show CA and blue hatched bars show CB ; vertical scales differ across panels. 
+
+Mean functional gains vary between backgrounds in all three models. The corresponding ranking correlations are ρ = 0 .486 ,
+
+0.806 , and 0.779 for GLM, Gemma, and GPT-OSS, respectively. GLM retains positive mean functional gains for all six candidates, while Gemma and GPT-OSS exhibit mean sign changes for one and four groups, respectively. 
+
+C.3. Conditional Functional Gains 
+
+This complements the two three-group Q8 backgrounds in Section 3.2 with single-group Q8 backgrounds. We upgrade target group i to Q8 with group j already at Q8 and all other groups at Q4. Comparisons use natural execution and identical inputs and fixed all-Q4 token trajectories. Each conditional functional gain averages 32 inputs. The 66 unordered pairs yield 132 directed gains, with 11 backgrounds per target. A sign change denotes opposite signs of mean functional gains across backgrounds, not statistical significance. 
+
+Table 8. Groups whose mean functional gain changes sign across the 11 contexts. Each dataset shown uses all 66 pairs and 32 inputs. 
+
+Dataset Groups with functional gains of opposite signs across contexts GSM8K G2, G3, G5, G7, G10, G11 
+
+GPQA-M G4, G7, G8, G10, G11 
+
+CRUX-O G2–G12 
+
+RULER G4, G8 The functional gain of the same layer group varies with the precision configurations of other layer groups and can even reverse sign. This shows that layer-group promotion gains are not independent, and a fixed upgrade priority obtained under a single background configuration cannot readily reflect the group’s actual functional value under other configurations. 
+
+## D. Mathematical Analysis of Functional Responses 
+
+D.1. Exact Decomposition of Functional Responses 
+
+For a fixed input and evaluation position along a fixed token trajectory, let p⋆ be the unquantized-KV reference distribution. Under natural execution, configuration S produces logits zS and distribution pS = softmax( zS ). Promoting a layer group 
+
+g / ∈ S changes the logits by δzg (S) = zS∪{ g} − zS . Write A(z) = log ∑︁ j ezj and ℓ(z) = DKL (p⋆∥ softmax( z)) . The softmax definition gives 
+
+ℓ(z) = ∑︂ 
+
+> j
+
+p⋆j log p⋆j − (p⋆)⊤z + A(z). (D.1) For any finite logits z and shift v, let p = softmax( z) and p′ = softmax( z + v). Then 
+
+ℓ(z) − ℓ(z + v) = ( p⋆)⊤v −[︁ A(z + v) − A(z)]︁ ,DKL (p∥p′) = −p⊤v + A(z + v) − A(z). (D.2) Eliminating the log-sum-exp difference yields the identity 
+
+ℓ(z) − ℓ(z + v) = ( p⋆ − p)⊤v − DKL (p∥p′). (D.3) 16 KVSteer: Configuration-Aware KV Cache Allocation 
+
+Substituting z = zS and v = δzg (S) proves Equation (1): 
+
+δfunc  
+
+> g
+
+(S) = ( p⋆ − pS )⊤δzg (S)
+
+⏞ ⏟⏟ ⏞
+
+> correction alignment
+
+− DKL (pS ∥pS∪{ g})
+
+⏞ ⏟⏟ ⏞
+
+> curvature penalty
+
+. (D.4) This identity does not assume a small logit shift or unchanged expert selections. To obtain the integral form of the curvature penalty, differentiate A:
+
+∇A(z) = p(z), ∇2A(z) = F (z) = diag( p(z)) − p(z)p(z)⊤. (D.5) For pt = softmax( zS + tδ zg (S)) and Ft = diag( pt) − ptp⊤ 
+
+> t
+
+, Taylor’s formula with integral remainder gives 
+
+DKL (pS ∥pS∪{ g}) = A(zS + δzg (S)) − A(zS ) − p⊤ 
+
+> S
+
+δzg (S)=∫︂ 
+
+> 10
+
+(1 − t)δzg (S)⊤Ftδzg (S) d t. (D.6) The first equality follows from Equation (D.2). Moreover, for any vector v,
+
+v⊤Ftv =∑︂ 
+
+> j
+
+pt,j v2 
+
+> j
+
+−
+
+⎛⎝∑︂ 
+
+> j
+
+pt,j vj
+
+⎞⎠
+
+> 2
+
+= Var j∼pt (vj ) ≥ 0. (D.7) Thus, Ft is positive semidefinite and the curvature penalty is nonnegative. A promotion reduces KL loss exactly when its correction alignment exceeds this penalty. For evaluation averages, let u index the fixed input–position pairs, with weights wu ≥ 0 and ∑︁ u wu = 1 , and write 
+
+⟨x⟩w =∑︁ u wuxu. Using the same reference distributions, positions, and weights for every configuration, define L(S) = 
+
+⟨DKL (p⋆∥pS )⟩w and ∆g (S) = ⟨δfunc  
+
+> g
+
+(S)⟩w = L(S) − L (S ∪ { g}). Below, input and position indices are suppressed inside 
+
+⟨·⟩ w.
+
+D.2. Local Recovery and Conditional Execution 
+
+D.2.1. L OCAL KV R ECOVERY 
+
+Starting from the all-Q4 configuration, consider promoting the KV cache of layer group g to Q8. Let K⋆g denote the group’s reference KV, and let K(4)  
+
+> g
+
+and K(8)  
+
+> g
+
+be reconstructions of this same reference at Q4 and Q8. Flatten and concatenate the key and value tensors into vectors of dimension dg . Define e(4)  
+
+> g
+
+= K⋆g − K(4)  
+
+> g
+
+, e(8)  
+
+> g
+
+= K⋆g − K(8)  
+
+> g
+
+, and 
+
+δKg = K(8)  
+
+> g
+
+− K(4)  
+
+> g
+
+= e(4)  
+
+> g
+
+− e(8)  
+
+> g
+
+. The reduction in KV reconstruction MSE is 
+
+∆local  
+
+> g
+
+= ∥e(4)  
+
+> g
+
+∥22 − ∥ e(8)  
+
+> g
+
+∥22
+
+dg
+
+= 2⟨e(4)  
+
+> g
+
+, δ Kg ⟩ − ∥ δKg ∥22
+
+dg
+
+. (D.8) Let fg map the group’s KV values to the output logits, with other boundary inputs fixed. Write δzg = δzg (∅) and p4 = p∅.A local expansion is valid only where fg is twice continuously differentiable, expert selections remain unchanged, and δKg
+
+consistently represents the KV perturbation in this mapping. Under these conditions, 
+
+δzg = Jg δKg + O(∥δKg ∥22), Jg = ∂f g
+
+∂Kg⃓⃓⃓⃓ K(4) 
+
+> g
+
+. (D.9) Applying Equation (D.3) at the all-Q4 logits, with distribution p4, gives the first-order functional response 
+
+δfunc  
+
+> g
+
+(∅) = ( p⋆ − p4)⊤Jg δKg + O(∥δKg ∥22). (D.10) Local KV recovery depends on the reconstruction error and its change, whereas functional gain additionally depends on the propagation Jacobian and alignment with the output residual. Consequently, larger local recovery need not imply larger functional gain or a higher functional ranking. The Jacobian approximation need not hold across discrete routing boundaries. Reconstructions of a fixed reference KV also need not capture the full difference between natural executions, since promotion can change inputs and actual KV values in later layers within the group. These restrictions apply to Equation (D.9), while the output-level identity in Appendix D.1 remains exact. 17 KVSteer: Configuration-Aware KV Cache Allocation 
+
+D.2.2. R OUTING AMPLIFICATION AND EROSION 
+
+For the same configuration S and fixed token trajectory, let zN and zD be the logits under Natural and Route-lock, respectively. Natural selects experts from the current hidden states; Route-lock reuses the all-Q4 expert selections during decode and retains natural routing during prefill, as specified in Appendix B.1.1. Set r = zN − zD, pN = softmax( zN ),and pD = softmax( zD ). With the same all-Q4 loss as the baseline for both functional gains, their difference is M (S) = 
+
+N (S) − D(S) = ⟨ℓ(zD ) − ℓ(zN )⟩w. Applying Equation (D.3) with z = zD and v = r gives 
+
+M (S) = ⟨︁ (p⋆ − pD )⊤r − DKL (pD ∥pN )⟩︁ w . (D.11) Hence, M (S) > 0 exactly when the mean correction alignment exceeds the mean curvature penalty, and M (S) < 0 when it falls below that penalty. The routing-related output response can therefore amplify or erode functional gain, depending on its direction relative to the Route-lock residual and its curvature cost. This comparison concerns the specified intervention and does not isolate a causal effect of expert identity. 
+
+D.3. Nonadditive Functional Interactions 
+
+D.3.1. D ECOMPOSITION OF FUNCTIONAL INTERACTIONS 
+
+For distinct unpromoted groups g, h / ∈ S, define Ig,h (S) = ∆ g (S ∪ { h}) − ∆g (S). Substituting the definition of ∆g gives 
+
+Ig,h (S) = L(S ∪ { g}) + L(S ∪ { h}) − L (S) − L (S ∪ { g, h }). (D.12) A positive interaction increases the gain of promoting g after h is promoted; a negative interaction decreases it. The expression is symmetric in g and h.At each evaluation position, write z = zS , zg = zS∪{ g}, zh = zS∪{ h}, and zgh = zS∪{ g,h }. Define the individual shifts 
+
+a = zg − z and b = zh − z and the joint-output nonadditivity c = zgh − zg − zh + z, so that zgh = z + a + b + c. Adding and subtracting ℓ(z + a + b) inside the evaluation average separates the interaction into 
+
+Ig,h (S) = Igeom  
+
+> g,h
+
+(S) + Inonadd  
+
+> g,h
+
+(S),Igeom  
+
+> g,h
+
+(S) = ⟨ℓ(z + a) + ℓ(z + b) − ℓ(z) − ℓ(z + a + b)⟩w ,Inonadd  
+
+> g,h
+
+(S) = ⟨ℓ(z + a + b) − ℓ(z + a + b + c)⟩w .
+
+(D.13) 
+
+KL cross-curvature. For a fixed evaluation position, let H(s, t ) = ℓ(z + sa + tb) on [0 , 1] 2. Since ∇2ℓ = ∇2A = F ,the chain rule gives ∂2H/ (∂t ∂s ) = a⊤Fs,t b, where ps,t = softmax( z + sa + tb) and Fs,t = diag( ps,t ) − ps,t p⊤
+
+> s,t
+
+.Integrating twice yields ∫︂ 
+
+> 10
+
+∫︂ 
+
+> 10
+
+a⊤Fs,t b dt ds = H(1 , 1) − H(1 , 0) − H(0 , 1) + H(0 , 0) . (D.14) Therefore, 
+
+Igeom  
+
+> g,h
+
+(S) = −⟨︃∫︂ 
+
+> 10
+
+∫︂ 
+
+> 10
+
+a⊤Fs,t b dt ds⟩︃ 
+
+> w
+
+. (D.15) The integrand is a⊤Fs,t b = Cov j∼ps,t (aj , b j ) and can have either sign. Thus, even additive logit shifts ( c = 0) need not give additive functional gains. 
+
+Joint-output nonadditivity. Let zab = z + a + b, pab = softmax( zab ), and pgh = softmax( zab + c). Applying Equation (D.3) to zab and c gives 
+
+Inonadd  
+
+> g,h
+
+(S) = ⟨︁ (p⋆ − pab )⊤c − DKL (pab ∥pgh )⟩︁ w . (D.16) This term measures the functional contribution of the difference between the actual joint response and the sum of individual responses. Combining the two components gives the exact identity 
+
+Ig,h (S) = ⟨︃ −∫︂ 
+
+> 10
+
+∫︂ 
+
+> 10
+
+a⊤Fs,t b dt ds + ( p⋆ − pab )⊤c − DKL (pab ∥pgh )⟩︃ 
+
+> w
+
+. (D.17) For one evaluation position, the averaging brackets can be omitted. For multiple positions and inputs, this identity follows by linearity of the fixed weighted average; it does not apply KL to an averaged output distribution. 18 KVSteer: Configuration-Aware KV Cache Allocation 
+
+D.3.2. I MPLICATIONS FOR PRECISION ALLOCATION 
+
+Suppose Ig,h (S) = 0 for every distinct pair g, h and every background excluding both groups. This condition is over the full subset space 2G , including intermediate configurations, rather than only one fixed-budget slice. For any S = {h1, . . . , h m}
+
+excluding g, add its groups one at a time. Since ∆g (T ∪ { h}) = ∆ g (T ) at each step, ∆g (S) = ∆ g (∅). Summing the gains as the groups in S are promoted sequentially gives 
+
+L(S) = L(∅) −∑︂ 
+
+> g∈S
+
+∆g (∅). (D.18) Conversely, this representation implies ∆g (S) = ∆ g (∅) and hence Ig,h (S) = 0 for every admissible g, h, S . Thus, loss decomposes into independent group contributions if and only if all such interactions vanish. Differences between backgrounds can be expressed by accumulating interactions along a configuration path. For CA =
+
+{G1, G 4, G 6} and CB = {G1, G 2, G 3}, remove G4 and G6, then add G2 and G3. For any target g / ∈ CA ∪ CB , the interaction definition gives 
+
+∆g (CB ) − ∆g (CA) = −Ig,G 4({G1, G 6}) − Ig,G 6({G1}) + Ig,G 2({G1}) + Ig,G 3({G1, G 2}). (D.19) The intermediate configurations need not preserve the precision budget, since this is an algebraic identity. For G11, the mean gains in Section 3.2 give ∆G11 (CB ) − ∆G11 (CA) = −0.0246 − 0.0335 = −0.0581 , so at least one interaction on this path is nonzero. These conclusions hold for the evaluation averages because discrete differences commute with the fixed weighted sum. A nonzero interaction establishes configuration dependence, although it alone need not produce a ranking change or sign reversal. The ranking changes and sign reversals observed in Section 3.2 show that fixed promotion priorities do not capture the gains in both backgrounds. When interactions are present, the functional loss of a complete precision configuration cannot be recovered by summing fixed independent group gains. 
+
+## E. Theoretical Guarantees 
+
+E.1. Exactness of Suffix Replay 
+
+Let S0 be the initial configuration and S̸ = S0 the candidate to evaluate, with first precision difference b = min {l |
+
+ql(S)̸ = ql(S0)}. Fix the model parameters and token trajectory, and assume deterministic execution with the same per-layer numerical operations, position indices, masks, and cache conventions in both execution modes. For every layer l < b , the two configurations use the same KV-cache precision. Induction over layers and token positions therefore gives identical attention computations, expert selections, and cache updates in this prefix. In particular, the inputs to layer b satisfy 
+
+hSb,t = hS0
+
+> b,t
+
+, ∀t. (E.1) Replay loads these boundary inputs and the associated auxiliary state, then re-executes prefill from layer b using configuration 
+
+S. Full execution and replay consequently construct the same suffix KV-cache, including its quantization state. Writing 
+
+KS,t for the suffix cache after decode step t, with t = 0 denoting the end of prefill, gives 
+
+KReplay  
+
+> S, 0
+
+= KFull  
+
+> S, 0
+
+. (E.2) Suppose the caches agree after step t − 1. At step t, the same boundary inputs, precision configuration, and previous suffix cache produce identical hidden states, expert routing, and cache updates, so 
+
+KReplay  
+
+> S,t
+
+= KFull  
+
+> S,t
+
+, zReplay  
+
+> S,t
+
+= zFull  
+
+> S,t
+
+. (E.3) Induction proves equality at every decode step; the same argument gives equality at evaluated prefill positions. Thus, suffix replay preserves the output distributions, input-level losses ℓS,d,i , and configuration score JC (S) at the same reference C,proving replay equivalence in Section 4.2 under the stated execution assumptions. 19 KVSteer: Configuration-Aware KV Cache Allocation 
+
+E.2. Validity of Certified Lower Bounds 
+
+View Equation (2) as a function of the calibration loss vector: JC (ℓ) = F (ℓ) + SE C (ℓ). The center C is fixed within each round, and each task has nd ≥ 2 inputs. 
+
+Coordinatewise monotonicity. Let gd = ℓC,d − ℓd be the paired-gain vector in task d, and let Pd = I − 11 ⊤/n d be its centering matrix. Since the sample variance is s2 
+
+> d
+
+= ∥Pdgd∥22/(nd − 1) , the stratified SE is 
+
+SE C (ℓ) = 1
+
+D
+
+⌜⃓⃓ ⎷ D∑︂ 
+
+> d=1
+
+∥Pdgd∥22
+
+nd(nd − 1) . (E.4) Increase the loss of input u = ( d, i ) by δ ≥ 0, where eu is the corresponding unit vector in the complete loss vector. The task-balanced mean increases by 
+
+F (ℓ + δeu) − F (ℓ) = δDn d
+
+. (E.5) The paired-gain vector for task d changes to gd − δei. Equation (E.4) is the Euclidean norm of the concatenated vectors 
+
+Pdgd/√︁ nd(nd − 1) , divided by D. The reverse triangle inequality therefore gives 
+
+|SE C (ℓ + δeu) − SE C (ℓ)| ≤ δ∥Pdei∥2
+
+D√︁ nd(nd − 1) . (E.6) Because ∥Pdei∥22 = 1 − 1/n d = ( nd − 1) /n d, this simplifies to 
+
+|SE C (ℓ + δeu) − SE C (ℓ)| ≤ δDn d
+
+. (E.7) Any decrease in the SE penalty is therefore no larger than the increase in mean loss, and 
+
+JC (ℓ + δeu) − JC (ℓ) ≥ δDn d
+
+− δDn d
+
+= 0 . (E.8) Thus, JC is non-decreasing in every input loss, including points where the SE norm is not differentiable. 
+
+Lower bounds and certified pruning. Let ℓ(m) 
+
+> S
+
+retain m true losses and set every unobserved entry to zero. KL non-negativity gives ℓ(m) 
+
+> S
+
+⪯ ℓ(m+1)  
+
+> S
+
+⪯ ℓS , where ⪯ denotes elementwise order. Coordinatewise monotonicity then implies 
+
+JC (ℓ(m) 
+
+> S
+
+) ≤ JC (ℓ(m+1)  
+
+> S
+
+) ≤ JC (S). (E.9) Consequently, B∗ 
+
+> m,C
+
+(S) = JC (ℓ(m) 
+
+> S
+
+) is a valid, non-decreasing lower bound and equals JC (S) after all inputs are evaluated. If B∗ 
+
+> m,C
+
+(S) > J best ,C , then JC (S) ≥ B∗ 
+
+> m,C
+
+(S) > J best ,C . Terminating the candidate’s remaining evaluations cannot discard a configuration that improves the current best score. 
+
+E.3. Convergence and Local Optimality 
+
+In each round, the search center S is fixed while KVSteer compares its finite swap neighborhood N (S). Each candidate is either fully evaluated or eliminated by a true lower bound exceeding the score of a fully evaluated incumbent. Predicted scores only determine evaluation order. Each scheduled observation evaluates an unseen input, so the comparisons terminate after finitely many observations. When the neighborhood is resolved, its best configuration satisfies Sbest ∈
+
+arg min S′∈{ S}∪N (S) JS (S′). If JS (Sbest ) < J S (S) = F (S), KVSteer updates the center to Sbest . Otherwise, it terminates. Since F (Sbest ) ≤ JS (Sbest ), every update strictly decreases F over the finite feasible space Ck. Only finitely many updates are possible. At the final configuration S⋆, the termination condition yields 
+
+JS⋆ (S⋆) ≤ JS⋆ (S′), ∀S′ ∈ N (S⋆). (E.10) This is 1-swap local optimality under Paired-SE at the terminal center for the fixed calibration set and precision budget. Changing the center preserves true losses because the calibration inputs and token trajectories stay fixed. Scores, bounds, and pruning decisions are recalculated using the new center. 20 KVSteer: Configuration-Aware KV Cache Allocation 
+
+## F. Algorithmic Details 
+
+F.1. Overall Algorithm 
+
+Algorithm 1 initializes the search by evaluating S0 and caching its losses and boundary states. Within each swap neighbor-hood, configuration-conditioned predictions order candidates, and Equation (3) orders inputs. 
+
+Algorithm 1 KVSteer 
+
+Require: Calibration set U, S0 ∈ C k, precision budget k, shrinkage ρ
+
+Ensure: A 1-swap locally optimal S⋆ under terminal Paired-SE and exact comparisons  
+
+> 1:
+
+Evaluate S0 and cache its boundary states and losses  
+
+> 2:
+
+S ← S0 
+
+> 3:
+
+while true do  
+
+> 4:
+
+Construct N (S); set Sbest ← S and Jbest ,S ← F (S) 
+
+> 5:
+
+Retrieve cached losses and recompute bounds under JS 
+
+> 6:
+
+Rescore complete candidates, update the incumbent, and recheck all pruning conditions at this center  
+
+> 7:
+
+Run fixed cross-task probes; update true losses, bounds, incumbent, and certified status  
+
+> 8:
+
+while unresolved candidates remain do  
+
+> 9:
+
+Update configuration-conditioned predicted scores relative to S 
+
+> 10:
+
+Select the active candidate S′ with the lowest predicted score  
+
+> 11:
+
+Select an unseen input u using Equation (3)  
+
+> 12:
+
+Evaluate ℓS′,u by suffix replay from the boundary states of S0 
+
+> 13:
+
+Cache the true loss and update B∗ 
+
+> m,S
+
+(S′) 
+
+> 14:
+
+if S′ is fully evaluated then  
+
+> 15:
+
+Update (Sbest , J best ,S ) if JS (S′) < J best ,S  
+
+> 16:
+
+end if  
+
+> 17:
+
+Eliminate active candidates with B∗ 
+
+> m,S
+
+(S′) > J best ,S  
+
+> 18:
+
+end while  
+
+> 19:
+
+if Jbest ,S ≥ F (S) then  
+
+> 20:
+
+return S 
+
+> 21:
+
+end if  
+
+> 22:
+
+S ← Sbest  
+
+> 23:
+
+end while 
+
+True losses are cached by configuration and input index. After re-centering, KVSteer retains these losses and recomputes responses, scores, and bounds relative to the new center. The replay reference S0 remains fixed. 
+
+F.2. Implementation Details Initial probing. At the start of each neighborhood batch, KVSteer fixes the first six new candidates in deterministic candidate order, or all new candidates if fewer than six are available. For each selected candidate, it probes at most one input from each task with no existing observations, choosing the input with the largest all-Q4 loss. Completed or certified candidates receive no further probes and are not replaced in the fixed probe set. Thus, a batch uses at most 6D forced probes. Every probe updates the true lower bound and, when a candidate becomes complete, the incumbent score. 21 KVSteer: Configuration-Aware KV Cache Allocation 
+
+Response estimation and scheduling. The shrinkage parameter for the task-level loss shift in Section 4.4 is ρ = 2 . For each unobserved input, the current center’s loss plus the estimated task-level response gives a nonnegative surrogate loss. Measured and surrogate losses jointly determine the predicted candidate score; the surrogates also determine expected lower-bound increments for input scheduling. The current scheduler assigns uniform input costs cu = 1 in Equation (3). Each scheduling step obtains one true observation, then updates predictions and lower bounds. Predictions do not enter certified pruning. 
+
+Deterministic ties and numerical comparisons. Candidates are ordered lexicographically by their sorted high-precision group indices, and equal predicted scores follow this fixed order. Ties between probing losses or input priorities use the smaller input index; equal complete scores retain the incumbent. The implementation uses outward-rounded score intervals for pruning, with a guard of 10 −10 + 10 −12 , and accepts an incumbent update only for a score decrease greater than 10 −12 
+
+with an interval check. The exact-comparison guarantee in Appendix E.3 is therefore distinguished from local optimality up to the implementation’s numerical comparison tolerance. 
+
+State and evidence reuse. All candidates replay from boundary states captured under the fixed initial configuration S0.Updating the center changes the response baseline but not the replay reference. Previously evaluated configuration–input pairs reuse their true losses without further inference. 
+
+Evaluation cost. With G layer groups, k high-precision groups, and N = |U| calibration inputs, a complete neighborhood requires N k (G − k) input-level candidate evaluations without pruning or evidence reuse. Certified pruning and cross-round reuse reduce the number of evaluations, while shared-prefix reuse reduces the cost of each evaluation. In the worst case, every candidate still requires all inputs. 
+
+## G. Supplementary Experimental Results 
+
+G.1. Cross-Model Evaluation (RQ1) 
+
+We evaluate KVSteer at an average KV-cache precision of approximately 6 bits on five additional sparse MoE models: GLM-4.7-Flash (Z.ai, 2026), Gemma-4-26B-A4B-it (Google DeepMind, 2026), DeepSeek-V2-Lite-Chat (DeepSeek-AI, 2024), GPT-OSS-20B (OpenAI, 2025), and OLMoE-1B-7B-0924-Instruct (Muennighoff et al., 2025). Tables 9 and 10 report the natural KL divergence and average downstream task scores, respectively. Uniform Q4 and Q8 serve as reference configurations, while RA, LS, and KVSteer operate under the same precision budget within each model.                                                                      
+
+> Table 9. Cross-model functional preservation measured by natural KL ( ↓).
+> Model Avg. Bits Uniform Q4 Uniform Q8 RA LS KVSteer
+> GLM-4.7-Flash 5.957 0.17345 0.01319 0.18928 0.09647 0.07049
+> Gemma-4-26B 5.964 0.30184 0.02986 0.20788 0.20366 0.16768
+> DeepSeek-V2-Lite 5.926 1.61885 0.01436 1.04396 1.28023 0.17702
+> GPT-OSS-20B 6.000 2.56730 0.04152 1.03669 1.06565 0.69009
+> OLMoE-1B-7B 6.000 0.15808 0.00793 0.09850 0.10550 0.07436 Table 10. Cross-model downstream performance measured by the average task score (%, ↑).
+> Model Uniform Q4 Uniform Q8 RA LS KVSteer
+> GLM-4.7-Flash 61.96 67.02 65.25 66.00 67.16
+> Gemma-4-26B 55.41 64.28 58.69 59.17 59.75
+> DeepSeek-V2-Lite 7.68 35.40 7.87 9.34 27.80
+> GPT-OSS-20B 7.75 59.04 15.32 14.77 24.62
+> OLMoE-1B-7B 21.67 25.27 22.35 21.12 27.35
+> Bold indicates the best result among mixed-precision methods.
+
+22 KVSteer: Configuration-Aware KV Cache Allocation 
+
+G.2. Evaluation across Precision Pairs (RQ1) 
+
+To examine whether the benefits of KVSteer extend beyond the Q4/Q8 setting, we evaluate three additional precision pairs on Qwen3-30B-A3B-Instruct-2507-FP8: Q2/Q4, Q2/Q8, and Q4/Q16, with nominal average KV-cache bit widths of 3, 5, and 6 bits, respectively. For each pair, we compare RA, LS, and KVSteer under the same precision budget and evaluate functional fidelity and downstream task performance on 400 test inputs.                                
+
+> Table 11. Functional fidelity and downstream task performance across different KV-cache precision pairs.
+> Precision Pair Bits Method Macro KL ↓Avg. Score (%) ↑
+> Q2/Q4 3RA 4.28845 0.24 LS 4.66945 0.32 KVSteer 3.07617 0.42
+> Q2/Q8 5RA 2.76742 3.08 LS 3.71386 0.57 KVSteer 0.91512 16.70
+> Q4/Q16 6RA 0.53257 51.29 LS 0.19739 63.08
+> KVSteer 0.19739 63.08
+
+Table 11 shows that the effectiveness of LS varies across precision pairs. For Q4/Q16, LS and KVSteer select the same configuration. For Q2/Q4 and Q2/Q8, however, LS yields higher macro-average KL than RA, whereas KVSteer achieves lower KL and higher average task scores than both baselines. This contrast is consistent with our observations in Section 3: local numerical recovery does not always predict end-to-end functional performance. By evaluating complete precision configurations directly, KVSteer adapts its allocation to different precision pairs without relying on a fixed layer-wise sensitivity ranking. 
+
+G.3. Configuration-Level Functional Optimization (RQ2) 
+
+We compare LS, SF, and KVSteer on Qwen3-30B-A3B-Instruct-2507-FP8 at 6 bits, with six layer groups assigned to Q8 and the remaining six to Q4. LS ranks groups by local KV reconstruction error reduction, while SF ranks them by natural KL reduction under a fixed background configuration. Both allocate precision according to a static ranking. KVSteer instead optimizes complete configurations through budget-preserving exchanges. Table 12 reports the detailed results corresponding to Figure 9. The 6-bit RQ1 KL figures use the same Paired-SE configuration as this table (Q8 groups G1, G3, G6, G7, G9, and G10). The historical fixed-reference variant selects G8 instead of G7. Both configurations are scored on the same 400 held-out inputs.                           
+
+> Table 12. Natural KL under different precision allocation strategies at 6 bits.
+> Method GSM8K ↓GPQA-M ↓CRUX-O ↓RULER ↓Avg. ↓
+> LS 0.15104 0.12103 0.09817 0.08737 0.11440 SF 0.15560 0.12291 0.07185 0.07675 0.10678 KVSteer 0.12494 0.13657 0.06491 0.07581 0.10056
+
+Cross-Task Generalization. On Qwen3-30B-A3B with native FP8 weights, we select 24 of 924 valid 6-bit configurations by a seeded hash order of layer-group assignments. In each fold, we seal the choices using eight calibration inputs from each of three tasks, then evaluate on 32 separate test inputs from the held-out task. Spearman’s ρ compares the calibration and held-out rankings. Regret is the gap in held-out natural KL between the chosen configuration and the pool minimum. Random reports the uniform expectation.                     
+
+> Table 13. Cross-task generalization of precision allocation criteria.
+> Method Macro KL ↓Spearman ρ↑Regret ↓
+> Random 0.34179 —0.22769 LS 0.14445 0.8102 0.03034 Functional 0.13869 0.8867 0.02458
+> Functional + Fixed-reference SE 0.13869 0.8867 0.02458
+
+Functional valuation improves rank agreement on the held-out tasks and reduces regret by 18.98% relative to LS, indicating 23 KVSteer: Configuration-Aware KV Cache Allocation 
+
+that it identifies configurations that perform better on tasks excluded from calibration. 
+
+Effect of the Uncertainty Penalty. At the same 6-bit budget, we compare searches scored by mean functional loss and by Paired-SE. The mean-only replay selects the same final configuration as the historical search with fixed-reference SE, so we use the held-out results for that configuration in Table 14.                      
+
+> Table 14. Effect of the uncertainty penalty on functional fidelity.
+> Method GSM8K ↓GPQA-M ↓CRUX-O ↓RULER ↓Avg. ↓
+> KVSteer w/o SE 0.12173 0.16908 0.05611 0.07248 0.10485 KVSteer (Paired-SE) 0.12494 0.13657 0.06491 0.07581 0.10056
+
+Under this calibration setting, adding the Paired-SE penalty reduces mean natural KL by 4.09%, driven primarily by a 19.23% reduction on GPQA-M. 
+
+G.4. Supplementary Search Efficiency Results (RQ3) Certified Candidate Evaluation. We use full scores to verify every early elimination. Table 15 reports the eliminations and verification results for each evaluation strategy.              
+
+> Table 15. Effectiveness and correctness of certified candidate elimination.
+> Method Pruning Decisions Observed Inputs Before Elimination ↓
+> Incorrect Eliminations ↓
+> Certified Evaluation 105 19.29/32 0+ Adaptive Scheduling 105 16.45/32 0+ Cross-round Loss Reuse 105 16.45/32 0
+
+Exactness of Prefix Reuse. We compare the output distributions from full execution and prefix reuse under the same precision configuration and token trajectory. An independent routing check compares expert selections at each layer and token position during prefill and decode. Table 16 reports the numerical and routing consistency results.            
+
+> Table 16. Numerical and routing consistency between full execution and prefix reuse.
+> Verification Metric Result
+> Paired Execution Evaluations 3,488 Maximum Absolute KL Error 0
+> Logits Hash Mismatches 0
+> Independent Routing Verification Pairs 88 Prefill Routing Comparisons 6,817,536 Decode Routing Comparisons 97,152 Total Routing Comparisons 6,914,688 Expert Set Mismatches 0
+> Expert Ordering Mismatches 0
+
+Search Stability across Initial Configurations. We select initial configurations from a six-variable configuration subspace and allow swaps among all 12 layer groups during search. As Table 17 shows, initial functional losses vary widely, yet KVSteer converges to the same precision configuration from every tested start. Each terminal configuration passes the one-swap local optimality check under Paired-SE with the terminal search center as the reference.                                
+
+> Table 17. Search stability across different initial configurations.
+> Metric Result
+> Number of Initial Configurations 20 Initial KL (Range) 0.10572–0.65294 Initial KL (Mean ±Std.) 0.36839 ±0.24887 Final KL (Mean ±Std.) 0.09167 ±0.00000
+> Search Rounds (Mean ±Std.) 3.00 ±0.65 Input Evaluations (Mean ±Std.) 1,370.65 ±285.97 Visited Configurations (Mean ±Std.) 86.00 ±15.57 Distinct Final Configurations 1
+> Local Optimality Verification 20/20
+
+24
