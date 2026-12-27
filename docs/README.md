@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-26</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-27</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 19 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-26 19:05:44 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-27 19:30:19 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日共筛出 19 篇论文（精读 7 篇、速读 12 篇），主题聚焦世界动作模型与机器人操作。最值得看的是《WAMology》梳理出的世界动作建模关键要素，以及《Hyper-Dynamic Robot Manipulation》对高动态场景操作能力的提升。普通读者可优先从这两篇精读论文入手，快速了解世界动作模型当前的核心问题与走向。</p>
+<p>2026-12-27日报精选19篇具身智能论文，精读7篇，重点聚焦几何感知的上下文学习与视觉-语言-动作模型推理。最值得看的是《MXI-RoboICL》的几何感知具身上下文学习，以及《Which Embodied Reasoning Fields Matter?》通过干预实验揭示关键推理字段并给出紧凑文本接口。普通读者可先读这两篇精读，再结合《CLEAR》《NoteVLA》《WeavePace》了解场景变化、非马尔可夫任务和自适应动作节奏的新思路。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -81,7 +81,7 @@
     <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="WAMology: What Matters in World Action Modeling">WAMology: What Matters in World Action Modeling</span></li><li><span class="dpr-home-dashboard-paper-title" title="Hyper-Dynamic Robot Manipulation">Hyper-Dynamic Robot Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="Lower Bounds on Layerwise Calibration Error in Post-Training Neural-Network Weight Quantization">Lower Bounds on Layerwise Calibration Error in Post-Training Neural-Network Weight Quantization</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="MXI-RoboICL: Geometry-Aware Embodied In-Context Learning">MXI-RoboICL: Geometry-Aware Embodied In-Context Learning</span></li><li><span class="dpr-home-dashboard-paper-title" title="Which Embodied Reasoning Fields Matter? An Intervention-Guided Compact Textual Interface for VLAs">Which Embodied Reasoning Fields Matter? An Intervention-Guided Compact Textual Interface for VLAs</span></li><li><span class="dpr-home-dashboard-paper-title" title="Act by Drawing: Robot Actions as Pixels for World Action Models">Act by Drawing: Robot Actions as Pixels for World Action Models</span></li></ul>
   </div>
   <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>4</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>3</strong></span></div>
 </section>
@@ -94,7 +94,7 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Drift-WAM: Tailoring Video and Action Objectives for One-Step World-Action Models">Drift-WAM: Tailoring Video and Action Objectives for One-Step World-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="GeoFirst: Learning World-Consistent Geometry for Robust Robot Manipulation">GeoFirst: Learning World-Consistent Geometry for Robust Robot Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="EventVLA: Where Actions Meet the World">EventVLA: Where Actions Meet the World</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="CLEAR: Combining Scene Changes and Action Trajectories for Robot Control">CLEAR: Combining Scene Changes and Action Trajectories for Robot Control</span></li><li><span class="dpr-home-dashboard-paper-title" title="NoteVLA: Vision Language Models That Take Notes for Non-Markovian Manipulation Tasks">NoteVLA: Vision Language Models That Take Notes for Non-Markovian Manipulation Tasks</span></li><li><span class="dpr-home-dashboard-paper-title" title="WeavePace: Multiscale Wavelet Flow for Adaptive Action Pacing in Vision-Language-Action Models">WeavePace: Multiscale Wavelet Flow for Adaptive Action Pacing in Vision-Language-Action Models</span></li></ul>
   </div>
   <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>12</strong></span></div>
 </section>

@@ -1,0 +1,624 @@
+Title: MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization
+
+URL Source: https://arxiv.org/pdf/2612.40738v1
+
+Published Time: Fri, 25 Dec 2026 02:54:15 GMT
+
+Number of Pages: 17
+
+Markdown Content:
+# MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization 
+
+Lin Zhao Haoyang Li Hang Yang Wei Luo Xinjun Niu Ke Wang Spandan Tiwari Ashish Sirasao 
+
+Advanced Micro Devices      
+
+> {zhao.lin, haoyang.li, wei.luo, xinjun.niu, ke.wang, spandan.tiwari, ashish.sirasao }@amd.com hangyang_pku@163.com
+
+## Abstract 
+
+MXFP4 enables efficient inference with 4-bit weights and activations (W4A4), but its E8M0 block scales are restricted to powers of two. Macro Block Scaling (MBS) improves effec-tive quantization resolution by selecting a shared macro factor to minimize weight reconstruction error. Finer-grained scaling offers more flex-ibility but requires rescaling partial dot prod-ucts. Sharing one factor per output row allows the GEMM kernel to rescale the completed dot product once in the epilogue. This constraint also couples rounding errors across all MXFP4 groups in the row. We propose MacroFit , a per-row macro scaling method that models how weight quantization errors across groups rein-force or cancel one another in the dot product. Row sharing limits the joint search to 16 candi-dates regardless of row width. MacroFit scores them offline using the dense empirical Hessian of quantized calibration activations and selects the factor that minimizes weight-induced output error. Inference uses standard MXFP4 weight blocks with one additional factor per output row. In the default per-row comparison, MacroFit lowers WikiText-2 perplexity and raises six-task mean accuracy over MBS on Qwen3-8B, Gemma-4-12B, and Qwen3.5-35B-A3B. When serving Qwen3-8B with vLLM on AMD Instinct MI355X, MacroFit’s per-row scaling incurs only a 0.44% reduction in output throughput relative to MXFP4 round-to-nearest (RTN). 
+
+## 1. Introduction 
+
+Four-bit floating-point formats are attractive for LLM in-ference because they reduce weight and activation traf-fic while enabling efficient low-precision matrix multipli-cation. Among these formats, OCP Microscaling FP4 (MXFP4) represents groups of 32 E2M1 values using a shared E8M0 scale (Rouhani et al., 2023; Open Compute Project, 2023). Since E8M0 encodes an exponent without a mantissa, each block scale is restricted to a power of two. This restriction simplifies hardware implementation but limits the placement of the E2M1 quantization grid. For-mats with mantissa-bearing scales, such as NVFP4, pro-vide an external accuracy reference (Alvarez et al., 2025). On Qwen3-8B, WikiText-2 word perplexity (PPL) is 13.86 with group-32 MXFP4 round-to-nearest (RTN), 12.59 with NVFP4 RTN, and 12.22 in BF16. 
+
+The scaling granularity trade-off. Macro Block Scal-ing (MBS) improves effective quantization resolution by introducing a higher-precision macro factor shared across multiple MXFP4 blocks. The factor is selected to mini-mize squared weight reconstruction error (Chhugani et al., 2026). The sharing granularity affects both quantiza-tion quality and inference efficiency. On AMD Instinct MI355X, the matrix fused multiply-add (MFMA) instruc-tions for MXFP4 support E8M0 power-of-two scaling. Ap-plying a non-power-of-two macro factor requires additional vector arithmetic. When macro factors vary along the input dimension, the GEMM kernel must rescale the partial dot product for each segment that shares a factor before sum-ming the partial results. Sharing one macro factor across an entire output row allows its reciprocal to be applied once to the completed dot product in the epilogue. In end-to-end Qwen3-8B serving with vLLM’s ROCm Tri-ton backend on MI355X, per-row scaling reduces output throughput by only 0.44% relative to the MXFP4 RTN baseline. In contrast, 128-column scaling reduces through-put by 6.03%, increases mean time to first token (TTFT) by 11.45%, and increases mean time per output token (TPOT) by 5.04% under the evaluated workload (Section 4.2). Yet a shared factor can reduce rounding error in one group and increase it in another. The same constraint makes exhaustive joint scoring practi-cal. If each of g groups could choose independently from 16 macro factors, a row would admit 16 g assignments. Sharing leaves just 16. Does the factor with the smallest weight error also best preserve the row’s output? 1arXiv:2612.40738v1 [cs.LG] 24 Dec 2026 MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization 
+
+Weight reconstruction does not determine output qual-ity. At the same per-row granularity, MacroFit with Block-128 scoring lowers mean weight quantization signal-to-noise ratio (QSNR) relative to MBS but raises mean held-out W4A4 output QSNR (Figure 1). Weight QSNR falls in all 252 Qwen3-8B layers evaluated, while complete W4A4 output QSNR rises in 247 (Appendix Fig-ure 4(b)). Weight Δ −0.10 dB W4A4 output Δ +0.36 dB 17 18 19 Mean QSNR (dB)  19.06 17.73 18.96 18.09 MBS MacroFit    
+
+> Figure 1. Mean QSNR across 252 Qwen3-8B linear layers. MBS and MacroFit (Block-128 scoring) share one weight factor per row. ∆denotes MacroFit minus MBS.
+
+Modeling cross-group errors under per-row scaling. 
+
+GPTQ uses inverse-Hessian information to compensate for rounding errors by updating the remaining weights (Fran-tar et al., 2023). SoScale uses Hessian submatrices to se-lect MXFP4 block scales (Zhao et al., 2026). We use the Hessian to rank the 16 whole-row reconstructions obtained by varying a single shared macro factor. For candidate c,let ∆wr (c) denote the difference between the reconstructed and original weight row after quantizing cw r and rescaling by 1/c . Given quantized calibration inputs ˆX, the resulting weight-induced row-output error is ⃦⃦⃦ 
+
+∆wr (c) ˆX⊤⃦⃦⃦ 22
+
+= ∆ wr (c)H∆wr (c)⊤, H = ˆX⊤ ˆX. 
+
+Here, H is the unnormalized Gram matrix of the quan-tized calibration inputs, equivalently the Hessian of half the weight-induced squared output error with respect to the weight error. Its diagonal entries measure individual channel energies. With channels partitioned into MXFP4 groups, its off-diagonal blocks capture how errors from dif-ferent groups reinforce or offset one another at the output. Diagonal and within-group scoring omit these cross-group terms. When H = I, the objective reduces to squared weight reconstruction error, recovering the MBS selection criterion. We propose MacroFit to select the shared factor by min-imizing this activation-conditioned, weight-induced out-put error. For each of the 16 candidates, MacroFit uses the dense empirical activation Hessian to score how errors from all groups combine in the dot product. 
+
+Contributions. 
+
+• We formulate per-row macro-factor selection as a dis-crete, activation-conditioned optimization problem. MacroFit retains standard 32-element MXFP4 quanti-zation and scores group errors jointly over the full dot product. Sharing one factor along the reduction di-mension permits exhaustive search over the 16 MBS candidates and a single rescaling in the GEMM epi-logue. • We characterize how cross-group activation interac-tions affect shared macro-factor selection by decom-posing the weight-induced output error into within-group and cross-group contributions. We show when cancellation across groups makes a factor with higher within-group loss preferable, and quantify how often the new choice lowers held-out weight-induced output error. • We evaluate MacroFit on three LLMs in W4A4. In the main per-row comparison, MacroFit lowers WikiText-2 perplexity and raises six-task mean accuracy over MBS. On AMD Instinct MI355X, per-row scaling maintains end-to-end serving performance close to the MXFP4 RTN baseline under the evaluated workload. 
+
+## 2. Background and Related Work 
+
+MXFP4 and macro scaling. MXFP4 represents val-ues using E2M1 and assigns one E8M0 scale to each 32-element block (Rouhani et al., 2023; Open Compute Project, 2023). NVFP4 uses an E4M3 block scale over 16 values together with a per-tensor FP32 scale (Alvarez et al., 2025). We use NVFP4 as an accuracy reference in the MI350X/MI355X setting that motivates this work. By default, we use even-rounded E8M0 inner block scales, fol-lowing the vLLM/Quark MXFP4 implementation (vLLM Project, 2025). Appendix B compares this rule with floor rounding and overflow-aware scaling (OAS) (Chhugani et al., 2026). Appendix F evaluates explicit scale-code search. In our group-32 Qwen3-8B RTN experiments, even rounding and OAS yield similar PPL. Floor rounding gives higher PPL and lower six-task mean accuracy than either rule. MBS introduces a higher-precision macro factor shared across multiple MXFP4 blocks (Chhugani et al., 2026). In our main W4A4 comparison, MBS and MacroFit select the weight factor from the same 16-candidate set C = {1 + 
+
+j/ 16 }15 
+
+> j=0
+
+. MBS minimizes squared weight reconstruction error. MacroFit minimizes squared weight-induced layer-output error under fixed quantized activations. The gran-ularity study also includes the 128-column weight-sharing configuration used by Chhugani et al. (2026). 2MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization 
+
+Activation-aware quantization and second-order meth-ods. Activation-aware quantization methods use input statistics to account for how weight errors affect model outputs. GPTQ quantizes successive weight columns and uses inverse-Hessian information to compensate the re-maining weights (Frantar et al., 2023). AWQ uses acti-vation magnitudes to identify salient channels and applies equivalent scaling transformations (Lin et al., 2024). Om-niQuant learns clipping bounds and equivalent transfor-mations by reconstructing transformer-block outputs (Shao et al., 2024). With a separate E8M0 scale per block, the number of joint assignments grows exponentially with the block count. SoScale scores candidate scales using each block’s Hes-sian submatrix, then compensates subsequent weights us-ing the inverse Hessian (Zhao et al., 2026). MacroFit re-tains standard MXFP4 group quantization and scores all groups jointly for each of 16 candidate row factors. This search needs no compensation and can precede GPTQ or SoScale-style recovery (Appendix F). 
+
+## 3. Method 
+
+3.1. Problem Formulation and Motivation 
+
+Consider a linear layer Y = XW ⊤, where X ∈ RT ×d is the input activation matrix and W ∈ Rm×d is the weight matrix. Let Qw denote the MXFP4 weight quantizer and 
+
+Qa the deployed activation quantizer, including its activa-tion scaling. We write their outputs as dequantized values, so ˆX = Qa(X) is the activation matrix used in the quan-tized dot product. In the per-row layout, each output row wr ∈ R1×d has its own macro factor cr drawn from the common candidate set 
+
+C = {1 + j/ 16 }15 
+
+> j=0
+
+. The same candidate determines the rounding errors of every MXFP4 group in the row. Under candidate c, the reconstructed row and its weight error are 
+
+ˆwr (c) = Qw(cw r )/c, ∆wr (c) = ˆ wr (c) − wr .
+
+Away from exponent limits, doubling the input doubles the block scale, so ˆwr (2 c) = ˆwr (c). MacroFit uses the 16-point MBS grid to sample one such interval, [1 , 2) . For a vector c = ( c1, . . . , c m) ∈ C m, row r of ˆW (c) is ˆwr (cr ).The three layer-local squared errors are 
+
+EW (c) = ∥ ˆW (c) − W ∥2 
+
+> F
+
+,Eweight (c) = ∥ ˆX( ˆW (c) − W )⊤∥2 
+
+> F
+
+,EW4A4 (c) = ∥ ˆX ˆW (c)⊤ − XW ⊤∥2 
+
+> F
+
+.
+
+Macro Block Scaling (MBS) minimizes the weight recon-struction error EW . MacroFit targets Eweight , the out-put perturbation introduced by weight quantization under fixed quantized activations. EW4A4 measures the complete W4A4 layer-output error, including activation quantization error and its interaction with weight error. Unless otherwise specified, calibration uses 128 Pile texts truncated to at most 512 tokens each. In the default per-row setting, the MBS W4A4 reference forward supplies the in-put X to each projection. We apply Qa to this input once for all candidate scores at that projection. Thus, X includes the effects of upstream quantization, and all weight candi-dates are compared using the same ˆX.MBS selects each factor by minimizing L(r)w (c) =
+
+∥∆wr (c)∥22, giving all channels equal weight. The corre-sponding squared output perturbation is 
+
+L(r) 
+
+> H
+
+(c) = ∥∆wr (c) ˆX⊤∥22
+
+= ∆ wr (c)H∆wr (c)⊤, H = ˆX⊤ ˆX. 
+
+We call H the empirical activation Hessian. It is the Hes-sian of 12 ∥ ˆXe ∥22 with respect to the weight-error vector 
+
+e = ∆ wr (c)⊤. Equivalently, H is the unnormalized Gram matrix of the quantized calibration activations. Its diagonal entries measure channel energies, and Hij =∑︁ t ˆxt,i ˆxt,j is the uncentered inner product of activation columns i and j.A candidate with smaller weight reconstruction error can produce larger output error if its weight error aligns with a high-energy direction of H. When H = I, the two row objectives coincide. 
+
+3.2. Row-Wise Macro-Factor Selection 
+
+Figure 2 summarizes the offline search. MacroFit con-structs H from quantized calibration activations and eval-uates the 16 candidate reconstructions of each row. Its se-lection rule is 
+
+cMacroFit  
+
+> r
+
+∈ arg min  
+
+> c∈C
+
+L(r) 
+
+> H
+
+(c). (1) For rows with calibration data, exact ties are resolved by taking the first minimizer in ascending grid order. At fixed 
+
+ˆX, the squared Frobenius norm sums the squared errors of the individual output rows, 
+
+Eweight (c) = 
+
+> m
+
+∑︂ 
+
+> r=1
+
+L(r) 
+
+> H
+
+(cr ).
+
+Each summand depends only on cr . The per-row choices therefore attain the minimum of the layer’s weight-induced calibration error over Cm.Within a row, the same candidate determines the weight errors of all MXFP4 groups. Partition the d channels into consecutive blocks of width B. For a fixed r and c, let ek be the column vector of weight errors in block k and Hkℓ the 3MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization                
+
+> Figure 2. MacroFit calibration workflow. The activation quantizer supplies ˆX=Qa(X)for the empirical Hessian H=ˆX⊤ˆX. For each weight row wr, MacroFit selects the factor minimizing ∆wr(c)H∆wr(c)⊤on the candidate grid. It stores the MXFP4 weights and selected row factors for inference.
+
+corresponding block of H. The dense score decomposes as 
+
+L(r) 
+
+> H
+
+(c) = ∑︂ 
+
+> k
+
+e⊤ 
+
+> k
+
+Hkk ek
+
+⏞ ⏟⏟ ⏞
+
+> within blocks
+
++ 2 ∑︂ 
+
+> k<ℓ
+
+e⊤ 
+
+> k
+
+Hkℓ eℓ
+
+⏞ ⏟⏟ ⏞
+
+> across blocks
+
+. (2) Block-diagonal scoring retains the first sum. At B = 32 ,each block aligns with one MXFP4 group. For a fixed row factor, MXFP4 quantizes each group separately, while the GEMM reduction sums their partial dot products. For each token, Block-32 sums the squared errors of these partial dot products. Dense squares the sum of their errors. The second sum in Eq. (2) captures how these errors reinforce or cancel one another. A candidate can overcome a higher within-group loss if its cross-group contribution is lower by more than that gap (Section 4.4). A wider aligned block, such as B = 128 , also retains interactions between MXFP4 groups in that block. With B = 1 , Diagonal scoring retains only channel energies Hii . With B = d, a single block re-covers the Dense objective. All rules select one row factor from the same 16 candidates. Proposition 1 in Appendix C shows why the diagonal blocks alone need not determine the Dense winner. 
+
+3.3. Why MacroFit Targets Weight-Induced Output Error 
+
+For a fixed row r, write e(c) = ∆ wr (c)⊤ and uc = ˆXe (c).The vector uc is the output perturbation due to weight quan-tization. Let v = ( ˆX − X)w⊤ 
+
+> r
+
+denote the output per-turbation due to activation quantization with the original weights. MacroFit uses ˆXw ⊤ 
+
+> r
+
+as the reference output. The complete W4A4 objective (Full) uses Xw ⊤ 
+
+> r
+
+at the same projection input. Thus, 
+
+E(r)weight (c) = ∥uc∥22 = e(c)⊤He (c),E(r)W4A4 (c) = ∥uc + v∥22
+
+= ∥uc∥22 + 2 ⟨uc, v ⟩ + ∥v∥22.
+
+(3) Both Dense MacroFit and Full include the cross-group weight-error terms in ∥uc∥22 given by Eq. (2) at B = 32 .Full also scores the interaction 2⟨uc, v ⟩ between weight and activation errors. The activation-only term ∥v∥22 is constant over weight candidates on the common inputs. Let h be the Dense MacroFit winner on these inputs. An-other candidate f has strictly lower complete W4A4 loss than h exactly when 
+
+2⟨uh − uf , v ⟩ > ∥uf ∥22 − ∥ uh∥22.
+
+The left side is the reduction in the signed weight– activation interaction. Full can favor a larger weight-induced perturbation if it cancels enough of the activation residual. Using ˆXw ⊤ 
+
+> r
+
+as the reference lets MacroFit isolate the effect of quantizing the weights. Section 4.5 compares both criteria on held-out activations and in end-to-end eval-uation. 
+
+3.4. Candidate Search and Computational Cost 
+
+The search evaluates C = |C| = 16 candidates per output row. This count is independent of the number of MXFP4 groups in the row. Each candidate is still quantized and scored over all d input channels. The quadratic score is well-defined even for a singular H = ˆX⊤ ˆX and can be evaluated directly without inversion. For routed MoE projections, each expert constructs its ac-tivation statistics from the calibration tokens assigned to it. In Qwen3.5-35B-A3B we replay the BF16 router’s assign-ments during calibration (Appendix G). The 10,240 routed experts receive a median of 1,242 tokens, below the gate and up projections’ input width of 2,048. At least half of their Gram matrices are therefore singular in exact arith-metic. An expert that receives no calibration tokens uses MBS to select its factors. The Hessian block width B determines which channel in-ner products enter the offline score. The weight-factor shar-ing width G determines how many input columns share a deployed factor. For example, B = 128 with G = d scores blocks of 128 channels and selects one factor for the en-tire row. With G = 128 , one deployed factor covers four consecutive 32-element MXFP4 groups. For a layer with m output rows and a factor per row, scor-ing all candidates after the activation statistics are available costs O(Cmd 2) operations with Dense, O(CmdB ) with 4MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization 
+
+B-channel block-diagonal scoring, and O(Cmd ) with Di-agonal. Storing the retained FP32 Hessian entries takes 
+
+O(d2), O(dB ), and O(d) space per projection, respec-tively. Accumulating just those entries over T calibration tokens takes O(T d 2), O(T dB ), and O(T d ) operations. The Hessian is discarded after offline selection. At infer-ence the kernel uses the stored MXFP4 weights and row factors, retains the standard MXFP4 multiply-accumulate loop, and applies the macro-factor rescaling in the epi-logue. 
+
+## 4. Experiments 
+
+4.1. Experimental Setup and Metrics 
+
+In the main W4A4 evaluation, we quantize the text-decoder linear layers to MXFP4 with 32-element groups and keep the embeddings and LM head in BF16. By default, MacroFit uses one weight macro factor per output row and one activation macro factor per token. It selects weight fac-tors using a dense empirical activation Hessian estimated from 128 Pile texts of up to 512 tokens each. We evaluate model quality with simulated MXFP4 quantization. Ap-pendix G gives the model-specific MMLU-Pro sampling, GSM8K prompting, and MoE routing protocols. We report WikiText-2 word perplexity (PPL) and six task scores. MMLU-Pro and GSM8K use exact match on ex-tracted answers. HellaSwag, ARC-Challenge, and ARC-Easy use length-normalized accuracy ( acc norm ), and WinoGrande uses accuracy. Average (Avg.) is the un-weighted arithmetic mean of the six percentage scores. Bold PPL and Average values mark the lowest PPL and highest mean among quantized methods in each compari-son. For each layer, we compute quantization signal-to-noise ra-tio (QSNR) as 
+
+QSNR = 10 log 10 (S/E ) dB .
+
+For weight reconstruction, S = ∥W ∥2 
+
+> F
+
+and E = EW . For output reconstruction, both metrics use the reference en-ergy S = ∥XW ⊤∥2 
+
+> F
+
+, where X is the held-out projection input before local activation quantization and ˆX = Qa(X).The two sums of squared errors (SSE) from Section 3.1 are 
+
+Eweight = ∥ ˆX( ˆW − W )⊤∥2 
+
+> F
+
+,EW4A4 = ∥ ˆX ˆW ⊤ − XW ⊤∥2 
+
+> F
+
+.
+
+W4A16 uses X in place of ˆX in Eweight (Appendix A). For output QSNR, we accumulate energies over 64 held-out WikiText-2 windows per layer, then report means, per-centiles, or win rates across layers. When reporting output error as a percentage of reference energy, we pool the sums over projections before dividing, 100 ∑︁ ℓ Eℓ/∑︁ ℓ Sℓ.
+
+4.2. Scaling Granularity: Quality–Efficiency Trade-off 
+
+We first examine how weight-factor sharing granularity af-fects quantization quality and inference cost. Table 1 com-pares MBS and MacroFit at five matched weight-factor sharing widths while keeping activation scaling fixed. Ta-ble 17 measures the kernel-level cost of different sharing widths on MI355X, and Table 2 reports their end-to-end decoder-serving performance. For Qwen3-8B, finer weight-factor sharing generally pro-vides additional quantization flexibility, although the rela-tive quality of the tested configurations is not strictly mono-tonic. Within MacroFit, 128-column sharing gives 13.19 PPL and 67.97% mean accuracy, compared with 13.31 and 67.61% for per-row sharing. The more granular layout, however, requires partial-sum rescaling within the reduc-tion. In the evaluated MI355X configuration, the 128-column kernel has 1.45 × the latency of the MXFP4 base-line, while per-row scaling has 1.03 × the latency. The end-to-end serving measurements show a similar dif-ference. With 128 concurrent requests, each using 8K in-put and 1K output tokens, per-row scaling reduces output throughput by 0.44% relative to MXFP4 RTN. Its mean and P99 TTFT increase by 0.57% and 0.58%, respectively, while mean TPOT increases by 0.41%. By comparison, 128-column scaling reduces output throughput by 6.03%, increases mean and P99 TTFT by 11.45% and 11.00%, and increases mean TPOT by 5.04%. These results motivate per-row sharing as the default de-ployment layout in this work: it preserves a single rescal-ing of the completed dot product and remains close to the MXFP4 RTN baseline in the evaluated end-to-end work-load. The remaining question is whether a better offline factor selection objective can improve quantization quality without increasing this inference-time scaling granularity.                           
+
+> Table 1. Weight macro-factor sharing on Qwen3-8B with one ac-tivation factor per token. MacroFit scores each weight segment with the dense Hessian restricted to that segment. WikiText-2 PPL Six-task mean (%) Sharing MBS MacroFit MBS MacroFit Per row 13.82 13.31 67.12 67.61 256 columns 13.67 13.36 65.45 67.14 128 columns 13.60 13.19 66.46 67.97 64 columns 13.24 13.20 68.05 67.90 32 columns 13.22 13.11 66.67 68.18
+
+4.3. Main W4A4 Comparison 
+
+In Table 3, MBS and MacroFit rank the same 16 row fac-tors by weight SSE and weight-induced output SSE, re-spectively. RTN uses no macro factors. 5MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization                       
+
+> Table 2. End-to-end Qwen3-8B W4A4 decoder serving on MI355X with vLLM’s ROCm Triton backend. All methods use the same scheduling settings, with 128 concurrent requests, each with 8K input and 1K output tokens. TTFT is time to first token, P99 its 99th percentile, and TPOT time per output token. Percent-ages are relative to MXFP4 RTN. TTFT (ms) Mean TPOT Output Scaling method Mean P99 (ms/token) (tok/s) MXFP4 baseline 15432 31427 53.54 1853.2 PerRow 15520 31610 53.76 1845.0
+> (+0 .57%) (+0 .58%) (+0 .41%) ( −0.44%)
+> Macro 128 17199 34884 56.24 1741.4
+> (+11 .45%) (+11 .00%) (+5 .04%) ( −6.03%)
+
+MacroFit lowers PPL and raises six-task mean accuracy over MBS on all three models. The largest PPL reduction is on Gemma-4-12B (12.39 to 10.93), and the largest six-task gain is on Qwen3.5-35B-A3B (74.67% to 75.51%). MMLU-Pro accounts for 0.71 percentage points of this gain (six more correct answers out of 140). On Qwen3-8B, PPL falls from 13.82 to 13.31 and mean accuracy rises from 67.12% to 67.61%. The paired 95% item-bootstrap intervals for the six-task gains on Qwen3-8B and Gemma-4-12B both include zero (Appendix G). 
+
+4.4. Why Cross-Group Error Modeling Matters Weight-space and output-space quality. Figure 4 ex-amines individual Qwen3-8B layers with BF16 upstream activations and the Block-128 MacroFit scoring variant. Relative to MBS, weight QSNR falls in all 252 layers, yet complete W4A4 output QSNR rises in 247 of them. 
+
+How close do wider blocks come to Dense? With the 16 candidate reconstructions fixed, wider Hessian blocks can help only on rows that switch factors. Relative to Diagonal, Block-32 and Block-128 reduce pooled held-out weight-induced SSE by 0.32% and 0.82%, respectively (Table 5). Even Block-256, which scores eight groups jointly, reduces it by only 1.48%. Dense adds the interactions between these blocks, bringing the reduction to 17.79% against the same baseline. All reductions use unrounded totals. Rela-tive to Block-256, Dense lowers held-out weight-induced SSE in all 252 projections, with a median reduction of 9.45% per projection. In the B = 256 example in Ap-pendix C, negating cross-block inner products changes the Dense winner but preserves all Block-256 scores. 
+
+How cross-group interactions change factor selection. 
+
+Even a large cross-group term leaves the ranking un-changed if it shifts all scores equally. To isolate this term, we compare Dense with Block-32, which retains exactly the within-group terms in Eq. (2). Let L32 (c) be its loss for candidate c and C(c) = LH (c) − L 32 (c) the signed cross-group contribution. We vary its weight in L32 (c) + λC (c)
+
+from λ = 0 (Block-32) to λ = 1 (Dense). A candidate c
+
+strictly beats the Block-32 winner b when 
+
+λ[C(b) − C(c)] > L32 (c) − L 32 (b).
+
+On the default Qwen3-8B calibration split, a competitor strictly beats b on 39.51% of rows at λ = 0 .25 and on a majority of rows (56.76%) at λ = 0 .50 . With the full cross-group term ( λ = 1 ), 75.43% of rows change factors (Figure 3(a)). For these switches from b to the Dense win-ner, the reduction in the cross-group term is 3.02 times the added within-group loss (median of the row-wise ratios). Across the full candidate rankings, the median within-row Kendall’s τb is 0.350 for Dense versus Block-32 and 0.333 for Dense versus Diagonal (Table 4). Dense and Diagonal select different factors on 75.62% of rows. On 93.36% of those rows, Block-32 gives the Diagonal winner a lower loss than the Dense winner. Adding the cross-group term reverses that pair. Of the 1,056,699 rows where Dense and Block-32 select different factors, 745,324 (70.53%) have lower held-out weight-induced SSE with Dense. Pooling SSE over all changed rows gives a 21.83% reduction relative to Block-32. Against Diagonal, the corresponding win rate and pooled reduction on changed rows are 70.67% and 22.11%. To identify rows most sensitive to cross-group interactions, we compare the variation of the cross-group term with that of the Diagonal loss across the same 16 candidates, 
+
+Rr = Var c∈C [Cr (c)] Var c∈C [LD,r (c)] .
+
+Here LD,r (c) = ∑︁ i Hii [∆ wr (c)] 2 
+
+> i
+
+weights squared chan-nel errors by activation energy. The median Rr is 3.94. From the lowest to the highest quartile, Dense–Block-32 disagreement rises from 65.94% to 83.80% (Table 7). On changed rows, the pooled held-out SSE reduction is about 18% in each of the first three quartiles and reaches 29.31% in the highest quartile (Figure 3(b)). Relative to Diagonal, Dense also reduces pooled held-out weight-induced error by 17.7% on Gemma-4-12B and 15.4% on Qwen3.5-35B-A3B. The MoE comparison uses Dense factors refitted on the main run’s Pile texts and pools errors over all 16 projection families, with routed expert outputs measured before mixing. 
+
+4.5. Calibration Sensitivity and Objective Scope Weight-induced error versus complete W4A4 error. 
+
+We compare four row-factor objectives on Qwen3-8B and Gemma-4-12B (Table 9). All four use the same 6MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization 
+
+Table 3. Main W4A4 evaluation with group-32 MXFP4. MBS and MacroFit share one weight factor per output row and one activation factor per token. MMLU-Pro uses 700 questions for Qwen3-8B and Gemma-4-12B and 140 for Qwen3.5-35B-A3B (Appendix G).                                                                                                          
+
+> Model Method PPL MMLU-Pro GSM8K HellaSwag WinoGrande ARC-C ARC-E Average Qwen3-8B BF16 12.22 60.29 88.02 74.90 68.19 56.48 80.98 71.48 RTN 13.86 55.00 84.31 71.22 64.33 50.26 73.36 66.41 MBS 13.82 55.00 83.09 70.83 65.19 53.16 75.46 67.12 MacroFit 13.31 54.86 84.53 71.24 66.69 52.65 75.67 67.61
+> Gemma-4-12B BF16 8.58 50.71 64.14 81.24 73.64 61.95 85.94 69.60 RTN 13.18 37.43 41.32 75.34 70.48 54.86 81.27 60.12 MBS 12.39 37.00 44.12 77.32 70.09 56.83 81.86 61.20 MacroFit 10.93 37.29 49.73 77.52 69.22 55.97 81.02 61.79
+> Qwen3.5-35B-A3B BF16 7.46 76.43 90.60 82.48 74.43 61.95 79.21 77.52 RTN 8.60 68.57 88.48 80.10 73.16 58.28 78.66 74.54 MBS 8.46 71.43 86.43 80.75 70.80 58.96 79.67 74.67 MacroFit 8.36 75.71 87.19 80.72 70.88 58.96 79.59 75.51
+
+0.25 0.50 1.00 Cross-group weight λ
+
+0% 20% 40% 60% 80% Share of all output rows 
+
+39.51% 56.76% 75.43% 
+
+(a) Rows with a new winning candidate 
+
+Q1 Q2 Q3 Q4 Calibration Rr quartile (low to high) 0% 10% 20% 30% Pooled weight-induced SSE reduction 17.97% 18.21% 18.86% 29.31% 
+
+(b) Held-out gain on changed rows 
+
+Figure 3. Cross-group scoring on Qwen3-8B. (a) Fraction of output rows for which a candidate strictly beats the Block-32 winner at each λ on the default Pile calibration split. (b) Relative reduction in pooled weight-induced SSE on 64 held-out WikiText-2 windows. Within each calibration Rr quartile, SSE is summed over rows where Dense and Block-32 select different factors, using the Block-32 sum as the reference. 
+
+Table 4. Dense versus Diagonal and Block-32 on Qwen3-8B. We evaluate factor selection on the default calibration split and weight-induced output SSE on 64 held-out WikiText-2 windows. Kendall’s τb is the median within-row rank correlation over 16 candidates. Disagreement is the fraction of all rows selecting dif-ferent factors. On changed rows, the win rate is the fraction with lower Dense SSE, and the pooled reduction is the relative decrease in their summed SSE against the baseline. Changed rows Baseline Kendall’s τb
+
+Selection disagreement Dense win rate ↑
+
+Pooled SSE reduction ↑
+
+Diagonal 0.333 75.62% 70.67% 22.11% Block-32 0.350 75.43% 70.53% 21.83% 
+
+16 whole-row candidates, group-32 MXFP4 with even-rounded E8M0 scales, and static per-token activation scal-ing. A common per-row MBS W4A4 forward pass supplies the input X to each projection on the first 128 Pile texts. All candidates share the same ˆX = Qa(X). Dense MacroFit measures the weight perturbation relative to ˆXW ⊤. Full 
+
+Table 5. Hessian scoring on Qwen3-8B with one factor per out-put row and the default 128-text Pile calibration. On 64 held-out WikiText-2 windows, all methods use the same per-row MBS ref-erence pass. Eweight is the summed weight-induced SSE over 252 projections as a percentage of their total reference-output energy. Hessian Eweight (%) ↓ PPL ↓ Avg. (%) ↑
+
+Diagonal 0.2612 13.34 66.59 Block 32 0.2604 13.32 66.97 Block 128 0.2591 13.36 66.79 Block 256 0.2574 13.39 66.33 Dense 0.2147 13.31 67.61 
+
+measures the complete error relative to XW ⊤ at the same projection input. We freeze each factor map and repeat the local measurements on 64 nonoverlapping 512-token WikiText-2 windows using the same reference forward. End-to-end PPL and accuracy use each checkpoint’s own activations. On both models, MBS yields the lowest weight-space SSE, Diagonal reduces both held-out output errors relative 7MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization 
+
+to MBS, and Dense MacroFit yields the lowest weight-induced output error. Full yields the lowest complete W4A4 output error. The signed weight–activation term in Eq. (3) explains the latter result. On Qwen3-8B, Full se-lects a different factor from Dense on 413,502 rows. In 413,493 of them, Full accepts a larger weight-induced cal-ibration error for a smaller complete error. On held-out inputs, summed over all rows, the weight-induced term increases by 0.00762 percentage points of reference en-ergy and the signed interaction falls by 0.01896 points. The activation-only term is fixed, giving a net reduction of 0.01134 points in complete error. Among changed rows where Full lowers complete calibra-tion SSE relative to Dense, it retains this advantage on held-out inputs in 57.79% of Qwen3-8B rows and 54.06% of Gemma-4-12B rows. End-to-end PPL favors Dense on Qwen3-8B (13.31 vs. 13.44) and Full on Gemma-4-12B (10.88 vs. 10.93). The Dense-minus-Full six-task mean dif-ferences are +0 .26 and +0 .36 percentage points, respec-tively. For the fixed checkpoints, the paired 95% item-bootstrap intervals are [−0.66 , 1.19] and [−0.64 , 1.36] .
+
+Dense and Diagonal scoring across calibrations. 
+
+Across four disjoint Qwen3-8B calibration splits, Dense improves held-out complete W4A4 output QSNR over Di-agonal in all 252 layers on every split (Table 10). The six-task mean difference ranges from −0.12 to +1 .02 percent-age points. Mean accuracy improves at Pile offsets 0 and 128, and PPL improves at offsets 0 and 512 (Table 8). Ta-ble 11 gives paired task-level estimates for the default split. Against the fixed per-row MBS baseline, MacroFit lowers PPL on all four Qwen3-8B splits and raises six-task mean accuracy on two. On the single Gemma-4-12B split, Dense improves held-out QSNR in 324 of 328 layers, lowers PPL from 12.94 to 10.93, and raises the six-task mean by 1.95 percentage points. 
+
+4.6. Offline Calibration Cost 
+
+On Qwen3-8B, the combined time for accumulation and candidate search is 284.9 s with Dense and 261.6 s with Di-agonal, a difference of 23.3 s (Table 18). The 252 dense FP32 Hessians occupy 33.8 GiB in total. The largest occu-pies 0.562 GiB. The collector releases all Hessians before inference. 
+
+4.7. Inference Implementation and Serving Performance 
+
+Let cwr be the weight factor selected offline for row wr and 
+
+cat the activation factor for input vector xt. With QMXFP4 
+
+denoting the dequantized MXFP4 values (one E8M0 scale per 32 elements), their quantized dot product is 
+
+ˆytr = ⟨QMXFP4 (cat xt), Q MXFP4 (cwr wr )⟩
+
+cat cwr
+
+.
+
+Both factors are constant across the input channels. The kernel uses the standard MXFP4 multiply-accumulate loop and applies the reciprocal of their product once in the GEMM epilogue. With finer weight sharing, the kernel must rescale each segment’s partial dot product before summing the segments. Table 2 reports serving latency and output throughput for both layouts on MI355X. 
+
+## 5. Conclusion 
+
+We presented MacroFit, a method for selecting shared MXFP4 macro factors under hardware-efficient per-row scaling. The row-level layout retains a single rescaling of each completed dot product, while its 16-candidate struc-ture allows MacroFit to score the joint effect of quantiza-tion errors across all MXFP4 groups using a dense empiri-cal activation Hessian. Across Qwen3-8B, Gemma-4-12B, and Qwen3.5-35B-A3B, MacroFit lowers WikiText-2 perplexity and raises six-task mean accuracy over matched per-row MBS in the main W4A4 comparison. On the default Qwen3-8B split, adding cross-group terms to Block-32 scoring changes the selected factor on 75.43% of output rows and lowers their pooled held-out weight-induced SSE by 21.83% (Table 4). In the evaluated Qwen3-8B vLLM workload on MI355X, per-row scaling reduces output throughput by only 0.44% relative to MXFP4 RTN, compared with a 6.03% reduction for 128-column scaling. MacroFit specifically minimizes weight-induced output er-ror under fixed quantized activations, rather than the com-plete W4A4 output error or downstream task loss. Opti-mizing complete W4A4 reconstruction (Full) yields lower held-out error on that metric than MacroFit on Qwen3-8B and Gemma-4-12B. Perplexity favors MacroFit on Qwen3-8B and Full on Gemma-4-12B (Table 9). We examined variation across calibration splits only on Qwen3-8B, using four disjoint sets of Pile texts. Broader evaluation across calibration corpora and architectures remains an important direction. 
+
+## Reproducibility Statement 
+
+For the main Qwen3-8B result, we use the first 128 Pile texts with the calibration settings described in Section 4.1. We use MXFP4 fake quantization to reproduce perplexity and task-accuracy comparisons without requiring the de-ployed GEMM kernel. Evaluation protocols and model-specific settings are documented in Appendix G. 8MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization 
+
+## Impact Statement 
+
+This work aims to improve the accuracy of low-precision LLM inference on existing accelerators. It does not in-troduce new model capabilities. Its potential broader im-pact concerns the computational efficiency and energy con-sumption of LLM deployment. 
+
+## AI Disclosure Statement 
+
+Generative AI tools assisted with exploring research ideas, designing experiments, implementing and evaluating MacroFit, analyzing experimental results, preparing fig-ures, and editing and translating the manuscript. The au-thors reviewed and verified the AI-assisted work and take full responsibility for the reported results and conclusions. 
+
+## References 
+
+Alvarez, E., Almog, O., Chung, E., Layton, S., Stosic, D., Krashinsky, R., and Aubrey, K. Introducing NVFP4 for Efficient and Accurate Low-Precision Inference. NVIDIA Technical Blog, June 2025. URL 
+
+https://developer.nvidia.com/blog/ introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/ .Published June 24, 2025. AMD. AMD Quark: E8M0 Scale Rounding for MX Formats. Release 0.13, 2026. URL https: //github.com/amd/Quark/blob/release/ 0.13/quark/torch/quantization/utils. py#L272-L306 .Chhugani, J., Jeong, G., Su, B.-Y., Pan, Y., Yang, H., Ankit, A., Yu, J., Deng, S., Chen, Y., Satish, N., and Kim, C. Unveiling the Potential of Quantization with MXFP4: Strategies for Quantization Error Re-duction, 2026. URL https://arxiv.org/abs/ 2603.08713 . arXiv:2603.08713. Frantar, E., Ashkboos, S., Hoefler, T., and Alistarh, D. GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers. In Interna-tional Conference on Learning Representations (ICLR) ,2023. URL https://arxiv.org/abs/2210. 17323 . arXiv:2210.17323. Lin, J., Tang, J., Tang, H., Yang, S., Chen, W.-M., Wang, W.-C., Xiao, G., Dang, X., Gan, C., and Han, S. AWQ: Activation-aware Weight Quantization for LLM Com-pression and Acceleration. In Proceedings of Machine Learning and Systems (MLSys) , 2024. URL https:// arxiv.org/abs/2306.00978 . arXiv:2306.00978. Open Compute Project. OCP Microscaling Formats (MX) Specification Version 1.0. Technical re-port, Open Compute Project Foundation, September 2023. URL https://www.opencompute.org/ documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf/ .Rouhani, B. D., Zhao, R., More, A., Hall, M., Kho-damoradi, A., Deng, S., Choudhary, D., Cornea, M., Dellinger, E., Denolf, K., Stosic Dusan, Elango, V., Golub, M., Heinecke, A., James-Roxby, P., Jani, D., Kolhe, G., Langhammer, M., Li, A., Melnick, L., Mesmakhosroshahi, M., Rodriguez, A., Schulte, M., Shafipour, R., Shao, L., Siu, M., Dubey, P., Micikevi-cius, P., Naumov, M., Verrilli, C., Wittig, R., Burger, D., and Chung, E. Microscaling Data Formats for Deep Learning, 2023. URL https://arxiv.org/abs/ 2310.10537 . arXiv:2310.10537. Shao, W., Chen, M., Zhang, Z., Xu, P., Zhao, L., Li, Z., Zhang, K., Gao, P., Qiao, Y., and Luo, P. OmniQuant: Omnidirectionally Calibrated Quan-tization for Large Language Models. In Interna-tional Conference on Learning Representations (ICLR) ,2024. URL https://arxiv.org/abs/2308. 13137 . arXiv:2308.13137. vLLM Project. MXFP4 Quantization Utilities. vLLM v0.9.1, 2025. URL https://github.com/vllm-project/vllm/blob/v0.9.1/vllm/model_ executor/layers/quantization/utils/ mxfp4_utils.py .Zhao, P., Li, X., Zhen, H.-L., Lin, W., Yu, X., and Dong, Z. SoScale: Second-Order Scale Search for FP4 Quan-tization, 2026. URL https://arxiv.org/abs/ 2611.16426 . arXiv:2611.16426. 9MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization 
+
+## A. Empirical Analysis of Dense Hessian Scoring 
+
+We examine how cross-group error modeling affects layer-level reconstruction quality, candidate rankings, and downstream model performance. Unless otherwise stated, the Qwen3-8B results use 32-element MXFP4 groups, one weight macro factor per output row, 128 Pile calibration samples, and 64 held-out WikiText-2 windows. The evaluation covers 252 linear layers. Since Qwen3-8B is a dense model, the projection families comprise attention and MLP projections, with no routed-expert group. 
+
+A.1. Layer-Level Output Quality Distribution 
+
+Table 6 reports the layer-wise QSNR differences between MacroFit and MBS. Weight-space QSNR and layer-output QSNR measure different quantities: MacroFit selects the row factor using activation-weighted output error, rather than weight reconstruction error alone. Consequently, a lower weight-space QSNR does not imply a worse quantized layer output. Weight W4A16 output W4A4 output 18 20 22 24 Mean QSNR (dB) 
+
+> 18.87 21.29 17.36 19.06 21.63 17.73 18.96 22.42 18.09
+
+(a) Layer means   
+
+> RTN MBS MacroFit
+
+−0.20 −0.15 −0.10 −0.05 0.00 Weight QSNR difference (dB) 0.0 0.3 0.6 0.9 1.2 W4A4 output QSNR difference (dB) 
+
+(b) Layer differences (MacroFit − MBS) 
+
+> Attention MLP
+
+Figure 4. Weight and output QSNR on Qwen3-8B. (a) Mean QSNR over 252 linear layers for group-32 RTN, MBS, and MacroFit with Block-128 scoring. MBS and MacroFit share one weight factor per row. (b) Each point shows the MacroFit-minus-MBS differences in weight QSNR and held-out complete W4A4 output QSNR for one layer. Triangles mark the seven output gains above the +1 .2 dB display limit (maximum +10 .09 dB). 
+
+Table 6. Layer-wise QSNR deltas. Here ∆ = MacroFit (Block-128) − MBS on Qwen3-8B. Statistics are computed over layers; P10 
+
+and P90 denote layer percentiles. Win rate is the fraction of layers with positive ∆. QSNR target indicates whether the delta is measured in weight space or at the layer output.                                                                              
+
+> Subset QSNR Target Layers Mean Median P10 P90 Win All Weight 252 -0.100 -0.104 -0.145 -0.046 0.0% All Output (W4A16) 252 +0.796 +0.381 +0.070 +1.356 98.8% All Output (W4A4) 252 +0.359 +0.145 +0.030 +0.536 98.0% q proj Output (W4A4) 36 +0.404 +0.333 +0.257 +0.669 100.0% k proj Output (W4A4) 36 +0.383 +0.333 +0.267 +0.541 100.0% v proj Output (W4A4) 36 +0.111 +0.100 +0.063 +0.177 100.0% o proj Output (W4A4) 36 +0.074 +0.066 +0.041 +0.116 100.0% gate proj Output (W4A4) 36 +0.970 +0.240 +0.128 +1.882 100.0% up proj Output (W4A4) 36 +0.176 +0.060 +0.043 +0.508 100.0% down proj Output (W4A4) 36 +0.392 +0.016 -0.002 +0.171 86.1%
+
+MacroFit has lower weight-space QSNR in every layer, while its held-out W4A4 output QSNR is higher in 98.0% of layers. The 10th percentile of the output-QSNR gain is also positive, indicating that the improvement is not driven solely by a small number of layers with unusually large gains. The five layers with negative output-QSNR differences show, however, that the improvement is not uniform. 
+
+A.2. Cross-Group Score Variation and Factor Selection 
+
+For the 1,400,832 rows in the 252 Qwen3-8B projections, we score all 16 candidates in FP64 using the same empirical Gram accumulated in FP32. Held-out SSE for Dense and Block-32 uses identical quantized activations from a per-row MBS reference pass. On the default split, we divide the range of C(c) over the 16 candidates by the row’s mean Block-32 10 MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization 0 10 20 30 40 50 60 70 Number of layers ≤ 0 (0, 0.05] (0.05, 0.10] (0.10, 0.20] (0.20, 0.40] (0.40, 0.80] (0.80, 1.20] > 1.20 W4A4 output QSNR difference (dB) 543 57 36 72 23 97
+
+Figure 5. Distribution of the held-out W4A4 output QSNR difference (Block-128 MacroFit minus MBS) across 252 Qwen3-8B linear layers. Each bar counts the layers in the indicated interval. 
+
+score. The median across rows is 43.29%. The variance ratio 
+
+Rr = Var c∈C [C(c)] Var c∈C [LD (c)] 
+
+has an interquartile range of 1.79–9.13, and 87.98% of rows have Rr > 1.For a row with Block-32 winner b, the first cross-group strength at which a competitor can tie b and then overtake it is 
+
+λ∗ = min  
+
+> c:C(b)>C (c)
+
+L32 (c) − L 32 (b)
+
+C(b) − C(c) .
+
+We set λ∗ = ∞ if the set is empty and use the first minimum in grid order to resolve ties. All 1,056,699 changed rows on the default split strictly favor their Dense choice at λ = 1 . Among these rows the median λ∗ is 0.231. The first competitor to catch b can differ from the eventual Dense winner. 
+
+Table 7. Cross-group score variation, factor selection, and held-out weight-induced output SSE on 64 WikiText-2 windows for the default Qwen3-8B fit. Each Rr quartile contains 350,208 rows. Changed is the fraction choosing different factors under Dense and Block-32. Among changed rows, the win rate is the fraction with lower Dense SSE, and the pooled reduction is the fraction of their summed Block-32 SSE saved by Dense. Held-out SSE on changed rows Calibration Rr quartile Changed Dense win rate Pooled SSE reduction Q1 (lowest) 65.94% 67.37% 17.97% Q2 73.88% 68.68% 18.21% Q3 78.11% 70.30% 18.86% Q4 (highest) 83.80% 74.87% 29.31% 
+
+The relation between Rr and factor changes persists among rows with a large Diagonal margin. We measure this margin as the gap between the two lowest Diagonal scores divided by the standard deviation of all 16. Within the largest-margin quartile, the change rate rises from 58.21% in the lowest Rr quartile to 82.23% in the highest, using quartile boundaries from all default-split rows. Forming Rr quartiles within each projection gives a higher change rate in the top than in the bottom quartile in all 252 projections at Pile offsets 0, 128, and 512, and in 250 of 252 at offset 256. Across these four fits, Dense lowers held-out weight-induced SSE for 70.53–71.02% of changed rows on the same 64 WikiText-2 windows. 
+
+A.3. Held-Out Reconstruction and Calibration Splits 
+
+Using the saved Qwen3-8B checkpoint factor maps, we evaluate complete W4A4 output SSE on rows where Dense and Diagonal select different factors. For each row, let ED and EH denote the complete W4A4 output SSE under Diagonal 11 MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization 
+
+and Dense scoring, respectively, summed over the same 32,768 held-out tokens. Among the 1,059,277 rows whose selected factors differ, Dense achieves lower complete W4A4 SSE on 708,723 rows (66.91%), while Diagonal performs better on the remaining 350,554 rows. The mean and median of ED − EH are 148.46 and 4.39, respectively. Normalizing each difference by that row’s ED gives a mean reduction of 4.50% and a median reduction of 2.88%. This complete-output comparison is distinct from the weight-induced SSE comparison in Table 4, because it also includes activation-quantization error and its interaction with weight error. The remaining 341,555 rows have identical selected factors and therefore identical outputs under the two factor maps. Although Dense does not improve every changed row, it improves the aggregate held-out layer-output QSNR in the tested calibration splits. 
+
+Table 8. Paired calibrations. Each offset specifies the first of 128 consecutive Pile texts. Changed is the percentage of output rows with different factors. ∆QSNR is the mean of the per-layer W4A4 output-QSNR differences in dB. The six-task mean weights each benchmark equally. D and H denote Diagonal and Dense. WikiText-2 PPL Six-task mean (%) Model Offset Changed (%) ∆QSNR D H D HQwen3-8B 0 75.62 +0.207 13.34 13.31 66.59 67.61 Qwen3-8B 128 75.43 +0.206 13.33 13.35 66.71 67.47 Qwen3-8B 256 75.69 +0.208 13.27 13.31 66.70 66.65 Qwen3-8B 512 75.89 +0.208 13.34 13.32 67.15 67.03 Gemma-4-12B 0 81.29 +0.278 12.94 10.93 59.84 61.79 
+
+Table 8 compares Dense and Diagonal across four Qwen3-8B calibration splits and one Gemma-4-12B split. The four Qwen3-8B splits use offsets 0, 128, 256, and 512 to select the first of 128 consecutive Pile texts. The changed-row percentage measures how often the selected factor differs. ∆QSNR is the mean of the per-layer W4A4 output-QSNR differences, and the six-task mean weights the six benchmarks equally. The layer-level output-QSNR gain is similar across the four Qwen3-8B splits (+0.206 to +0.208 dB). In contrast, the downstream metrics show split-dependent behavior: Dense improves the six-task mean on two splits and decreases it on the other two. Perplexity also improves on two of the four splits. Thus, consistent local output-QSNR gains do not guarantee consistent downstream metric gains. The Gemma-4-12B row is a separate single-split result and should not be interpreted as evidence of cross-calibration robustness for that model. 
+
+Table 9. Per-row factor-selection objectives. The three term columns refer to Eq. (3). Full’s activation-only term is constant across candidates. Changed is the percentage of rows with a different factor from Dense MacroFit. EW is normalized by ∑︁ ℓ ∥Wℓ∥2 
+
+> F
+
+and both held-out errors by ∑︁ ℓ ∥XℓW ⊤ 
+
+> ℓ
+
+∥2 
+
+> F
+
+. All three are percentages. Bold marks the lowest error or PPL and highest mean accuracy per model. Terms in the objective Held-out output End to end Model Objective Weight-induced ∥v∥2 Cross Changed EW ↓ Eweight ↓ EW4A4 ↓ PPL ↓ Avg. (%) ↑
+
+Qwen3-8B Weight SSE (MBS) None No No 84.73 1.2389 0.3564 0.8569 13.82 67.12 Diagonal Diag. approx. No No 75.62 1.2611 0.2612 0.7603 13.34 66.59 Dense MacroFit Exact No No 0.00 1.2709 0.2147 0.7091 13.31 67.61 
+
+Full Exact Yes Yes 29.52 1.2721 0.2224 0.6978 13.44 67.35 Gemma-4-12B Weight SSE (MBS) None No No 87.25 1.2486 0.5971 1.3158 12.39 61.20 Diagonal Diag. approx. No No 81.29 1.2736 0.4850 1.1972 12.94 59.84 Dense MacroFit Exact No No 0.00 1.2888 0.3990 1.1053 10.93 61.79 
+
+Full Exact Yes Yes 37.25 1.2906 0.4323 1.0797 10.88 61.43 
+
+Table 10. Dense versus Diagonal at one factor per output row. Changed is the fraction of rows assigned different factors. Gains are Dense minus Diagonal for mean held-out per-layer complete W4A4 output QSNR and six-task mean accuracy. Qwen3-8B ranges span four disjoint calibration splits. Gemma-4-12B uses the default split. Model Changed (%) Mean ∆QSNR (dB) Layers with higher QSNR Six-task gain (pp) Qwen3-8B 75.43–75.89 +0 .206 to +0 .208 252/252 on each split −0.12 to +1 .02 
+
+Gemma-4-12B 81.29 +0 .278 324/328 +1 .95 
+
+12 MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization 
+
+A.4. Downstream Task-Level Evaluation 
+
+We further examine the default Qwen3-8B calibration by pairing predictions from the two checkpoints by task and item ID. For each task, we resample paired items with replacement; for MMLU-Pro, resampling is stratified within each of its 14 subjects. Each of 20,000 bootstrap draws contributes an equally weighted six-task mean. The intervals quantify uncertainty from sampling evaluation items with both checkpoints held fixed.                         
+
+> Table 11. Default Qwen3-8B calibration. Dense minus Diagonal in percentage points, with paired 95% item-bootstrap intervals. Task Items Difference 95% interval MMLU-Pro 700 +1.57 [-1.71, +4.86] GSM8K 1319 +0.76 [-1.14, +2.65] HellaSwag 10042 +0.13 [-0.41, +0.67] WinoGrande 1267 +2.21 [-0.79, +5.21] ARC-Challenge 1172 +0.68 [-1.96, +3.24] ARC-Easy 2376 +0.76 [-0.72, +2.23] Six-task mean +1.02 [+0.06, +1.97]
+
+All six task-level point estimates favor Dense over Diagonal on this split. WinoGrande and MMLU-Pro together account for 0.63 percentage points of the six-task mean difference (Table 12).                                      
+
+> Table 12. Task scores (%) by Hessian scoring rule on the default Qwen3-8B calibration. Every rule selects one factor per output row. Hessian MMLU-Pro GSM8K HellaSwag WinoGrande ARC-C ARC-E Diagonal 53.29 83.78 71.11 64.48 51.96 74.92 Block 32 52.57 83.32 71.42 64.64 53.75 76.09 Block 128 53.29 82.41 71.49 65.51 52.39 75.67 Block 256 52.57 82.87 71.59 65.04 51.11 74.83 Dense 54.86 84.53 71.24 66.69 52.65 75.67
+
+## B. Even-Rounded E8M0 and OAS 
+
+MBS and MacroFit use the even-rounded E8M0 rule implemented by Quark’s even round utility (AMD, 2026). Under the definitions below, this rule agrees with the overflow-aware scaling (OAS) rule of Chhugani et al. (2026), except at the boundary m = 7 /4.Let a > 0 be the absolute maximum in one MXFP4 group and write a = m2e, where m ∈ [1 , 2) . Let s be the E8M0 dequantization scale and u = a/s the normalized block maximum before E2M1 rounding and clipping. Since the largest finite E2M1 level is 6 = 1 .5 · 22, the scale rule determines the position of u relative to the E2M1 grid. For even-rounded E8M0, the exponent-changing boundary within one octave is m = 7 /4:
+
+seven (a) = {︄ 2e−2, m < 7/4,
+
+2e−1, m ≥ 7/4,aseven (a) ={︄ 4m ∈ [4 , 7) , m < 7/4,
+
+2m ∈ [3 .5, 4) , m ≥ 7/4.
+
+OAS first chooses the power-of-two scale that maps the block maximum to (3 , 6] . If the resulting utilization is at most 3.5,it shifts the scale by one exponent toward finer resolution. In the same notation, 
+
+sOAS (a) = {︄ 2e−2, m ≤ 7/4,
+
+2e−1, m > 7/4,asOAS (a) ={︄ 4m ∈ [4 , 7] , m ≤ 7/4,
+
+2m ∈ (3 .5, 4) , m > 7/4.
+
+Thus, the two rules select the same E8M0 exponent for every nonzero block except the tie case m = 7 /4. At this boundary, even rounding maps the maximum to u = 3 .5, which rounds to the E2M1 level 4, whereas OAS maps it to u = 7 , which clips to the maximum E2M1 level 6. The relative error of the block maximum has magnitude 1/7 under both rules, but opposite signs. Other elements in the same block can also differ because OAS uses a scale twice as fine. On Qwen3-8B, 0.70% of 32-element weight blocks fall on this boundary. Replacing even rounding with OAS changes pooled weight QSNR from 18.885 to 18.892 dB. With MBS, the same substitution increases perplexity by 0.03 when both rules receive identical BF16 inputs. 13 MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization 
+
+Table 13. E8M0 rounding on Qwen3-8B with group-32 W4A4 RTN. Scores follow the definitions in Section 4.1.                                 
+
+> Method PPL MMLU-Pro GSM8K HellaSwag WinoGrande ARC-C ARC-E Average floor (pre-OAS baseline) 14.04 51.71 82.03 70.83 63.30 50.60 72.69 65.19 even 13.86 55.00 84.31 71.22 64.33 50.26 73.36 66.41
+> OAS 13.91 55.14 83.32 70.87 64.80 48.98 73.02 66.02
+
+We use even-rounded E8M0 scales for both MacroFit and MBS so that the main comparison isolates the effect of outer-factor selection rather than a difference in the inner-scale rounding rule. For Qwen3-8B RTN (Table 13), even rounding and OAS yield similar perplexity (13.86 and 13.91, respectively). Floor rounding performs worse on both perplexity and the six-task mean in this comparison. These results characterize the tested Qwen3-8B setting; they are not intended to establish a universal ranking of E8M0 rounding rules. 
+
+## C. Limits of Block-Diagonal Scoring for Shared Macro-Factor Selection 
+
+Proposition 1. For any positive multiple B of 32, there exist a weight row of width 2B and two positive definite activation Gram matrices with identical B × B diagonal blocks but different unique Dense minimizers on the 16-factor grid C. Any deterministic rule that selects a factor in C using only the row and these diagonal blocks incurs more than 1.84 times the minimum weight-induced calibration loss on at least one of the two inputs. Proof. Let I = IB and let 1 denote the length-B vector of ones. Choose 
+
+w =[︁ 1⊤, 15 8 1⊤]︁ , H± =[︃ 4I ±3I
+
+±3I 4I]︃ .
+
+Both Grams have eigenvalues 1 and 7. Stacking three copies of [I, ±I] with [I, 0] and [0 , I ] gives inputs with Gram H±.Static per-token scaling by 3/2 and group-32 MXFP4 quantization reconstruct these inputs exactly. Write c = k/ 16 for k = 16 , . . . , 31 . Each MXFP4 group lies entirely in one half of the row. Let ak and bk be the two constant values in Qw(cw ) before division by c. The even-rounded E8M0 rule (Appendix B) and E2M1 rounding give 
+
+k 16 –19 20 –21 22 –27 28 –29 30 –31 (ak, b k) (1 , 2) (3 /2, 2) (3 /2, 3) (2 , 3) (2 , 4) 
+
+where Triton rounds the E2M1 midpoint 5 to 6 at k = 20 . The errors and normalized Dense losses are 
+
+xk = 16 ak
+
+k − 1, yk = 16 bk
+
+k − 15 8 , ℓ±(k) = LH± (k/ 16) 4B = x2 
+
+> k
+
++ y2 
+
+> k
+
+± 32 xkyk.
+
+Substitution gives x2 
+
+> k
+
++ y2 
+
+> k
+
+≥ 1/64 except at k = 17 , 25 , 26 . Since ℓ±(k) ≥ (x2 
+
+> k
+
++ y2
+
+> k
+
+)/4, all other candidates have loss at least 1/256 on both inputs. The three remaining cases give 
+
+k xk yk ℓ+(k) ℓ−(k)17 −1/17 1/136 53 /18496 77 /18496 25 −1/25 9/200 37 /40000 253 /40000 26 −1/13 −3/104 109 /10816 37 /10816 
+
+Block-B minimizes x2 
+
+> k
+
++ y2 
+
+> k
+
+at k = 17 for both inputs. Dense uniquely selects k = 25 for H+ and k = 26 for H−. Both choices yield identical MXFP4 blocks before rescaling, with (ak, b k) = (3 /2, 3) . Changing only 1/c flips the sign of yk,the reconstruction error in the row’s second half. The errors partially cancel on [I, I ] at k = 25 and on [I, −I] at k = 26 .A rule observing only w and the diagonal blocks must return the same k for both inputs. If it chooses k = 25 , its loss ratio on H− is (253 /40000) /(37 /10816) = 42757 /23125 > 1.84 . For every other choice, its ratio on H+ is at least 
+
+(53 /18496) /(37 /40000) > 3.This bound concerns calibration loss with a fixed partition. Scoring full dot products also captures cross-block interactions without storing H. Section 4.4 reports held-out results. 14 MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization 
+
+## D. Activation Quantizer Used to Construct the Hessian 
+
+MacroFit constructs H = ˆX⊤ ˆX using the deployed activation quantizer. In the main experiments, MBS-static computes one factor per token. For a nonzero input xt, let mt be the unsigned integer encoded by the top eight FP32 fraction bits of 
+
+6/ max( ∥xt∥∞, 10 −30 ). We set cat = 1 + mt/256 for nonzero inputs and cat = 1 for all-zero inputs. We replace MBS-static with plain group-32 MXFP4 RTN throughout the calibration forward pass, Hessian construction, and inference. Both configurations use the same dense per-row weight-factor search. 
+
+Table 14. Activation quantizer ablation. “RTN activation” is plain MXFP4; “MBS activation” is MXFP4 with the static per-token macro factor.                         
+
+> Method PPL MMLU-Pro GSM8K HellaSwag WinoGrande ARC-C ARC-E Average MacroFit with RTN activation 13.73 55.00 83.17 71.29 66.14 51.71 77.31 67.44 MacroFit with MBS activation 13.31 54.86 84.53 71.24 66.69 52.65 75.67 67.61
+
+With the RTN activation path, MacroFit obtains PPL 13.73 and a six-task mean of 67.44%; with MBS-scaled activations, the corresponding values are 13.31 and 67.61%. This comparison changes both the deployed activation quantizer and the activation stream used to score weight factors. It therefore measures their joint effect, rather than isolating the effect of Hessian construction alone. The results support the MBS-static activation path for the default configuration, but do not establish that it is optimal for every model or deployment setting. 
+
+## E. MacroFit with Group-16 MXFP4 
+
+Weight sharing and selection objective. Table 1 compares MBS and MacroFit at five weight-factor sharing widths on Qwen3-8B. All ten configurations use the same 16 candidate factors, 32-value MXFP4 groups with even-rounded E8M0 scales, and one static activation factor per token. We collect one calibration Hessian H per projection on the common per-row MBS reference stream using 128 Pile samples, then evaluate each quantized model end to end. For a segment s of width G, MBS minimizes ∥es(c)∥22, where es(c) is the column vector of weight errors. MacroFit minimizes es(c)⊤Hss es(c) per segment. For a full row, Hss = H. When factors are selected independently for separate segments, the candidate score includes channel inner products within each segment but excludes cross-segment terms. Thus, changing the sharing width also changes which interactions are represented by the selection objective. 
+
+Block-128 with grouped activations. On Qwen3-8B, we share both weight and activation macro factors over 128 input columns and use the same 32-value MXFP4 groups and even rounding for MBS and MacroFit. With this layout, switching from MBS to MacroFit lowers WikiText-2 PPL from 13.24 to 12.88 and raises the six-task mean from 67.67% to 68.07%. Appendix B compares even rounding with the OAS rule used by Chhugani et al. (2026), who report 6.2% average GEMM overhead on B200 for their Block-128 implementation. 
+
+Group-16 reference. Table 15 compares formats on Qwen3-8B. The MXFP4 variant uses one E8M0 scale per 16 values (32 in the main experiments). MBS and MacroFit retain one macro factor per 128 input columns. 
+
+Table 15. Qwen3-8B accuracy with 16-value groups. All MXFP4 methods in the table use even rounding. Bold marks the lowest PPL and the highest six-task mean among quantized models.                                                 
+
+> Method PPL MMLU-Pro GSM8K HellaSwag WinoGrande ARC-C ARC-E Average BF16 12.22 60.29 88.02 74.90 68.19 56.48 80.98 71.48 MXFP4 RTN 13.51 54.43 84.38 71.93 65.19 52.65 75.80 67.40 NVFP4 RTN 12.59 57.86 85.67 73.27 66.14 55.12 79.80 69.64
+> MBS 13.03 54.71 85.29 71.93 65.11 52.39 76.68 67.69 MacroFit 12.81 57.43 86.35 72.77 66.30 53.58 78.75 69.20
+
+With 16-value groups, MacroFit achieves a six-task mean accuracy of 69.20%, 1.51 percentage points above MBS and only 0.44 points below NVFP4 RTN. 15 MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization 
+
+## F. Compatibility with Other Quantization Algorithms 
+
+MacroFit selects a row-level macro factor independently of the subsequent weight-recovery procedure. It can therefore be combined with quantizers that modify rounded weights or search group-scale codes. We examine this compatibility with GPTQ-style sequential weight recovery and a SoScale-style MXFP4 implementation on Qwen3-8B. All configurations use group-32 W4A4 MXFP4. Standalone GPTQ and SoScale use RTN activations, whereas their MacroFit combinations use the per-token activation factor from Table 3. GPTQ applies dense-Hessian sequential weight updates while retaining RTN E8M0 scales. Our SoScale-style implementation combines GPTQ-style sequential recovery with group-scale code search. In the combined configurations, MacroFit first selects the row-level macro factor, after which the corresponding second-order procedure operates on the scaled weights. 
+
+Table 16. GPTQ and SoScale with and without MacroFit on Qwen3-8B W4A4. SoScale denotes our MXFP4 implementation of group-scale code search.                                         
+
+> Method PPL MMLU-Pro GSM8K HellaSwag WinoGrande ARC-C ARC-E Average GPTQ 13.74 54.14 81.88 71.33 66.38 52.39 76.77 67.15 MacroFit + GPTQ 13.29 56.00 83.17 70.83 67.32 53.75 77.82 68.15
+> SoScale 13.65 52.71 82.18 70.89 66.06 52.39 77.95 67.03 MacroFit + SoScale 13.38 53.71 81.96 71.31 66.46 51.88 77.31 67.10
+
+Both combined configurations achieve lower PPL than their standalone counterparts. The six-task mean increases by 1.00 percentage point for GPTQ and 0.07 points for our SoScale-style variant. These comparisons change both the weight-factor selection procedure and the activation quantization path: the standalone methods use RTN activations, whereas the MacroFit combinations use per-token scaled activations. Consequently, the observed differences demonstrate compatibility under the tested pipelines, but do not isolate the contribution of MacroFit or establish a synergistic effect. A controlled attribution would require evaluating each standalone and combined quantizer with the same activation path. Table 3 provides the controlled comparison for the main MBS-to-MacroFit evaluation. 
+
+## G. Evaluation Protocol Details 
+
+Calibration texts come from the Pile validation split ( mit-han-lab/pile-val-backup ). For the evaluations in Table 3, MMLU-Pro uses the task-defined 5-shot protocol. Qwen3-8B and Gemma-4-12B use the first 50 questions per category across 14 categories, for 700 questions total. Qwen3.5-35B-A3B uses 10 questions per category, for 140 questions total. For the fixed MacroFit and MBS checkpoints in Table 3, we compute paired 95% percentile bootstrap intervals by re-sampling items 20,000 times within each task and, for MMLU-Pro, within each subject. From unrounded task scores, the MacroFit-minus-MBS six-task mean gains are +0 .48 percentage points on Qwen3-8B ( [−0.47 , +1 .42] ) and +0 .59 
+
+on Gemma-4-12B ( [−0.41 , +1 .62] ). On Qwen3.5-35B-A3B, MacroFit alone answers 15 MMLU-Pro items correctly and MBS alone answers 9, giving a single-task gain of +4 .29 points ( [−2.14 , +10 .71] ). We score GSM8K using lm-eval’s flexible-extract filter. Qwen3-8B uses standard plain completion. Gemma-4-12B is the pre-trained checkpoint and has no chat template, so GSM8K is also evaluated with plain 5-shot completion. Qwen3.5-35B-A3B uses lm-eval’s no-thinking chat-template route ( enable thinking=False , with few-shot exam-ples as conversation turns), because plain-completion evaluation is prompt-sensitive on this model. Qwen3.5-35B-A3B retains BF16 router weights. Calibration replays the top-k expert indices and normalized routing weights from the BF16 reference run. In end-to-end evaluation, each quantized model computes routing from its own hidden states after upstream quantization. Experts that receive no calibration tokens fall back to the MBS choice described in Section 3.4. In the reported dense-Hessian MoE calibration, all routed experts received calibration tokens, so this fallback was not triggered in the main Qwen3.5-35B-A3B MacroFit run. 16 MacroFit: Hardware-Efficient Macro Scaling for MXFP4 Quantization 
+
+## H. Kernel Latency and Calibration Cost 
+
+We measure the latency of a single fused MLP projection during prefill on MI355X (Table 17). For each layout, we divide its kernel latency by the MXFP4 baseline latency at the same matrix dimensions. For end-to-end serving (Table 2), we hold vLLM scheduling, concurrency and request lengths fixed and report percentage changes in latency and throughput relative to MXFP4 RTN. 
+
+Table 17. Triton kernel latency on AMD Instinct MI355X for the Qwen3-8B fused MLP projection ( gate up ), with N × K =24576 × 4096 and M = 8192 prefill tokens. Relative latency is normalized to the MXFP4 baseline. Scaling method Latency ( μs) Relative latency MXFP4 baseline 798.5 1.00 ×
+
+PerRow 820.1 1.03 ×
+
+Macro 256 967.7 1.21 ×
+
+Macro 128 1157.1 1.45 ×
+
+Table 18. Qwen3-8B calibration on 128 Pile texts of up to 512 tokens. Storage is for the largest individual Hessian tensor. Accumulation includes the calibration forward pass. Totals use unrounded stage times and exclude model loading and downstream evaluation. Hessian Largest H Accum. Search Total (GiB) (s) (s) (s) Diagonal < 0.001 258.2 3.4 261.6 Block 128 0.006 257.6 2.9 260.4 Dense 0.562 268.9 16.0 284.9 
+
+17
