@@ -1,0 +1,1693 @@
+REARVIEW: A Memory-Augmented World-Action Model with Key-Moment
+Lookahead for Humanoid Whole-Body Manipulation
+Xinyuan Lv1,2
+Zhen Zhao2,†
+Bowei Zhang1,2
+Shuanghao Bai2
+Xinhua Wang2
+Shufang Zhang3
+Jian Tang2
+Lei Sun1,‡
+Zhengping Che2,‡
+1 Nankai University
+2 Beijing Innovation Center of Humanoid Robotics
+3 Tianjin University
+† Project Lead
+‡ Corresponding Authors
+Project Page: https://theia0001.github.io/rearview/
+Abstract
+World-action models (WAMs) generate robot actions from
+predictions of how a scene will evolve. Most WAMs con-
+dition on only a short window of recent frames, which is
+insufficient for long-horizon humanoid whole-body manip-
+ulation. As a humanoid turns its torso, task-relevant cues
+leave the head-camera view, and similar views recur at dif-
+ferent task stages. Retaining the full history is impractical,
+as context length and latency grow with the episode, and
+conditioning on every predicted future frame is costly and
+largely redundant. Yet the next action usually depends on
+only a few past events and on the next key moment of the
+task. We therefore propose REARVIEW, a humanoid WAM
+that learns to construct a fixed-size context for action gener-
+ation. For the past, a streaming memory with a fixed number
+of slots updates a slot only when new content is routed to it
+and a learned gate accepts the write, so early events per-
+sist at a constant memory size. For the future, REARVIEW
+selects one key moment from the world model’s prediction
+and feeds its latent frame to the policy without decoding it.
+Both selections are learned from the action loss, without rel-
+evance annotations. Because the selected moment changes
+slowly within a task stage, the world model can run asyn-
+chronously at a lower rate without stalling control. Exper-
+iments on a suite of humanoid tasks show that REARVIEW
+improves the average stage-completion score by 24.3 points
+over the strongest baseline.
+1. Introduction
+Humanoid whole-body manipulation unfolds over extended
+interactions in which later actions often depend on much
+earlier observations: as the humanoid turns its torso to reach
+objects around it, task-relevant cues leave the view of its
+head-mounted camera, and visually similar observations re-
+cur at different task stages. In Fig. 1, a human points to the
+target container, but the gesture is no longer visible when
+the robot must place the switch; when cooking rice, the
+robot returns to nearly the same view after each scoop, yet
+must either scoop again or close the lid.
+World-action models (WAMs) couple video prediction
+with action generation [16, 24, 25, 42, 44].
+Compared
+with vision-language-action (VLA) models that map the
+current observation to actions [5, 11, 23], WAMs also
+anticipate how the scene will evolve, which has led to
+strong results in manipulation and in generalization to new
+tasks [24, 44]. However, most WAMs condition on only
+a short window of recent frames [16, 24, 42], and recent
+whole-body humanoid VLAs act on the current observation
+alone [17, 21, 41]. Neither design can recover a cue that
+has left its window, a limitation also identified by recent hu-
+manoid VLA studies [21, 43], and future prediction does
+not help when the world model sees the same limited win-
+dow as the policy.
+A direct remedy is to keep more of the past. LingBot-
+VA [25] stores the full history in a key-value cache, but
+its size and attention cost grow with the episode, which
+is hard to afford when the policy must run in real time
+next to a large video model.
+Memory-augmented poli-
+cies keep a bounded history instead:
+they retrieve key
+frames [34, 38, 39], compress the history into text or to-
+kens [33, 40], or consolidate a memory bank [36, 37]. Many
+of them decide what to keep with hand-designed rules or
+a separate vision-language model (VLM) rather than with
+the action objective, and fixed-size recurrent states [22, 31],
+which are learned end-to-end, rewrite the whole state at ev-
+ery step, so early events can fade.
+1
+arXiv:2612.35153v1  [cs.RO]  21 Dec 2026
+
+
+Figure 1. Long-horizon humanoid whole-body manipulation requires selective temporal context. Left: The robot must place the
+switch into the container indicated earlier, but the pointing gesture is no longer visible at the placement stage. Current-observation and
+fixed-window policies can no longer access the cue, recurrent memories rewritten at every step may overwrite it, and hybrid short- and
+long-term memories rely on predefined consolidation rules rather than action-supervised writes [37]. REARVIEW retains the cue from
+the beginning of the episode and combines it with one selected future key moment to choose the correct container. Right: Full-history
+conditioning makes the context and inference cost grow with the episode, whereas REARVIEW keeps a fixed-size history and one selected
+future latent.
+The predicted future poses a complementary selection
+problem.
+A world model may produce multiple latent
+frames, each containing thousands of tokens, making it
+costly to condition the policy on all predicted frames, many
+of which carry highly redundant information. Existing ap-
+proaches reduce or bypass future generation at inference
+time [45] or distill iterative denoising into a single step [28],
+while other methods pass all predicted latents to the pol-
+icy [36]. However, these approaches do not explicitly iden-
+tify which predicted moment is most informative for the
+current action.
+We argue that both problems call for selection, because
+the next action usually depends on only a few events, such
+as where an object was placed or when the next grasp will
+occur. We therefore formulate long-horizon WAM control
+as selection under a fixed context budget: the policy context
+holds a few past events and one future moment, both chosen
+by modules trained with the action loss, without labels. Fol-
+lowing this formulation, we propose REARVIEW, a WAM
+for long-horizon humanoid whole-body manipulation that
+looks back selectively while predicting ahead (Fig. 2). For
+the past, REARVIEW maintains a streaming memory with a
+fixed number of slots. Each new chunk of observations is
+compressed into a few tokens and routed to the slots, and a
+slot is rewritten only when it receives content and a learned
+gate accepts the write, so early events can survive many
+later updates while the memory size stays constant. For the
+future, REARVIEW scores the latent frames predicted by the
+world model and passes the top-scoring frame to the policy
+without decoding it. The scorer compares each frame with
+the present and with its neighbors, which exposes moments
+at which the predicted motion changes direction, such as
+a grasp or a release. Because this moment changes slowly
+within a task stage, the world model can run asynchronously
+in a slower loop, and the policy never waits for it.
+We evaluate REARVIEW on a suite of humanoid manip-
+ulation tasks. On these tasks, REARVIEW improves the av-
+erage stage-completion score from 57.8% for the strongest
+baseline to 82.1%. Ablations show that memory and key-
+moment selection each contribute 55.8 and 20.0 percent-
+age points, respectively, and asynchronous execution re-
+duces the blocking replanning latency from 1051.7 ms to
+369.8 ms, with only a slight decrease in the mean stage-
+completion score.
+Our main contributions are as follows:
+• We formulate long-horizon WAM control as selection un-
+der a fixed context budget, in which both what to retain
+from the past and which future moment to use are learned
+from the action loss.
+• We propose a streaming slot memory with selective
+writes: routing decides where new content goes, and a
+learned gate decides whether a slot accepts it, so early
+events can persist at a constant cost per step.
+• We propose a label-free key-moment selector that passes
+2
+
+
+one undecoded predicted latent frame to the policy, and
+run the world model asynchronously so that a real-time
+policy can use it without waiting.
+• On a suite of humanoid tasks with delayed cues or aliased
+stages, REARVIEW raises the average stage-completion
+score from 57.8% for the strongest baseline to 82.1%, and
+asynchronous execution reduces the blocking replanning
+latency by 64.8%.
+2. Related Work
+World-action models.
+World-action models (WAMs)
+augment robot policies with predictions of how the visual
+world will evolve. Early methods generate future videos
+or subgoal images and convert them into actions [6, 10],
+whereas later methods condition the policy on predictive
+features of a video model [16, 42] or generate video and
+actions jointly [24, 25, 44]. Their inference cost has mo-
+tivated efficiency strategies: Fast-WAM [45] removes fu-
+ture generation at test time, DIDO [28] distills it into one
+step, and LingBot-VA [25] overlaps prediction with execu-
+tion. These approaches change how the future is generated
+or scheduled, whereas the temporal context of the policy re-
+mains fixed by the architecture: most WAMs use a short re-
+cent window, and LingBot-VA retains an episode-growing
+key-value cache.
+Keyframes have also been discovered
+without temporal annotations for video prediction and plan-
+ning [20, 32], but with a predictive objective; REARVIEW
+selects one predicted key moment with the action objective
+and passes it to the policy as an undecoded latent.
+Memory for robot policies.
+Most memory-augmented
+policies are hybrid: they complement recent observations
+with a long-term store. MemER [39] and HALO [34] re-
+trieve past frames with VLM guidance, BPP [38] keeps
+key frames selected by an off-the-shelf VLM, MEM [40]
+summarizes the past in text, PRISM [33] compresses it into
+compact tokens, and MemoryVLA [37] merges similar en-
+tries of a memory bank. In many of these methods, what
+enters the store is decided by hand-designed rules or a sepa-
+rate VLM rather than by the action objective. Fixed-size re-
+current states [22, 31] are learned end-to-end but rewrite the
+whole state at every step, so early events can fade. The clos-
+est work, MemoryVLA++ [36], also combines a memory
+of the past with a predicted future, but it consolidates mem-
+ory by feature similarity and attends to all latents imagined
+by a frozen world model. In contrast, REARVIEW learns
+sparse slot writes from the action loss, passes a single se-
+lected future latent to the policy, and fine-tunes its world
+model across action loss. Our write rule builds on Slot At-
+tention [27] and Recurrent Independent Mechanisms [13],
+in which slots or modules compete for inputs, adding a per-
+slot gate that decides whether a slot accepts its routed con-
+tent.
+Humanoid whole-body VLAs and WAMs.
+Humanoid
+whole-body manipulation requires coordinating the torso,
+arms, and hands while keeping balance. Whole-body con-
+trollers [12, 14, 46] and teleoperation systems [2, 8, 49]
+provide low-level control and demonstrations for learning
+humanoid policies [12, 47]. Recent humanoid VLAs and
+WAMs build on these systems: GR00T N1 [4] and Ψ0 [41]
+pair a VLM with a flow-based action expert, LeVERB [43]
+and WholeBodyVLA [21] learn latent actions executed by
+a low-level controller, OpenHLM [17] maps pixels and lan-
+guage to all joints, Holo-M [35] tokenizes actions by body
+part, and WholeBodyWAM [48] couples video, motion, and
+action experts. These models advance whole-body coordi-
+nation and prediction but condition on the current observa-
+tion or a short history; REARVIEW complements them with
+a fixed-size memory of the past and one selected moment of
+the predicted future.
+3. Method
+REARVIEW conditions the policy of a WAM on a fixed-size
+context and learns what enters it (Fig. 2). We define this
+context in Sec. 3.1, describe how a streaming slot mem-
+ory summarizes the past (Sec. 3.2) and how a selector ex-
+tracts one key moment from the predicted future (Sec. 3.3),
+and then present end-to-end training (Sec. 3.4) and asyn-
+chronous execution (Sec. 3.5). The appendix provides fur-
+ther implementation details.
+3.1. Problem Setup
+We study language-conditioned humanoid whole-body ma-
+nipulation. At decision step t, the robot observes an im-
+age Vt from its head camera and its proprioceptive state
+st, follows an instruction L, and outputs a chunk At of K
+whole-body commands that a low-level controller executes.
+While the previous chunk is executed, the camera records
+new frames, which form the latest observation chunk Ct.
+Instead of only the last few frames, REARVIEW conditions
+its policy on
+At ∼πθ
+(︁
+· | Vt, st, L, Ut, Ht, z⋆
+t
+)︁
+(1)
+where Ut denotes the hidden states that the world-model
+backbone produces for Vt and L, Ht denotes Nh history
+tokens read from a streaming memory, and z⋆
+t is the latent
+frame of one key moment predicted by the world model.
+We write ot for this tuple; all its elements have a fixed size,
+so the context and the inference cost of πθ do not depend on
+the episode length.
+3.2. Streaming Memory with Selective Writes
+The memory should retain a few decisive events over an
+episode of arbitrary length at a constant cost per step. It
+consists of N slots Mt ∈RN×d that start from the same
+3
+
+
+Figure 2. Overview of REARVIEW. (a) Key-moment lookahead (slow loop). The world model predicts future latent frames ˆz1, . . . , ˆzF
+from recent frames. A scorer compares each frame with the present and with its neighbors; the deviation from a straight-line extrapolation
+is large where the predicted motion changes direction. The latent z⋆
+t of the top-scoring frame is written to a buffer without being decoded.
+During training, the selection is hard in the forward pass and soft in the backward pass. (b) Streaming memory (fast loop). Each new chunk
+Ct is compressed into a few tokens and routed to the slots (where to write). The write strength gt combines the routed mass with a learned
+gate (whether to write), so a slot can receive content and still be kept. Learnable queries read the slots into history tokens Ht. (c) Policy.
+A DiT-based flow-matching policy module produces the action chunk At, which the robot executes while new observations stream back.
+learned vector, with a learned identity embedding per slot
+to break the symmetry (Fig. 2b). Each slot n also keeps a
+fill level ut,n ∈[0, 1], which starts at zero and tracks how
+much content the slot has received.
+Compression and routing.
+Following Perceiver [18], Nc
+learnable queries cross-attend to the visual features of Ct
+and produce chunk tokens Xt ∈RNc×d. Two Transformer
+layers then jointly encode the previous slots, each with its
+identity embedding, and the chunk tokens, yielding ¯
+Mt and
+¯Xt, so that new content can be compared with what is al-
+ready stored. Each encoded token ¯xt,i is distributed over
+the slots with routing weights Rt,in ≥0, ∑︁
+n Rt,in = 1, so
+the slots compete for tokens as in Slot Attention [27], and
+slot n receives
+ct,n =
+1
+rt,n
+Nc
+∑︂
+i=1
+Rt,in ϕ(¯xt,i),
+rt,n =
+Nc
+∑︂
+i=1
+Rt,in
+(2)
+where ϕ is a learned projection and the routed mass rt,n
+measures how much content the slot receives.
+Gated write.
+Receiving content should not force a slot to
+change, since the slot may hold an early event that the task
+still needs. We therefore scale the update of each slot by a
+write strength gt ∈[0, 1]N that combines the routed mass
+rt = (rt,1, . . . , rt,N) with a learned gate:
+gt = min(rt, 1) ⊙σ
+(︁
+fgate( ¯
+Mt)
+)︁
+(3)
+Mt = (1 −gt) ⊙Mt−1 + gt ⊙˜
+Mt
+(4)
+where fgate is a per-slot gate head, σ is the logistic function,
+gt is broadcast over the feature dimension, and the proposal
+˜
+Mt = fupd(ct, Mt−1) comes from a GRU cell [9] shared
+across slots.
+The GRU’s own update gate is not tied to
+the routing, so without gt every slot would change at every
+step. With gt, a slot is strongly written only if it receives
+content and its gate, which sees both the slot and the new
+content through ¯
+Mt, is open; otherwise the slot is copied
+unchanged. An early event can therefore persist through
+many later writes, and each write processes a fixed number
+of N + Nc tokens regardless of the episode length.
+Readout and fill regularizer.
+Nh learnable queries read
+the slots by cross-attention and return the history tokens
+4
+
+
+Ht ∈RNh×d. The fill level accumulates the write strength
+and never decreases, and adding log ut,n to the attention
+logits of slot n makes the readout ignore slots that have
+not yet received content. Since nothing above prevents the
+model from repeatedly overwriting the same few slots, we
+penalize writes into filled slots:
+Lfill =
+1
+TN
+T
+∑︂
+t=1
+N
+∑︂
+n=1
+sg(ut−1,n) gt,n
+(5)
+where T is the number of chunks in a training sequence and
+sg stops the gradient. Writing into an empty slot is free, so
+new content goes to unused slots first, and a filled slot is
+overwritten only when the action loss favors it.
+3.3. Key-Moment Lookahead
+World model.
+We build the world model on Cosmos-
+Predict2-2B-Video2World
+[1]
+and
+fine-tune
+it
+with
+LoRA [15].
+From the To most recent frames and L, it
+predicts F future latent frames ˆz1, . . . , ˆzF , each a grid of
+P tokens in the latent space of the frozen Cosmos VAE. It
+only models how the scene evolves; relating the prediction
+to the robot state and the history is left to the policy, which
+keeps the world model independent of the fast control loop
+(Sec. 3.5).
+Why a single moment.
+Passing all F frames to the pol-
+icy would add FP tokens to its context, and neighboring
+frames are nearly identical. Like a subgoal image [6], one
+frame at a decisive moment, such as a grasp or a release,
+tells the policy where the current stage is heading; unlike a
+fixed-horizon subgoal, this moment may be near or far, so
+REARVIEW learns which frame to select.
+Key-moment scoring.
+Whether a frame is a key moment
+depends on how it relates to the present and to its neighbors.
+Let µk be the token average of ˆzk, µ0 that of the current
+frame, and δk = µk−µk−1. A small MLP fscore, which also
+receives a learned embedding of k, scores each predicted
+frame k = 1, . . . , F:
+ℓk = fscore
+(︁
+µk, µk −µ0, δk, δk −δk−1
+)︁
+(6)
+The three difference terms are the progress from the present,
+the local change, and the deviation δk −δk−1 = µk −
+(2µk−1 −µk−2) from a linear extrapolation of the two pre-
+ceding frames, which is large where the predicted motion
+changes direction, as at a contact or a release (Fig. 2a). For
+k = 1, δ0 = µ0 −µ−1 uses the previously observed frame,
+so the first prediction is compared with the observed mo-
+tion.
+Label-free selection.
+No label indicates which frame to
+select, yet the policy should see exactly one frame during
+training, as at test time, and the action loss must still reach
+the scorer. We satisfy both requirements with the straight-
+through Gumbel estimator [3, 19, 29]:
+z⋆
+t =
+F
+∑︂
+k=1
+wk ˆzk,
+w = ¯w + ˜w −sg( ˜w)
+(7)
+where ¯w is the one-hot vector of the largest entry of ℓ+ η,
+with ℓ= (ℓ1, . . . , ℓF ) and i.i.d. Gumbel noise η, and
+˜w = softmax
+(︁
+(ℓ+ η)/γ
+)︁
+with temperature γ. The for-
+ward pass thus uses exactly one predicted frame, and the
+backward pass reaches the scores through ˜w; at test time,
+η = 0. Because the world model is still trained on all F
+frames, every frame remains a meaningful prediction, and
+the Gumbel noise keeps exploring rarely selected frames,
+which helps prevent the selection from collapsing onto a
+few positions.
+3.4. Policy and Training
+The policy adopts the DiT flow-matching action head of
+GR00T N1 [4, 26]. Each element of ot is projected to the
+token width of the action head, with the key latent first re-
+sampled to a fixed number of tokens, and the action head
+attends to all of them.
+Given a ground-truth chunk At,
+Gaussian noise ξ ∼N(0, I), and a flow time τ ∈[0, 1],
+let Aτ
+t = τAt + (1 −τ)ξ; the action head vθ is trained to
+predict the velocity At −ξ:
+Lact = Eτ,ξ⃦⃦vθ
+(︁
+Aτ
+t , τ; ot
+)︁
+−(At −ξ)⃦⃦
+2
+(8)
+The gradient of Lact reaches the memory through Ht, and
+the scorer and the LoRA parameters of the world model
+through z⋆
+t , so the world model learns to predict frames that
+are useful for control, not only frames that look right. We
+train all components jointly with
+L = Lact + λwmLwm + λfillLfill
+(9)
+where Lwm is the original world-model objective on all F
+frames; the Cosmos VAE is frozen, and the other pretrained
+components are fine-tuned with LoRA. Since Lfill ignores
+slot contents and Lwm ignores the selection, both what the
+memory retains and which moment is selected are learned
+from the action loss. Because the memory is recurrent, each
+training sample is a sequence of consecutive chunks from
+one episode (Appendix C).
+3.5. Asynchronous Execution
+The world model is much slower than the policy, so running
+both in one loop would limit the control rate to that of the
+world model. REARVIEW therefore runs them in two asyn-
+chronous loops that share a buffer. The slow loop takes the
+5
+
+
+Figure 3. Five real-world whole-body manipulation tasks. (a–c) Similar visual observations and proprioceptive states require different
+continuations depending on task progress. (d–e) An earlier pointing cue selects the target among three cups or two containers. Matching
+border colors mark similar observations within a task. Repeated intermediate steps and alternative cue conditions are omitted for clarity.
+latest frames, predicts the future, selects the key moment,
+and writes its latent to the buffer. The fast loop runs at the
+policy rate: at each step, it writes the latest chunk into the
+memory, reads the history tokens, takes the newest key la-
+tent from the buffer, and generates the next action chunk
+without blocking on the slow loop. The key latent may thus
+lag by up to one prediction cycle, while the current view,
+the robot state, and the memory are always up to date. We
+expect this lag to matter little because the key moment de-
+scribes where the current stage is heading, which changes
+more slowly than the robot state; it matters most when the
+selected moment is near, and Sec. 4.6 measures the age
+of the key latent. As in dual-system VLAs [4] and asyn-
+chronous action chunking [7, 25], a slow model is paired
+with a fast controller, but here the slow component is the
+world model, and the memory stays in the fast loop so that
+the history is never stale.
+4. Experiments
+We evaluate REARVIEW on a suite of real-world whole-
+body manipulation tasks. The experiments examine task
+performance, history-dependent decisions, memory writes
+and key-moment selection, the contributions of memory and
+future conditioning, and asynchronous execution.
+4.1. Experimental Setup
+Platform and training.
+Real-world experiments use a
+Tien Kung humanoid with egocentric RGB observations,
+language instructions,
+and proprioception recorded at
+30 Hz. We use a 32-dimensional state and a 22-dimensional
+action representation. The policy predicts 100 commands
+and executes the first 40 before replanning. We collect 619
+demonstrations across five tasks and train one policy per
+task. All methods use the same task demonstrations and
+preprocessing. Training configurations are provided in Ap-
+pendix E.1.
+Baselines
+and
+evaluation.
+We
+compare
+with
+the
+memory-augmented VLA MemoryVLA [37], the world-
+action model Fast-WAM [45], and the humanoid foundation
+VLAs GR00T N1.7 [4] and Ψ0 [41], all fine-tuned on the
+same demonstrations.
+Each method is evaluated in 12
+physical rollouts per task from the same initial layouts.
+We report the Stage-Completion Score (SCS): each stage
+receives 0 for an incorrect or absent decision, 0.5 for a
+correct decision followed by execution failure, and 1 for
+successful completion. Scores are averaged over stages and
+rollouts and expressed as percentages; the overall score
+averages the five tasks equally. If lid opening fails in Cook
+Rice, that stage receives zero and an operator opens the lid
+6
+
+
+Table 1. Real-world SCS (%) over 12 rollouts per task. Cue Avg., Stage Avg., and All Avg. are unweighted averages over the two early-cue
+tasks, the three aliased-stage tasks, and all five tasks, respectively.
+Early-Cue Tasks
+Aliased-Stage Tasks
+Overall
+Method
+Pour
+Coffee
+Place
+Switch
+Cue
+Avg.
+Cook
+Rice
+Collect
+Switches
+Retrieve Switches
+in Order
+Stage
+Avg.
+All
+Avg.
+Ψ0 [41]
+61.1
+56.3
+58.7
+45.8
+62.5
+61.1
+56.5
+57.4
+GR00T N1.7 [4]
+42.3
+57.1
+49.7
+26.7
+41.7
+54.2
+40.9
+44.4
+Fast-WAM [45]
+31.3
+45.8
+38.6
+13.3
+12.5
+66.7
+30.8
+33.9
+MemoryVLA [37]
+53.1
+62.5
+57.8
+36.7
+64.6
+72.2
+57.8
+57.8
+REARVIEW
+84.3
+83.3
+83.8
+82.5
+81.3
+79.2
+81.0
+82.1
+before autonomous evaluation continues.
+Appendix E.4
+specifies the scoring protocol.
+4.2. Real-World Evaluation
+Tasks.
+We evaluate five tasks with two forms of history
+dependence. Pour Coffee and Place Switch require choos-
+ing a target specified by an earlier pointing cue that has left
+view. Cook Rice, Collect Switches, and Retrieve Switches
+in Order revisit similar observations at different stages, re-
+quiring history to determine the next operation. Cook Rice
+is particularly challenging: the robot must perform exactly
+two scoop–pour–return cycles, close the lid, and activate
+the cooking switch, despite similar observations recurring
+before the scoops and before lid opening versus switch ac-
+tivation.
+Results.
+Table 1 shows that REARVIEW achieves the
+highest SCS on every task, with an average of 82.1%, 24.3
+points above the strongest baseline, MemoryVLA. SCS re-
+wards both history-dependent decisions and physical ma-
+nipulation, including shared prefixes such as grasping the
+bottle or switch. Consequently, methods without explicit
+memory can obtain substantial stage credit even when their
+subsequent target selection is incorrect. After the cue dis-
+appears, Ψ0, Fast-WAM, and GR00T N1.7 exhibit a prefer-
+ence for the middle cup in Pour Coffee, rather than adapting
+their target choice to the earlier cue.
+MemoryVLA performs well on Collect Switches and
+Retrieve Switches in Order, but exhibits stage-transition er-
+rors in Cook Rice: it may reopen the lid after closing it
+instead of activating the switch, and occasionally performs
+too many or too few scoops. A possible explanation is that
+consolidating history by feature similarity does not directly
+ensure preservation of how many times an operation has
+occurred or which stage has been reached. Visually simi-
+lar events can therefore remain difficult to distinguish when
+they require different continuations.
+4.3. History-Conditioned Behavior
+We test whether changing memory alters behavior while
+holding the current RGB observation, proprioception, in-
+struction, and future key latent fixed at the intervention
+query. Memory is reconstructed by replaying recorded his-
+torical images.
+We evaluate two interventions on Cook
+Rice. The first intervenes upon returning to a3 after one
+completed a3–a5 cycle, testing whether the policy com-
+pletes exactly one additional cycle before closing the lid.
+The second intervenes at a8, testing whether the policy pro-
+ceeds to a9 to activate the start button rather than return-
+ing to a2 to reopen the lid. The robot correctly executes
+the history-consistent continuation in 5/5 trials for each test
+(Fig. 5 in the supplementary material). These results indi-
+cate that the memory learns to retain task-relevant history
+through action supervision, without explicit labels of what
+to remember, helping the policy generate correct actions.
+Intervention details and visualizations are provided in Ap-
+pendix F (Fig. 5).
+4.4. Key-Moment Selection and Memory Writes
+Figure 4(a) visualizes the effective memory write strength
+on Cook Rice. Writes are concentrated in a few slots: two
+slots are rewritten at nearly every step, a few slots are writ-
+ten strongly early in the episode and are rarely written af-
+terwards, and the remaining slots receive only brief, weak
+writes. After the initial phase, the total write strength there-
+fore stays at about two slots per step, and most slots keep
+their contents over long intervals, which is the intended ef-
+fect of selective writes. This behavior emerges without an-
+notations of task stages or relevant historical events, and to-
+gether with the history interventions in Sec. 4.3, it indicates
+that the memory preserves task-relevant history rather than
+overwriting it at every step.
+Figure 4(b) examines which predicted future moment is
+passed to the action policy. Orange borders identify the vi-
+sualizations corresponding to the selected latents. At the
+10.5 s query, the selector chooses latent 2, depicting scoop-
+ing, rather than the final latent in the prediction window. At
+the 12.4 s query, it instead selects latent 5, depicting pour-
+ing. The selected temporal position therefore changes with
+the current operation: the policy receives a scooping target
+in the former case and a pouring target in the latter. This il-
+lustrates the purpose of learned key-moment selection: pro-
+7
+
+
+Figure 4. Selective memory writes and key-moment selection on Cook Rice. (a) Left: input observations, per-slot effective write
+strength gt,n, and total write strength ∑︁
+n gt,n along the task timeline. Two slots are rewritten at nearly every step, a few slots are written
+early and then preserved, and the other slots receive only brief, weak writes. (b) Right: scores and decoded visualizations of the candidate
+future latents at queries made at 10.5 s and 12.4 s. Orange borders mark the selected candidates: latent 2 depicts scooping, whereas latent
+5 depicts pouring, illustrating selection beyond a fixed final-frame rule.
+Table 2. Component ablations on Cook Rice. All variants are
+independently retrained under matched settings.
+Variant
+SCS (%) ↑
+REARVIEW (full)
+82.5
+Final Latent
+63.3
+w/o Key Latent
+62.5
+w/o Memory
+26.7
+w/o Both
+23.3
+viding a stage-appropriate intermediate target rather than
+imposing a fixed prediction endpoint. Together, the two vi-
+sualizations show that REARVIEW keeps most of its mem-
+ory unchanged over long intervals and selects a target for
+the upcoming operation from the predicted future.
+4.5. Component Ablations
+We independently retrain Cook Rice variants under
+matched data, training, and evaluation settings (Table 2).
+Removing memory produces the largest reduction in SCS,
+from 82.5% to 26.7%, while removing the key latent lowers
+it to 62.5%. Final Latent retains memory but replaces the se-
+lected future with the last temporal position of the predicted
+video latent sequence. Its SCS (63.3%) is close to removing
+future conditioning, indicating that the choice of future mo-
+ment matters. During back-and-forth motions, this variant
+sometimes begins returning before reaching the intended
+endpoint. A possible explanation is that the fixed predic-
+tion endpoint has already entered the return phase, making it
+poorly aligned with the approach, contact, or pouring oper-
+ation currently being executed. This behavior is consistent
+with the visualization in Sec. 4.4, where the selected future
+Table 3. Synchronous versus asynchronous execution on a single
+RTX 5090. Lower blocking latency is better.
+Metric
+Sync.
+Async.
+World-model latency (ms)
+935.6
+1056.8
+Action-policy latency (ms)
+100.1
+352.9
+Blocking replanning latency (ms)
+1051.7
+369.8
+Latent age (mean/max, s)
+1.05/1.10
+1.89/2.25
+moment changes with the current operation. Together, these
+results support that the policy uses the selected latent as an
+intermediate target cue.
+4.6. Asynchronous Execution
+We compare synchronous and asynchronous execution us-
+ing the same trained model through offline replay on a sin-
+gle RTX 5090 (Table 3). The synchronous variant waits
+for a new world-model prediction before each policy query;
+the asynchronous variant uses the latest available key latent.
+Asynchronous execution reduces the blocking replanning
+latency from 1051.7 ms to 369.8 ms (64.8%) while increas-
+ing the mean latent age from 1.05 s to 1.89 s. Individual
+module latencies increase under concurrent execution be-
+cause the world model and policy share GPU resources and
+serialize access to the shared VAE encoder. Nevertheless,
+overlapping future prediction with policy execution reduces
+the time each replanning query must wait.
+5. Conclusion
+We presented REARVIEW, a world-action model for long-
+horizon humanoid manipulation under a fixed temporal con-
+8
+
+
+text budget.
+REARVIEW uses selective slot writes to re-
+tain relevant past events and selects one key moment from
+the predicted future for action generation.
+We evaluate
+the approach on five real-world tasks that require retain-
+ing out-of-view cues or disambiguating perceptually similar
+task stages. The results show an improvement of 24.3 per-
+centage points in the average stage-completion score over
+the strongest baseline, while the asynchronous design re-
+duces the blocking replanning latency from 1051.7 ms to
+369.8 ms. These results demonstrate the value of selecting
+task-relevant temporal information rather than conditioning
+the policy on either no history or an indiscriminately grow-
+ing context.
+LLM Usage Statement
+We used ChatGPT (OpenAI) to assist with language editing,
+refinement of related-work descriptions, code refinement,
+and figure presentation. It also checked the consistency of
+notation, terminology, and reported numbers, and fixed La-
+TeX formatting issues. The authors reviewed and verified
+all AI-assisted content and take full responsibility for the
+submitted work.
+References
+[1] Niket Agarwal, Arslan Ali, Maciej Bala, Yogesh Balaji,
+Erik Barker, Tiffany Cai, Prithvijit Chattopadhyay, Yongxin
+Chen, Yin Cui, Yifan Ding, et al.
+Cosmos world foun-
+dation model platform for physical ai.
+arXiv preprint
+arXiv:2501.03575, 2025. 5
+[2] Qingwei Ben, Feiyu Jia, Jia Zeng, Junting Dong, Dahua Lin,
+and Jiangmiao Pang. HOMIE: Humanoid loco-manipulation
+with isomorphic exoskeleton cockpit. In RSS 2025 Workshop
+on Whole-body Control and Bimanual Manipulation: Appli-
+cations in Humanoids and Beyond, 2025. 3
+[3] Yoshua Bengio, Nicholas L´eonard, and Aaron Courville.
+Estimating or propagating gradients through stochastic
+neurons for conditional computation.
+arXiv preprint
+arXiv:1308.3432, 2013. 5
+[4] Johan Bjorck, Fernando Casta˜neda, Nikita Cherniadev,
+Xingye Da, Runyu Ding, Linxi Fan, Yu Fang, Dieter Fox,
+Fengyuan Hu, Spencer Huang, et al. Gr00t n1: An open
+foundation model for generalist humanoid robots.
+arXiv
+preprint arXiv:2503.14734, 2025. 3, 5, 6, 7
+[5] Kevin Black, Noah Brown, Danny Driess, Adnan Esmail,
+Michael Equi, Chelsea Finn, Niccolo Fusai, Lachy Groom,
+Karol Hausman, Brian Ichter, et al. pi 0: A vision-language-
+action flow model for general robot control. arXiv preprint
+arXiv:2410.24164, 2024. 1
+[6] Kevin Black, Mitsuhiko Nakamoto, Pranav Atreya, Homer
+Walke, Chelsea Finn, Aviral Kumar, and Sergey Levine.
+Zero-shot robotic manipulation with pretrained image-
+editing diffusion models.
+In International Conference on
+Learning Representations, 2024. 3, 5
+[7] Kevin Black, Manuel Y. Galliker, and Sergey Levine. Real-
+time execution of action chunking flow policies. In Advances
+in Neural Information Processing Systems, 2025. 6
+[8] Xuxin Cheng, Jialong Li, Shiqi Yang, Ge Yang, and Xiao-
+long Wang. Open-TeleVision: Teleoperation with immersive
+active visual feedback. In Proceedings of The 8th Conference
+on Robot Learning, pages 2729–2749. PMLR, 2024. 3
+[9] Kyunghyun Cho, Bart van Merri¨enboer, Caglar Gulcehre,
+Dzmitry Bahdanau, Fethi Bougares, Holger Schwenk, and
+Yoshua Bengio. Learning phrase representations using RNN
+encoder–decoder for statistical machine translation. In Pro-
+ceedings of the Conference on Empirical Methods in Natural
+Language Processing, pages 1724–1734, 2014. 4
+[10] Yilun Du, Mengjiao Yang, Bo Dai, Hanjun Dai, Ofir
+Nachum, Joshua B. Tenenbaum, Dale Schuurmans, and
+Pieter Abbeel. Learning universal policies via text-guided
+video generation. In Advances in Neural Information Pro-
+cessing Systems, 2023. 3
+[11] Shichao Fan, Kun Wu, Zhengping Che, Xinhua Wang, Di
+Wu, Fei Liao, Ning Liu, Yixue Zhang, Zhen Zhao, Zhiyuan
+Xu, et al. Xr-1: Towards versatile vision-language-action
+models via learning unified vision-motion representations.
+In Proceedings of the International Conference on Machine
+Learning (ICML), 2026. 1
+[12] Zipeng Fu, Qingqing Zhao, Qi Wu, Gordon Wetzstein, and
+Chelsea Finn. HumanPlus: Humanoid shadowing and imita-
+tion from humans. In Proceedings of The 8th Conference on
+Robot Learning, pages 2828–2844. PMLR, 2024. 3
+[13] Anirudh Goyal, Alex Lamb, Jordan Hoffmann, Shagun
+Sodhani, Sergey Levine, Yoshua Bengio, and Bernhard
+Sch¨olkopf. Recurrent independent mechanisms. In Inter-
+national Conference on Learning Representations, 2021. 3
+[14] Tairan He, Zhengyi Luo, Xialin He, Wenli Xiao, Chong
+Zhang, Weinan Zhang, Kris M. Kitani, Changliu Liu, and
+Guanya Shi. OmniH2O: Universal and dexterous human-to-
+humanoid whole-body teleoperation and learning. In Pro-
+ceedings of The 8th Conference on Robot Learning, pages
+1516–1540. PMLR, 2024. 3
+[15] Edward J Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-
+Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu Chen.
+LoRA: Low-rank adaptation of large language models. In In-
+ternational Conference on Learning Representations, 2022.
+5
+[16] Yucheng Hu, Yanjiang Guo, Pengchao Wang, Xiaoyu Chen,
+Yen-Jen Wang, Jianke Zhang, Koushil Sreenath, Chaochao
+Lu, and Jianyu Chen. Video prediction policy: A generalist
+robot policy with predictive visual representations. In Pro-
+ceedings of the 42nd International Conference on Machine
+Learning, pages 24328–24346. PMLR, 2025. 1, 3
+[17] Yingdong Hu, Haodong Zhu, Boyuan Zheng, Yihang Hu,
+Tong Zhang, Zunhao Chen, Junming Zhao, Ruiqian Nai,
+and Yang Gao.
+OpenHLM: An empirical recipe for
+whole-body humanoid loco-manipulation.
+arXiv preprint
+arXiv:2606.22174, 2026. 1, 3
+[18] Andrew Jaegle, Felix Gimeno, Andy Brock, Oriol Vinyals,
+Andrew Zisserman, and Joao Carreira. Perceiver: General
+perception with iterative attention.
+In Proceedings of the
+9
+
+
+38th International Conference on Machine Learning, pages
+4651–4664. PMLR, 2021. 4
+[19] Eric Jang, Shixiang Gu, and Ben Poole. Categorical repa-
+rameterization with Gumbel-softmax. In International Con-
+ference on Learning Representations, 2017. 5
+[20] Dinesh Jayaraman, Frederik Ebert, Alexei A. Efros, and
+Sergey Levine.
+Time-agnostic prediction: Predicting pre-
+dictable video frames.
+In International Conference on
+Learning Representations, 2019. 3
+[21] Haoran Jiang, Jin Chen, Qingwen Bu, Li Chen, Modi Shi,
+Yanjie Zhang, Delong Li, Chuanzhe Suo, Hongyang Li, et al.
+Wholebodyvla: Towards unified latent vla for whole-body
+loco-manipulation control. In International Conference on
+Learning Representations, 2026. 1, 3
+[22] Yunfan Jiang, Yevgen Chebotar, Ruijie Zheng, Fengyuan
+Hu, Yunhao Ge, Jimmy Wu, Tianyuan Dai, Scott Reed, Li
+Fei-Fei, Yuke Zhu, and Linxi Jim Fan. RoboTTT: Context
+scaling for robot policies. arXiv preprint arXiv:2607.15275,
+2026. 1, 3
+[23] Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, Ted Xiao,
+Ashwin Balakrishna, Suraj Nair, Rafael Rafailov, Ethan P
+Foster, Pannag R Sanketi, Quan Vuong, Thomas Kollar,
+Benjamin Burchfiel, Russ Tedrake, Dorsa Sadigh, Sergey
+Levine, Percy Liang, and Chelsea Finn.
+OpenVLA: An
+open-source vision-language-action model. In Proceedings
+of The 8th Conference on Robot Learning, pages 2679–2713.
+PMLR, 2025. 1
+[24] Moo Jin Kim, Yihuai Gao, Tsung-Yi Lin, Yen-Chen Lin,
+Yunhao Ge, Grace Lam, Percy Liang, Shuran Song, Ming-
+Yu Liu, Chelsea Finn, and Jinwei Gu. Cosmos Policy: Fine-
+tuning video models for visuomotor control and planning.
+In International Conference on Learning Representations,
+2026. 1, 3
+[25] Lin Li, Qihang Zhang, Yiming Luo, Shuai Yang, Ruilin
+Wang, Luyao Zhang, Mingrui Yu, Zelin Gao, Nan Xue, Boyu
+Zhou, Xing Zhu, Mingyu Ding, Yujun Shen, and Yinghao
+Xu. Causal world modeling for robot control. In Proceed-
+ings of Robotics: Science and Systems, Sydney, Australia,
+2026. 1, 3, 6
+[26] Yaron Lipman, Ricky T. Q. Chen, Heli Ben-Hamu, Maxi-
+milian Nickel, and Matt Le. Flow matching for generative
+modeling. In International Conference on Learning Repre-
+sentations, 2023. 5
+[27] Francesco Locatello,
+Dirk Weissenborn,
+Thomas Un-
+terthiner, Aravindh Mahendran, Georg Heigold, Jakob
+Uszkoreit, Alexey Dosovitskiy, and Thomas Kipf. Object-
+centric learning with slot attention. In Advances in Neural
+Information Processing Systems, 2020. 3, 4
+[28] Jing Lyu, Shuanghao Bai, Runze Xiao, Zhenyu Liao, Wenx-
+ing Tan, Zihan Tang, Ruochuan Shi, Cheng Peng, Yuheng
+Ji, Yihao Wang, Badong Chen, Pengwei Wang, Zhongyuan
+Wang, and Xiaoguang Zhao. DIDO: Distilling interaction-
+centric dynamics into one-step denoising for world action
+models. arXiv preprint arXiv:2609.15570, 2026. 2, 3
+[29] Chris J. Maddison, Andriy Mnih, and Yee Whye Teh. The
+concrete distribution: A continuous relaxation of discrete
+random variables. In International Conference on Learning
+Representations, 2017. 5
+[30] Maxime Oquab, Timoth´ee Darcet, Th´eo Moutakanni, Huy
+Vo, Marc Szafraniec, Vasil Khalidov, Pierre Fernandez,
+Daniel Haziza, Francisco Massa, Alaaeldin El-Nouby, et al.
+Dinov2: Learning robust visual features without supervision.
+arXiv preprint arXiv:2304.07193, 2023. 1
+[31] Tej Deep Pala, Navonil Majumder, Bryce Goh, Raphael Yee,
+Jianfei Yang, Liming Chen, and Soujanya Poria.
+Mem-
+Bodied: Recurrent associative memory for vision-language-
+action models. arXiv preprint arXiv:2609.28256, 2026. 1,
+3
+[32] Karl Pertsch, Oleh Rybkin, Jingyun Yang, Shenghao Zhou,
+Konstantinos G. Derpanis, Kostas Daniilidis, Joseph J. Lim,
+and Andrew Jaegle. Keyframing the future: Keyframe dis-
+covery for visual prediction and planning. In Proceedings of
+the 2nd Conference on Learning for Dynamics and Control,
+pages 969–979. PMLR, 2020. 3
+[33] Rutav Shah,
+Rajat Kumar Jenamani,
+Xiaohan Zhang,
+Lingfeng Sun, Roberto Mart´ın-Mart´ın, Yuke Zhu, Deva Ra-
+manan, and Karl Schmeckpeper. Scaling short-term memory
+of visuomotor policies for long-horizon tasks. arXiv preprint
+arXiv:2606.16178, 2026. 1, 3
+[34] Rutav Shah, Yisu Li, Femi Bello, Yuke Zhu, and Roberto
+Mart´ın-Mart´ın.
+Memory retrieval in visuomotor poli-
+cies for long-horizon robot control.
+arXiv preprint
+arXiv:2606.25136, 2026. 1, 3
+[35] Wenxin Shao, Siqi Chai, Kun Li, Kerou Zhang, Xinzhou
+Jiang, Wei Xu, and Qiang Liu. Humanoid loco-manipulation
+with discrete VLA model. arXiv preprint arXiv:2609.35709,
+2026. 3
+[36] Hao Shi, Weiye Li, Bin Xie, Yulin Wang, Renping Zhou,
+Tiancai Wang, Xiangyu Zhang, Ping Luo, and Gao Huang.
+MemoryVLA++: Temporal modeling via memory and imag-
+ination in vision-language-action models.
+arXiv preprint
+arXiv:2606.09827, 2026. 1, 2, 3
+[37] Hao Shi, Bin Xie, Yingfei Liu, Lin Sun, Fengrong Liu, Tian-
+cai Wang, Erjin Zhou, Haoqiang Fan, Xiangyu Zhang, and
+Gao Huang. MemoryVLA: Perceptual-cognitive memory in
+vision-language-action models for robotic manipulation. In
+The Fourteenth International Conference on Learning Rep-
+resentations, 2026. 1, 2, 3, 6, 7
+[38] Max Sobol Mark, Jacky Liang, Maria Attarian, Chuyuan Fu,
+Debidatta Dwibedi, Aviral Kumar, and Dhruv Shah. BPP:
+Long-context robot imitation learning by focusing on key
+history frames. arXiv preprint arXiv:2602.15010, 2026. 1, 3
+[39] Ajay Sridhar, Jennifer Pan, Satvik Sharma, and Chelsea
+Finn. Scaling up memory for robotic control via experience
+retrieval. In International Conference on Learning Repre-
+sentations, pages 97142–97166, 2026. 1, 3
+[40] Marcel Torne, Karl Pertsch, Homer Walke, Kyle Vedder,
+Suraj Nair, Brian Ichter, Allen Z. Ren, Haohuan Wang, Ji-
+aming Tang, Kyle Stachowicz, Karan Dhabalia, Michael
+Equi, Quan Vuong, Jost Tobias Springenberg, Sergey
+Levine, Chelsea Finn, and Danny Driess. MEM: Multi-scale
+embodied memory for vision language action models. arXiv
+preprint arXiv:2603.03596, 2026. 1, 3
+[41] Songlin Wei, Hongyi Jing, Boqian Li, Zhenyu Zhao, Jia-
+geng Mao, Zhenhao Ni, Sicheng He, Jie Liu, Xiawei Liu,
+10
+
+
+Kaidi Kang, et al. Ψ0: An open foundation model towards
+universal humanoid loco-manipulation.
+In Proceedings of
+Robotics: Science and Systems, 2026. 1, 3, 6, 7
+[42] Hongtao Wu, Ya Jing, Chilam Cheang, Guangzeng Chen,
+Jiafeng Xu, Xinghang Li, Minghuan Liu, Hang Li, and Tao
+Kong. Unleashing large-scale video generative pre-training
+for visual robot manipulation. In International Conference
+on Learning Representations, 2024. 1, 3
+[43] Haoru
+Xue,
+Xiaoyu
+Huang,
+Dantong
+Niu,
+Qiayuan
+Liao, Thomas Kragerud, Jan Tommy Gravdahl, Xue Bin
+Peng, Guanya Shi, Trevor Darrell, Koushil Sreenath, and
+Shankar Sastry.
+LeVERB: Humanoid whole-body con-
+trol with latent vision-language instruction. arXiv preprint
+arXiv:2506.13751, 2025. 1, 3
+[44] Seonghyeon Ye, Yunhao Ge, Kaiyuan Zheng, Shenyuan
+Gao,
+Sihyun
+Yu,
+George
+Kurian,
+Suneel
+Indupuru,
+You Liang Tan, Chuning Zhu, Jiannan Xiang, et al. World
+action models are zero-shot policies. In ICLR 2026 the 2nd
+Workshop on World Models: Understanding, Modelling and
+Scaling, 2026. 1, 3
+[45] Tianyuan Yuan, Zibin Dong, Yicheng Liu, and Hang Zhao.
+Fast-wam: Do world action models need test-time future
+imagination?
+arXiv preprint arXiv:2603.16666, 2026. 2,
+3, 6, 7
+[46] Yanjie Ze, Zixuan Chen, Joao Pedro Araujo, Zi ang Cao,
+Xue Bin Peng, Jiajun Wu, and Karen Liu. TWIST: Teleoper-
+ated whole-body imitation system. In 9th Annual Conference
+on Robot Learning, 2025. 3
+[47] Yanjie Ze, Zixuan Chen, Wenhao Wang, Tianyi Chen, Xi-
+alin He, Ying Yuan, Xue Bin Peng, and Jiajun Wu. Gener-
+alizable humanoid manipulation with 3D diffusion policies.
+In IEEE/RSJ International Conference on Intelligent Robots
+and Systems, 2025. 3
+[48] Bowei Zhang, Qiyao Zhang, Shuanghao Bai, Xinhua Wang,
+Meng Li, Yilei Wang, Leiwang Zhang, Jian Tang, Lu Zhou,
+Lei Sun, and Zhengping Che. WholebodyWAM: Learning
+whole-body world action models with scalable motion pri-
+ors. In CoRL 2026 Workshop on The Action Gap: Large
+Generative Models Learn Rich Knowledge, 2026. 3
+[49] Rui Zhong, Yizhe Sun, Junjie Wen, Jinming Li, Chuang
+Cheng, Wei Dai, Zhiwen Zeng, Huimin Lu, Yichen Zhu,
+and Yi Xu. HumanoidExo: Scalable whole-body humanoid
+manipulation via wearable exoskeleton.
+arXiv preprint
+arXiv:2510.03022, 2025. 3
+11
+
+
+REARVIEW: A Memory-Augmented World-Action Model with Key-Moment
+Lookahead for Humanoid Whole-Body Manipulation
+Supplementary Material
+A. Streaming Memory: Additional Details
+We use N = 32 slots of width d and index them by n. At
+the start of an episode, every slot holds the same learned
+vector, and all fill levels are zero. E ∈RN×d stacks the
+slot identity embeddings.
+Compression.
+Nc = 8 learnable queries cross-attend to
+the visual features of the latest 20-frame chunk Ct and re-
+turn the chunk tokens Xt ∈RNc×d. The visual features are
+extracted by a frozen DINOv2 ViT-S/14 encoder [30].
+Joint encoding.
+The two Transformer encoder layers take
+the concatenation [Mt−1 + E; Xt] as input. The outputs at
+the slot positions form ¯
+Mt, and the outputs at the chunk
+positions form ¯Xt. Without slot identity embeddings, iden-
+tically initialized slots would remain symmetric and receive
+identical updates. Here, E denotes the learned slot iden-
+tity embeddings, which distinguish the identically initial-
+ized slots during joint encoding.
+Routing weights.
+For each encoded chunk token ¯xt,i, the
+learned router produces a score st,in for each slot n. These
+scores are normalized across the N slots using a softmax:
+Rt,in =
+exp(st,in)
+∑︁N
+n′=1 exp(st,in′)
+.
+(10)
+Thus, each token distributes its routing mass across the
+slots, with ∑︁N
+n=1 Rt,in = 1. For numerical stability, we
+add ϵ = 10−6 to rt,n in the denominator of Eq. (2).
+Fill level.
+The fill level accumulates the write strength gt
+of Eq. (3):
+ut = ut−1 + (1 −ut−1) ⊙gt.
+(11)
+Since gt ∈[0, 1]N, the fill level stays in [0, 1], grows when
+a slot is written, and never decreases.
+Readout.
+The readout is a cross-attention from Nh = 32
+learnable queries to the slots. Let at,jn be the standard at-
+tention logit between query j and slot n. Adding log ut,n to
+this logit gives the attention weights
+αt,jn =
+ut,n exp(at,jn)
+∑︁
+n′ ut,n′ exp(at,jn′),
+(12)
+so a slot with zero fill level receives no weight. In practice,
+u is clipped at a small positive value before the logarithm.
+Fill regularizer.
+Lfill is defined in Eq. (5) and weighted
+by λfill in Eq. (9). It penalizes the current write strength
+in proportion to the slot’s previous fill level, discouraging
+repeated overwrites and favoring less-filled slots. The stop-
+gradient operator treats the previous fill level as a fixed cost
+coefficient, preventing gradients through this factor from
+modifying earlier fill updates.
+This is a soft preference
+rather than a hard constraint: filled slots can still be updated
+when doing so benefits the action objective.
+Cost.
+Each write processes N +Nc tokens, and each read-
+out attends to N slots. Both costs are constant over the
+episode. In contrast, a key-value cache of all past frames
+grows linearly with time, and so does the cost of attending
+to it.
+B. Key-Moment Selection: Additional Details
+Each predicted latent frame ˆzk is a grid of P tokens in the
+latent space of the video encoder, and µk is the average over
+these tokens. The world model keeps its original objective
+Lwm on all F frames, with ground-truth future frames en-
+coded into the same latent space as targets, and the action
+loss also back-propagates into its LoRA parameters through
+the selected latent z⋆
+t (Sec. 3.4). Before being passed to the
+policy, the selected latent frame is resampled from its orig-
+inal spatial tokens into 64 tokens using learnable queries.
+No latent is decoded during control. The Gumbel tempera-
+ture is parameterized as γ = exp(ρ), where ρ is a learnable
+scalar initialized to zero, giving an initial temperature of
+1.0. No predefined annealing schedule is used. The scoring
+MLP uses one hidden layer of width 32 with a GELU acti-
+vation and outputs a scalar score for each candidate frame.
+µ−1 is the spatial-token average of the observed latent one
+temporal step before the current observation.
+C. Policy and Training Details
+Action sampling.
+At test time, the action head integrates
+vθ in Eq. (8) from τ = 0 to τ = 1, starting from Gaussian
+noise. We use four explicit Euler steps with a uniform step
+size of ∆τ = 0.25.
+Training sequences.
+Each training sample includes a
+variable-length sequence of consecutive 20-frame history
+chunks from the same episode. Chunks are aligned to the
+beginning of the episode, and only complete chunks pre-
+ceding the sampled policy query are used; any trailing in-
+1
+
+
+Table 4. Main hyperparameters of REARVIEW.
+Part
+Setting
+Value
+Memory
+number of slots N
+32
+frames per history chunk
+20
+chunk tokens Nc
+8
+history tokens Nh
+32
+World model observed frames To
+8
+future latent frames F
+5
+spatial tokens per frame P
+2880 (40 × 72)
+Key moment Gumbel temperature γ
+learnable,
+initially 1.0
+Policy
+action chunk length K
+100
+executed commands per query
+40
+Euler integration steps
+4
+Training
+world-model loss weight λwm
+0.05
+fill-loss weight λfill
+0.01
+optimizer
+AdamW
+action-head learning rate
+1 × 10−4
+base learning rate
+2.5 × 10−5
+global batch size
+16
+training steps per task
+80,000
+complete chunk is excluded. During training, memory is
+initialized independently for each sample and reconstructed
+by processing these chunks chronologically with the cur-
+rent parameters of the history-processing and memory mod-
+ules.
+This avoids reusing memory states computed with
+outdated parameters.
+Gradients propagate across chunks
+without detaching the recurrent memory state, allowing the
+action loss at the sampled query to supervise earlier mem-
+ory writes.
+During inference, model parameters remain
+fixed, and memory is updated incrementally as new com-
+plete history chunks become available, without reprocess-
+ing the entire history at each policy query. The Cosmos
+VAE is frozen, while the world model is fine-tuned with
+LoRA as described in Sec. 3.4.
+Hyperparameters.
+Table 4 lists the main settings. F de-
+notes the number of future latent frames, and P denotes the
+number of spatial tokens per latent frame. The base learning
+rate applies to trainable parameters outside the action head.
+D. Asynchronous Execution Details
+Execution schedule.
+The asynchronous schedule in
+Sec. 3.5 uses separate world-model and policy loops con-
+nected by a single-entry key-latent buffer. Each entry stores
+the selected latent, the identifier and timestamp of its source
+observation, and its publication timestamp. A completed
+prediction replaces the previous entry rather than joining a
+queue. Policy queries begin after the first key latent be-
+comes available. Thereafter, each query combines the lat-
+est available key latent with the current observation, robot
+state, and history tokens, without waiting for a fresh pre-
+diction. The same latent may serve multiple queries. Its
+source observation must not be later than the current policy
+observation.
+The loops use separate CUDA streams, while access to
+the shared VAE encoder is serialized. Consequently, avoid-
+ing a wait for a new prediction does not eliminate contention
+for shared GPU resources.
+Timing protocol.
+For the comparison in Sec. 4.6, both
+schedules use the same trained weights, sampling settings,
+and a single NVIDIA RTX 5090. Observations are supplied
+at 30 Hz. For each execution mode, we perform three re-
+peated runs, each with 30 warm-up policy queries followed
+by 200 timed policy queries. The initial wait for the first
+key latent is excluded from the reported statistics.
+Real-world evaluation protocol.
+We additionally evalu-
+ate both execution modes on the physical robot. Each mode
+is evaluated in 12 physical rollouts for each of the five tasks,
+using the same initial object layouts and target-condition
+allocation. Both modes use identical trained weights and
+differ only in their execution schedules. SCS is computed
+following the protocol in Appendix E.4.
+Metric definitions.
+World-model latency spans the start
+of a prediction job to publication of its selected key la-
+tent. Action-policy latency spans policy-job start to com-
+pletion, including memory processing and shared-encoder
+waiting, but excluding any wait for a new world-model pre-
+diction before the policy job starts. Blocking replanning la-
+tency spans publication of the current observation to action-
+chunk output. Key-latent age spans publication of the la-
+tent’s source observation to that same action-chunk output.
+Thus, latent age includes prediction and subsequent reuse,
+rather than measuring only time since latent publication.
+Aggregation and results.
+Mean latencies are computed
+within each run and then averaged across runs. Maximum
+latent age is the largest value across all measured queries.
+As reported in Table 3, asynchronous execution reduces
+mean blocking replanning latency from 1051.7 ms to 369.8
+ms (64.8%), while mean latent age increases from 1.05 s to
+1.89 s. The maximum latent ages are 1.10 s and 2.25 s for
+synchronous and asynchronous execution, respectively.
+In the physical evaluation, the unweighted average SCS
+across the five tasks is 83.8% for synchronous execution
+and 82.1% for asynchronous execution, corresponding to
+a difference of 1.7 percentage points. These results indi-
+cate that asynchronous execution achieves a similar level
+2
+
+
+Table 5. Real-world demonstration counts.
+Task
+Demonstrations
+Cook Rice
+100
+Collect Switches
+99
+Retrieve Switches in Order
+100
+Pour Coffee
+120
+Place Switch
+200
+Total
+619
+of task-completion performance under the evaluated condi-
+tions while substantially reducing blocking replanning la-
+tency.
+E. Experimental Setup and Evaluation Details
+E.1. Real-World Platform and Training
+Robot platform.
+Experiments are conducted on a Tien
+Kung humanoid in a real-world tabletop setting. At each
+policy query, the inputs comprise 640×480 egocentric RGB
+images, a natural-language instruction, and proprioception.
+Images and robot trajectories are recorded at 30 Hz. Across
+all tasks, the 32-dimensional proprioceptive state contains
+seven joint positions per arm, six joint positions per hand,
+and a six-dimensional pelvis pose. The pelvis pose com-
+prises three translational components and three rotational
+components expressed as roll, pitch, and yaw. Each 22-
+dimensional action contains seven joint commands per arm,
+one command per hand, and a pelvis command in the same
+six-dimensional representation.
+The low-level controller
+executes these commands at the joint level. Our action ex-
+pert predicts 100 commands and executes the first 40 before
+replanning.
+Demonstrations.
+We collect 619 demonstrations across
+five real-world tasks through teleoperation.
+Per-task
+demonstration counts are reported in Table 5. The demon-
+strations contain no stage, subtask, repetition, relevant-
+history, or key-moment annotations. All compared methods
+use the same task demonstrations and preprocessing.
+Training configuration.
+We train one policy per task for
+80,000 steps on eight NVIDIA A100 GPUs. The per-device
+batch size is two, giving a global batch size of 16. The train-
+ing objective and optimization settings are provided in Ap-
+pendix C and Table 4. Table 6 summarizes the model and
+data configuration. No policy receives stage labels or sub-
+task boundaries. Ground-truth future frames provide world-
+model supervision during training and are not supplied as
+policy observations during inference.
+Table 6. Training and inference configuration of REARVIEW on
+the real-world tasks.
+Setting
+Value
+World model
+Cosmos-Predict2-2B-
+Video2World
+History features
+Frozen DINOv2
+Frames per history chunk
+20
+Memory slots
+32
+History tokens
+32
+Resampled key-latent tokens
+64
+Training steps per task
+80,000
+Training hardware
+8× NVIDIA A100
+Global batch size
+16
+State/action dimensions
+32/22
+Predicted/executed commands
+100/40
+Recording frequency
+30 Hz
+E.2. Baseline Training and Adaptation
+We fine-tune the four baselines introduced in Sec. 4.1 on the
+same task demonstrations. Evaluation follows the protocol
+in Appendix E.4.
+MemoryVLA.
+We initialize from the OpenVLA-7B
+checkpoint and fine-tune the vision and language backbones
+together with the memory and action modules. The learning
+rate is 2×10−5, the global batch size is 64, and the training
+budget is 60,000 steps. The memory length is set to 16.
+GR00T N1.7.
+We initialize from GR00T-N1.7-3B and
+register the robot through an embodiment-specific modal-
+ity configuration. The vision and language backbones are
+frozen, while the multimodal projector and diffusion action
+head are fine-tuned. The learning rate is 10−4, the global
+batch size is 32, and the training budget is 50,000 steps.
+Fast-WAM.
+All tasks use 32-dimensional proprioceptive
+states and 22-dimensional actions.
+Training uses eight
+GPUs with a per-device batch size of two and a budget of
+500,000 steps.
+Ψ0.
+We initialize from a pretrained Ψ0 checkpoint and
+fine-tune the action expert while keeping the vision-
+language backbone frozen. The learning rate is 10−4 with a
+cosine schedule and 1,000 warm-up steps. The batch size is
+eight, and the training budget is 60,000 steps.
+E.3. Task Design and Stage Definitions
+Out-of-view cue tasks.
+These tasks use visual pointing
+cues to specify the destination of a pouring or placement
+3
+
+
+operation. The cue is absent during subsequent transport to
+the indicated destination.
+Pour Coffee (5 or 7 stages). To evaluate the policy’s abil-
+ity to select targets based on earlier pointing cues
+and perform consecutive operations, each rollout com-
+prises multiple pouring cycles under the same evalua-
+tion protocol. Of the 12 rollouts, six require two pours
+and six require three pours. Before each pour, a human
+points to a randomly selected cup among the three can-
+didates and withdraws the cue before the robot lifts the
+coffee bottle.
+A grasp-and-lift stage requires a stable lift of the bot-
+tle. A pour-and-return stage requires moving the bot-
+tle to the currently indicated cup, completing the pour,
+restoring the bottle upright, and placing it back on the
+table with the grasp released.
+Two pours (5 stages): P1, grasp and lift; P2, first pour
+and return; P3, grasp and lift again; P4, second pour
+and return; P5, return to the predefined ready posture
+and stop.
+Three pours (7 stages): P1, grasp and lift; P2, first
+pour and return; P3, grasp and lift again; P4, second
+pour and return; P5, grasp and lift again; P6, third pour
+and return; P7, return to the predefined ready posture
+and stop.
+Place Switch (4 or 5 stages). A human initially points to
+either the red container on the robot’s left or the gray
+container on its right. The cue is withdrawn before the
+robot transports the switch to the indicated container.
+Both target conditions share the first two stages. S1,
+grasp the switch: the robot turns toward the right-side
+source location, bends forward, and lowers its body
+to establish a stable grasp of the switch. S2, lift and
+stand upright: the robot lifts the switch clear of its
+support and returns to an upright posture while main-
+taining the grasp.
+For the left red container, three further stages are
+scored. S3, turn toward the target: the robot rotates
+its torso toward the red container while holding the
+switch. S4, position above the container: the robot
+transports the held switch to a placement configuration
+above the red container. S5, release: the robot releases
+the switch so that it remains inside the red container.
+For the right gray container, two further stages are
+scored. S3, position above the container: the robot
+transports the held switch to a placement configura-
+tion above the gray container. S4, release: the robot
+releases the switch so that it remains inside the gray
+container.
+A correct target decision followed by execution failure
+receives half credit for the affected stage; selecting the
+wrong target or continuation receives zero.
+Aliased-stage tasks.
+These tasks revisit similar RGB ob-
+servations and robot states at different points in the roll-
+out, while the correct continuation depends on the preced-
+ing task history.
+Cook Rice (5 stages). R1, open the lid: the robot opens
+the rice-cooker lid at position 1. Full credit requires
+the lid to reach and remain in the open configuration
+required for scooping. R2, first scoop: the robot picks
+up the cup, scoops rice, pours it into the cooker, puts
+the cup down, and returns to the scoop-ready configu-
+ration. R3, second scoop: it repeats the scoop–pour–
+return cycle once. R4, close the lid: after exactly two
+scoops, the robot fully closes the lid. R5, start cook-
+ing: after returning to its ready posture, the robot acti-
+vates the cooking switch and changes it to the cooking
+state. The initial state a1 and the post-closure state a8
+have similar observations but require opening the lid
+and pressing the start button, respectively. The a3 and
+a6 observations are also similar, while their subsequent
+continuations differ according to completed progress.
+Collect Switches (2 stages). C1, collect switch 1:
+the
+robot retrieves the right-side switch and places it in
+the front-right container. C2, collect switch 2: it re-
+trieves the left-side switch and places it in the left con-
+tainer. Both stages begin from similar camera observa-
+tions and robot configurations, and switch 1 is initially
+outside the common forward view. Selecting the cor-
+rect switch and destination but failing to complete the
+grasp or placement receives half credit; selecting the
+previously collected switch or the wrong container re-
+ceives zero.
+Retrieve Switches in Order (3 stages). O1–O3
+require
+retrieving the first, second, and third switch in the
+predefined order and placing each one in the front
+collection bin.
+After each placement, the removed
+switch is replenished, and the robot returns to a similar
+initial configuration, so three similar switches are
+again visible at the beginning of the next stage. For
+each stage, selecting the correct switch but failing to
+complete the grasp, transport, or placement receives
+half credit; selecting a switch at a different order
+position receives zero. Stopping after O3 is not scored
+as an additional stage, and beginning a fourth retrieval
+does not change the O1–O3 stage scores.
+All three retrievals are illustrated in Fig. 3; the com-
+mon pre-grasp observation is shown once.
+4
+
+
+Figure 5. History-conditioned behavior on Cook Rice. Each row illustrates a test under a specified memory condition, with the current
+observation and two possible continuations. Green check marks denote correct, history-consistent continuations (5/5), while red crosses
+denote incorrect actions (0/5).
+E.4. Stage-Based Scoring
+Evaluation protocol.
+Each method undergoes 12 physi-
+cal rollouts per task from the same initial object layouts,
+following Appendix E.3. Before each pour, a target cup is
+randomly selected, with balanced counts across the three
+cups over all prescribed pours. Each Place Switch target
+is assigned six rollouts. Rollouts end at the prescribed ter-
+minal condition, an unrecoverable failure, or an operator’s
+safety stop.
+Stage scores.
+Each stage receives zero for an incorrect or
+absent decision, 0.5 for a correct decision followed by exe-
+cution failure, and one for successful physical completion.
+The decision concerns the selected object, target, or contin-
+uation, while physical completion follows the task-specific
+criteria in Appendix E.3.
+Failure handling.
+Unreachable stages receive zero.
+In
+Cook Rice only, if R1 fails, it receives zero and an oper-
+ator opens the lid to the predefined R2 entry configuration.
+R2–R5 are scored from subsequent autonomous execution.
+No other corrective intervention is used.
+Aggregation.
+For rollout r of task τ, let Kr,τ denote the
+number of stages prescribed by its test condition, and let
+sr,τ,k ∈{0, 0.5, 1} be the score of stage k. The prescribed
+stage count remains unchanged if the rollout terminates
+early. The Stage-Completion Score is
+SCSr,τ = 100
+Kr,τ
+Kr,τ
+∑︂
+k=1
+sr,τ,k.
+(13)
+Task SCS is the mean over its 12 rollouts, with each rollout
+receiving equal weight. “Cue Avg.” averages Pour Coffee
+and Place Switch; “Stage Avg.” averages Cook Rice, Col-
+lect Switches, and Retrieve Switches in Order. “All Avg.”
+is the unweighted mean over all five tasks.
+E.5. Component Ablations
+The full model and four variants are independently retrained
+on Cook Rice using the same demonstrations and number
+of training steps. Each is evaluated in 12 physical rollouts
+under matched conditions, following the SCS rubric in Ap-
+pendix E.4.
+Variant definitions.
+w/o Memory and w/o Key Latent
+remove the history-memory and future-latent branches and
+their output tokens, respectively; w/o Both removes both.
+Removed tokens are omitted rather than replaced with zero
+or learnable placeholders.
+The remaining branches and
+action-head architecture are unchanged. Final Latent re-
+tains memory but replaces learned temporal selection with
+the last predicted latent frame. All spatial tokens of that
+frame undergo the same projection and token-resampling
+procedure as the selected latent.
+5
+
+
+Table 7. History-conditioned continuation tests on Cook Rice. The last two columns report the proportions of trials in which the robot
+performs incorrect actions or completes the correct, history-consistent continuation. Each test comprises five physical trials.
+Current state
+History
+used
+to
+reconstruct
+memory
+History-consistent continuation
+Incorrect actions
+Correct actions
+Scoop-ready state a3
+Lid opening followed by ex-
+actly one complete scoop–pour–
+return cycle
+Exactly one additional cycle,
+followed by lid closure
+0/5
+5/5
+Post-closure state a8
+Lid
+opening,
+two
+complete
+scoop–pour–return cycles, and
+lid closure
+Press the start button rather than
+reopen the lid
+0/5
+5/5
+F. History Intervention on Cook Rice
+As shown in Fig. 3(a), Cook Rice revisits similar visual ob-
+servations and proprioceptive states at different task stages,
+while the correct continuation depends on prior progress.
+Here, we provide details of the two memory interventions
+introduced in Sec. 4.3.
+Intervention protocol.
+For each test, we provide a speci-
+fied memory condition and examine the robot’s subsequent
+behavior, as shown in Fig. 5. The figure illustrates the inter-
+vention setup for each test under a specified memory con-
+dition, contrasting the history-consistent continuation with
+an incorrect alternative. At the designated test state, we re-
+place the robot’s memory with that reconstructed from the
+specified recorded history, while retaining the other policy
+inputs obtained at that state. During subsequent physical
+execution, memory continues to update with new observa-
+tions.
+Remaining scooping cycles.
+The first intervention takes
+place at the scoop-ready state a3, with memory recon-
+structed from the history up to the return to a3 after one
+completed a3–a5 cycle. Memory is reconstructed by re-
+playing a recorded sequence of lid opening followed by ex-
+actly one complete scoop–pour–return cycle. The correct
+continuation is to complete exactly one additional cycle and
+then close the lid, rather than perform two additional cycles.
+Opening versus starting.
+The second intervention takes
+place at the post-closure state a8, whose RGB observation
+and proprioceptive state are similar to those of the initial
+state a1. Memory is reconstructed by replaying recorded
+images of lid opening, two completed scoop–pour–return
+cycles, and lid closure. The correct continuation is to pro-
+ceed to a9 and press the start button, rather than return to a2
+to reopen the lid.
+Evaluation and results.
+Each intervention is evaluated
+in five physical trials.
+A trial is successful only if the
+robot physically completes the specified history-consistent
+continuation. Incorrect or absent decisions count as fail-
+ures.
+The robot completes the history-consistent contin-
+uation (green check marks) in all five trials of each test,
+with no instances of the illustrated incorrect alternative (red
+crosses; Fig. 5; Table 7).
+6

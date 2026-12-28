@@ -1,0 +1,1013 @@
+Linker-IRIS: Imagined References for Interaction
+Synthesis
+Tongyu Wei‡†
+Siyuan Zhang‡
+Xuetao Xing∗
+Huaxia Xia
+‡ Co-first authors
+† Project Lead
+∗Corresponding Author (xuetao@linkerbot.cn)
+Dexterous manipulation demands semantic understanding, geometric planning, and fast contact control
+at once. The emerging System2–System1–System0 stack meets these demands by layering a slow
+System2 VLM, a fast System0 contact loop, and a learned System1 visuomotor policy—a VLA or
+world-action model (WAM)—that supplies the trajectory in between. Training System1 can require
+substantial robot interaction data, and generalization to unfamiliar dexterous contact configurations
+remains challenging. However, removing System1 would place this burden directly on the foundation
+model: the high-dimensional gesture space of a dexterous hand remains challenging to control reliably
+by mapping language and pixels directly to finger motion. We introduce Linker-IRIS, an embodiment-
+pluggable two-layer architecture that supports dexterous hands and parallel-jaw grippers across both
+RGB-D and multi-view RGB camera configurations; it removes System1 and separates planning
+from contact control across an explicit action boundary. The core of System2, the Robot Usage
+Agent, is task-keyframe generation. It turns high-DoF hand control into an object-conditioned visual
+intermediate: a planning model proposes alternative contact strategies, an image-generation model
+produces anthropomorphic task keyframes that encode the hand posture and its functional contact
+locus, and a selector ranks them for physical search. Keyframes show where a hand (H) meets an object
+(O) in H→O. For a hand holding an object (HO), they also show the object’s contact with a target or
+support (HO→O). These keyframes let the foundation model reason at the granularity of gesture and
+contact locus rather than directly regressing finger joints. System2 also reconstructs a calibrated 3D
+scene, searches for physically valid contact states under kinematics, reachability, collision, and contact
+stability, and maps the selected keyframe to embodiment-specific arm–hand action chunks. Generated
+images supply only gesture and contact priors. Calibrated observations anchor scene geometry, and
+hidden surfaces are estimated. No task-specific System1 policy is trained. The second layer, System0,
+is a contact controller. It was disabled in the real-robot trials. In a representative real-robot task,
+Linker-IRIS reduces estimated token costs relative to Astra Direct Control by 85–87.5% on the first
+run and 92.5–95% with scene reuse. Planning time falls from 60 min to about 6 min including initial
+modeling and to 3 min when the robot reuses calibrated scene geometry.
+1
+Introduction
+Dexterous manipulation with multi-fingered hands is among the most remarkable human abilities, and
+giving robots the same ability is a central goal of physical intelligence. The difficulty is not only where
+to place the fingers. A dexterous hand has a high-dimensional space of finger, thumb, wrist, and contact
+configurations; among them, a robot must choose which gesture to form, how to reach it over a sequence of
+1
+arXiv:2612.37123v1  [cs.RO]  22 Dec 2026
+
+
+stages, and how to react when contact occurs. These demands operate at different levels: gesture selection is
+semantic, motion planning is geometric, and contact control is fast and physical.
+The field is converging on a layered answer, the System2–System1–System0 stack [12, 13]: a slow
+System2 VLM reasons, a fast System0 reflex layer reacts, and in between a learned System1 visuomotor
+policy—a vision-language-action (VLA) or world-action model (WAM) [1–3]—supplies the trajectory. This
+stack addresses the control-rate gap, but it moves the dexterous hand’s combinatorial gesture space into
+System1: some policies transfer to unfamiliar objects and instructions [14], but collecting demonstrations that
+cover diverse finger postures and contact configurations can be expensive.
+Recent frontier foundation models have blurred this division. Gemini Robotics [3] reasons over language
+and vision to command a robot arm directly, and GPT-6 Astra [4] has been shown to act as a robot policy
+across manipulation benchmarks. This raises a natural question: if a foundation model can drive manipulation,
+is a separately trained System1 policy still necessary? Simply removing System1, however, moves the problem
+rather than eliminating it. A foundation model still has to translate language and pixels into a physically
+meaningful gesture in a high-DoF hand space; asking it to regress finger joints or enumerate every contact
+pattern directly is neither reliable nor reusable.
+We address both problems with Linker-IRIS, an embodiment-pluggable System2 architecture whose
+central mechanism is task-keyframe generation. The central idea is to resolve semantic contact ambiguity
+through imagined visual references and determine physical executability through measured geometry. A
+task keyframe serves as an object-conditioned visual intermediate between the foundation model and the
+physical hand. A planning model proposes alternative contact strategies; an image-generation model renders
+anthropomorphic keyframes that bind a hand posture to a functional contact locus; and a selector ranks them
+for physical search. For H→O, the keyframe specifies how the hand contacts the object. For HO→O,
+it additionally specifies where the held object contacts or is released against a second object or support.
+The keyframe therefore reduces high-dimensional finger control to a compact decision about gesture and
+task-relevant contact location. The physical stage then reconstructs a calibrated 3D scene from observations,
+searches valid contact and motion candidates under kinematic, reachability, collision, and contact constraints,
+and maps the selected keyframe to an embodiment-specific arm–hand action chunk. This formulation applies
+to both H→O and HO→O interactions.
+The same controller logic is parameterized by a declarative robot embodiment, including dexterous hand
+or parallel-jaw gripper, single- or dual-arm kinematics, and RGB-D or multi-view RGB camera configurations.
+Linker-IRIS requires no task-specific System1 policy training. In this report we document and validate the
+System2 side.
+To summarize, our contributions are as follows.
+• Imagined Contact References. We generate object-conditioned task keyframes so a foundation model can
+compare alternative hand postures and functional contact regions.
+• Geometry-Grounded Physical Search. The selected keyframe guides contact search on measured geometry
+for H→O and HO→O tasks, with kinematic, collision, contact, and task-specific stability checks.
+• Embodiment-Pluggable Agent Harness. Our harness shares planning logic across dexterous hands and
+parallel-jaw grippers, single or dual arms, and RGB-D or multi-view RGB cameras.
+2
+
+
+2
+Related Work
+We review learned visuomotor policies and their ability to transfer across tasks, direct visual control and
+robot-use agents, and the methods for contact generation, scene reconstruction, and physical planning that
+inform Linker-IRIS.
+A learned System1 policy maps observations to robot actions [12, 13]. Diffusion Policy [10] denoises
+an action trajectory, while ACT [11] predicts chunks of low-level actions. Generalist policies can draw on
+experience across tasks and embodiments [1–3, 15]. For example, RT-2 [14] demonstrates transfer to novel
+objects and commands absent from its robot training data. Octo [15] can control several robots directly in
+familiar environments and adapt to new settings with limited target-domain data.
+For high-DoF hands, collecting robot demonstrations that cover many combinations of hand posture,
+contact location, and object geometry can be costly. Dexterous Point Policy [24] reduces this burden by
+learning from human videos. Tactile representations such as LingBot-Touch [6] provide additional information
+during contact. Our work focuses on a complementary planning question. Given a proposed gesture for a new
+object, can the robot reach the intended contacts and maintain clearance throughout the approach?
+Foundation models also support two approaches to robot control that are relevant here. A model can issue
+actions directly in a visual feedback loop or coordinate tools and programs as a robot-use agent [27].
+Classical visual servoing closes a perception–action loop in image space, with image-based and position-
+based variants distinguished by the error signal they regulate [16]. Its modern form lets a foundation model
+serve directly as the policy—observe the current frame, judge the hand–object relation, move, then re-observe.
+Gemini Robotics [3] commands a robot arm from language and vision, and GPT-6 Astra [4] acts as a robot
+policy across manipulation benchmarks. A real-time analogue of this direct visual-action loop is Skydive [5],
+a streaming computer-use agent that continuously observes a live screen and acts through interface controls;
+the same observation–action pattern can be mapped to robot views and actuator controls. In our real-robot
+trials, this direct route has difficulty avoiding self-collision with the robot body and still performs poorly on
+high-DoF dexterous-hand gestures. More generally, the direct-control loop is intuitive and general, but it
+reasons in pixels rather than reusable geometry, is expensive in tokens, and leaves no reusable skill—the
+exploration cannot be replayed.
+The second, more active alternative wraps the model in a harness of tools and programs instead of driving
+the robot directly. Its earlier form keeps the language model as a source of high-level intent, leaving execution
+and checking to a constrained, hand-built tool layer—status reads, pixel-to-position queries, SDK backends,
+IK, and planning—that stores experience as reusable skills [26]. Execution is rigorous and safe, but the
+model’s cognition stops at the tool boundary: hand cognition remains weak—gestures still need human
+guidance—and skills transfer poorly across objects.
+A more recent line, by contrast, makes the model itself the agent. The robot-use agent uses a robot just as
+a computer-use agent uses a computer—reasoning over goals and acting through sensor and actuator APIs
+and the tool calls and programs it composes, rather than delegating to a hand-built tool layer. Architecturally,
+RobotUse [28] allocates computation, context, and decisions across a language planner, a visual decision
+agent, and a geometry backend; ManipISA [31] couples an LLM planner with a monitored execution layer;
+and ManiAgent [32] coordinates dedicated perception, reasoning, and action agents. On the deployment
+axis, OpenRUA [29] shows these robot-use agents act as zero-shot visuomotor policies over native ROS 2,
+and Fast-RUA [30] post-trains an open-weight agent for real-time control; harness studies [33, 34] show the
+harness matters as much as the model. These agents nonetheless mostly operate at the language-planning and
+tool-calling level. Linker-IRIS adopts this robot-use-agent formulation for its own System2, the Robot Usage
+Agent (RUA) of Sec. 3, but pushes it down into task-keyframe and contact-strategy selection, calibrated scene
+3
+
+
+reconstruction, physical contact search, and embodiment-conditioned arm–hand planning. Contact control is
+left at a System0 boundary.
+Recent agentic frameworks reconstruct simulation worlds from real observations and orchestrate policy
+development with feedback and skill reuse [8, 9]. They share our motivation—replacing a fixed end-to-end
+pipeline with an agent that plans in a reusable intermediate representation and distills experience—but target
+simulation-world fidelity and policy learning rather than task-conditioned contact-strategy selection. Having
+covered how actions are produced, we turn to the specialist mechanisms our architecture relies on—task-
+keyframe and contact-strategy generation, calibrated scene reconstruction, and physical contact planning.
+For gesture and contact-mode generation, dexterous grasping offers the largest body of algorithms. Dex-
+GraspNet [18] synthesizes a large-scale dataset of dexterous grasps in simulation, and GraspNet-1Billion [19]
+benchmarks general-object grasping; together they made such grasping tractable. UniDexGrasp [17] learns a
+universal dexterous grasp policy over such data, yet this line mostly outputs a single grasp pose or a single
+policy rather than generating and selecting among multiple candidate gestures. OmniDexGrasp [7] similarly
+generates a single human grasp image and transfers it to robot actions through hand–object reconstruction and
+retargeting, with a force-aware adaptive grasp to stabilize contact. It demonstrates strong real-world success
+but remains single-shot—the gap our multi-strategy contact selection targets, using grasp as its current H→O
+instance.
+For image-to-3D, diffusion priors lift 2D images into 3D: DreamFusion [20] optimizes a radiance field
+from text, and Zero-1-to-3 [21] reconstructs an object from a single image. These methods target asset
+generation for rendering rather than for planning. Linker-IRIS separates the two roles: generated task
+keyframes provide visual contact intent only, while calibrated RGB-D observations or calibrated multi-view
+RGB observations, camera geometry, and robot URDFs drive a procedural Blender scene reconstruction
+whose metric geometry is checked and can be reused as an episode asset.
+For keypoint planning, recent work treats keypoints as a compact, interpretable representation that ties
+perception and planning to control: ReKep [22] has a VLM emit relational keypoint constraints that become
+optimization objectives, KUDA [23] unifies visual prompting and learned dynamics through keypoints, and
+Dexterous Point Policy [24] along with multi-keypoint affordances [25] drive dexterous-hand control from
+wrist-and-fingertip keypoints. Linker-IRIS instead uses visual keyframes and image contact cues only to
+condition a measured physical contact search; the executable bridge is an embodiment-specific arm–hand
+action chunk compiled and checked against the reconstructed scene.
+3
+Method
+Figure 1 shows how Linker-IRIS turns an instruction into an executable motion. System2 independently
+constructs two representations that jointly guide physical search. A task keyframe specifies the intended
+interaction. Calibrated observations and the robot model supply the geometry for testing it. The Robot Usage
+Agent (RUA) harness coordinates the two stages and binds them to the active embodiment (Sec. 3.1). The
+planner selects a visual strategy and searches for physical candidates (Sec. 3.2), then compiles and validates
+candidate motions before selecting the final action chunk and its contact representation (Sec. 3.3). These
+outputs define the planning-side boundary with System0 (Sec. 3.4). In this report, zero-shot refers to the
+absence of task-specific System1 policy training.
+3.1
+Agentic SOP Orchestration and Implementation Harness
+System2 first decomposes an instruction into an ordered plan of subtasks. The harness then dispatches
+these subtasks to specialist stages—visual generation, calibrated 3D reconstruction, physical contact-strategy
+4
+
+
+RGB-D /
+Multi-view RGB
+Lift the bag
++ robot state
+System2 Robot Usage Agent
+H→O / HO→O
+EmbodimentSpec
+SOP planner
+Subtask plan
+A Task keyframes
+Contact intent
+B 3D reconstruction
+Metric geometry
+Physical search
+Contacts + action chunk
+x1
+x2
+xT
+· · ·
+System0
+Off in robot trials
+Contact control
+Embodiment-specific
+interface
+A
+Visual contact selection
+B
+Scene reconstruction and physical search
+K strategies Image model Rank strategies
+Planner
+Roles and
+sites
+s1
+c1
+sK
+cK
+VLM
+Reject
+and rank
+Intent c⋆
+Task completion →Contact stability →Posture naturalness
+Gesture
+references
+Pinch
+Handle grasp
+Threading
+Point cloud
+Blender scene
+Tool calls
+Fit parts
+and render
+Precision checks
+Retry failed meshes
+Physical selection
+Intent c⋆+ calibrated scene
+Pose search
+Contact fit and IK
+Physical gates
+Support, clearance
+Chunk review
+Full trajectory
+Figure 1. System2 planning in Linker-IRIS. The planner tests visually ranked strategies against calibrated geometry
+and returns a verified action chunk and contact representation. The dashed arrow to System0 marks the contact-control
+interface, which was inactive in the real-robot trials.
+search, motion planning, and execution—through explicit contracts. The active embodiment determines
+which arm entries, hand assets, camera views, kinematic chains, workspace bounds, and action dimensions are
+available. The task representation and stage logic therefore remain shared across, for example, a single-arm
+dexterous hand and a dual-arm parallel-jaw platform.
+Contract-bounded orchestration. The model composes a plan using a shared schema and registered
+tools. The runtime validates each response, enforces tool permissions and call ordering, and logs the inputs
+and outputs visible to the model. The robot configuration determines which capabilities each tool can use.
+Authoring references and episode planning. The harness provides the same task-independent authoring
+references across tasks. These references define the plan schema, describe available skills, and give general
+guidance on sequencing subtasks and specifying success checks. They contain no task-specific solutions
+or records from previous episodes. At the start of each episode, the model uses the current instruction,
+observations, and robot configuration to write task.yaml. This file identifies the target and support objects,
+orders the subtasks, and specifies the skills, success checks, keyframe prompts, and action guidance for the
+current episode.
+The runtime records observations, keyframes, scene state, plans, actions, and verification results in an
+append-only session log and associated files. These records support offline inspection and replay. The planner
+does not retrieve them as authoring references for later episodes.
+The implementation is a Python-native, specification-driven harness organized into five planes (Figure 2):
+an authoring plane containing shared templates and tool contracts, a runtime plane implementing the fixed
+System2 stage machine, embodiment and adapter seams that bind capability backends, an append-only session
+5
+
+
+Authoring References
+Plan schema
+Skill descriptions
+Sequencing rules
+Episode inputs
+Task instruction
+Observations
+Robot configuration
+Episode planner
+Astra + schema checks
+Guidance
+Context
+task.yaml
+System2 runtimeTool contracts
+Select subtask
+Plan and execute
+Check new observation
+Next or
+retry
+Inputs
+Adapters
+Embodiment
+Arm, hand, camera
+Models
+Astra, Seedream
+Geometry
+3D reconstruction,
+Blender, IK
+Backends
+RoboDojo, RAX
+Calls
+Results
+Session log
+session.jsonl (append-only)
+Subtasks, tool results, checks and artifact paths
+Future learning
+Trace mining, replay, manual promotion
+Figure 2. Implementation harness of Linker-IRIS. The episode planner combines task-independent authoring references
+with the current instruction, observations, and robot configuration to generate task.yaml.
+log recording inputs, decisions, tool results, and artifacts, and a future learning plane for trace mining, replay,
+and manual promotion. These boundaries keep task authoring, runtime control, backend capabilities, and audit
+records separate, allowing an embodiment or model backend to be replaced without changing the surrounding
+stage contract.
+3.2
+Two-Stage Generate-and-Select Planning
+Task topology and two-stage formulation. System2 assigns the requested interaction to one of two
+contact topologies. Hand-to-object (H→O) interactions include grasping an object, pushing it directly, or
+inserting fingers into an opening. In hand–object-to-object (HO→O) interactions, the hand uses a held object
+to engage another object or support, as in placing a held object, hanging it on a support, or inserting a held peg
+into a die. A task keyframe can express semantic and contact intent, but it cannot by itself determine metric
+pose, reachability, collision clearance, or force balance. System2 therefore separates visual task-keyframe
+selection from physical contact selection. The first stage chooses a keyframe that captures the intended contact
+strategy; the second searches for and validates an executable physical state conditioned on that keyframe.
+Grasping is one H→O instantiation of this mechanism, not its scope.
+Contact-strategy task-keyframe generation. A planning model receives the task instruction, current
+image, active embodiment, and interaction topology, and proposes K physically distinct contact strategies1.
+The number of strategies per generation round, K, is configurable in both RoboDojo and real-robot trials.
+Each strategy may span one or more ordered keyframes. Each strategy specifies a name, participant roles,
+intended contact locus, and a prompt for an image-generation model. For H→O, the strategy describes how
+the hand should meet the object; for HO→O, it also describes how the held object should meet the target
+or support. The image-generation model anchors each task keyframe to the current camera view and robot
+state. For grasping, the candidates depict distinct final grasps. Generated images contribute in two ways: they
+propose anthropomorphic hand postures without requiring a pre-enumerated gesture library, and they bind
+1Implementation note: the current implementation uses GPT-6.2 Astra for planning, visual candidate selection, and Blender
+reconstruction tool-call generation, and Jimeng Seedream 5.5 for task-keyframe generation.
+6
+
+
+Observed
+scene
+Generated
+reference
+Pen
+Fingertip pinch
+Handled cup
+Handle grasp
+Paper bag
+Lifting grip
+Scissors
+Two-finger threading
+Figure 3. Object-conditioned gesture references. Each column pairs an observation with a close-up of the generated
+keyframe. The close-up shows the intended hand posture and contact region.
+each gesture to an object-specific functional contact locus. From the same mechanism, the references show a
+fingertip pinch for a pen, a handle grasp for a handled cup, a lifting grip on the bag handles, and a two-finger
+threading gesture through the scissors’ finger loop.
+The vision-language selector scores each strategy c on task completion (stask), contact stability (scontact),
+and posture naturalness (snat), each from 0 to 5. Every strategy, including a fallback, must satisfy the explicit
+task constraints. Before physical search, the selector rejects candidates that miss the target or a required
+contact region or relation, lack functional or load-bearing contact, show implausible postures, or contain text
+or watermarks. If all K strategies are rejected, the planner uses context from the failed round to generate a
+new set of K strategies. Let U contain the accepted strategies that have yet to undergo physical search. While
+U̸ = ∅, the planner selects
+c⋆= arg lex max
+c∈U
+(︁
+stask(c), scontact(c), snat(c)
+)︁
+.
+(1)
+The ranking rule prioritizes task completion. Contact stability breaks ties, followed by posture naturalness.
+The selector logs the scores and uses image similarity only if all three scores match.
+Physical contact-strategy search and selection. The current strategy c⋆supplies contact intent, par-
+ticipant roles, and—when image-to-hand inference is enabled—image contact points. Metric candidates
+are nevertheless constructed independently from the measured target mesh, calibrated cameras, Blender
+reconstruction, arm–hand URDF, current joints, and the transform from the hand base to the control point. For
+H→O, a physical candidate specifies the hand pose, hand configuration, and arm configuration. For HO→O,
+it also specifies the held object’s pose relative to the hand and its intended pose at the second contact or release.
+The search samples strategy-specific pose priors, orientation, approach, and payload-relation parameters; fits
+task-relevant contacts; and solves arm inverse kinematics. Let P(c⋆) denote the resulting physical candidate
+set.
+System2 first screens candidate poses in a batch. The binary tests check arm reachability R, agreement
+with the visual approach and hand posture A, contact geometry G, and task-specific support F. Geometry
+checks cover permitted contact links and locations, penetration limits, environment and self-collisions, joint
+limits, and table clearance. For HO→O, the held object must also satisfy the intended contact or release
+relation. For grasps, the support test checks whether modeled contacts can balance gravity or support the
+7
+
+
+A
+Visual selection
+B
+Physical selection
+VLM scores (0–5)
+Task completion →Contact stability →Posture naturalness
+Grasp the cup
+RGB-D + robot state
+Handle hook
+5 / 4 / 5
+Rank 1
+Body wrap
+3 / 3 / 3
+Rank 2
+Rim pinch
+1 / 0 / 2
+Rejected
+All rejected? Regenerate using rejection feedback.
+Measured geometry + current contact intent c⋆
+Calibrated scene
+Blender reconstruction
+Pose candidates
+Contact fitting and IK
+Feasibility checks
+Pose and support
+Keep top M poses
+Check motion chunks
+Any feasible candidate?
+Yes Select p⋆
+Contacts + verified
+arm–hand chunk
+No Try next
+Skip rejected strategies
+Next ranked strategy, if available
+Figure 4. Two-stage selection for a cup grasp with no specified contact region (K = 3). (A) The selector ranks the
+handle hook above the body wrap and rejects the rim pinch. If all candidates are rejected, the planner generates a new
+set using the rejection feedback. (B) If the hook fails the physical checks, the planner tries the body wrap. For the
+handle-only task in Table 2, the selector excludes the body wrap before physical search.
+required task direction. This quasi-static test does not certify resistance to arbitrary disturbances. The poses
+that pass are
+Fpose(c⋆) =
+{︁
+p ∈P(c⋆) : R(p) ∧A(p) ∧G(p) ∧F(p)
+}︁
+.
+(2)
+For O30 grasping, the planner ranks these poses lexicographically by maximum self-penetration depth within
+tolerance dself, maximum absolute arm-joint displacement ∆q∞from the current configuration, and geometric
+fit cost Jgeo. It retains up to M poses for motion compilation (M = 8 by default, configurable). Let B(p) = 1
+if the compiled chunk passes all required motion checks. When at least one chunk passes, the selection rule is
+PM(c⋆) =
+Top↑
+M
+p∈Fpose(c⋆)
+(︁
+dself(p), ∆q∞(p), Jgeo(p)
+)︁
+,
+p⋆=
+arg lex min
+p∈PM(c⋆), B(p)=1
+κ(p).
+(3)
+Here Top↑
+M retains the smallest tuples. The final ranking key κ uses the recorded collision and contact counts,
+including permitted contacts with the target, followed by Jgeo. A failed check disqualifies a chunk regardless
+of its rank. If no pose survives or no reviewed chunk passes, the planner removes c⋆from U and tries the next
+strategy under Eq. (1). If none remains, it issues no action.
+Why the separation matters. In Figure 4, the selector prefers the handle hook. The generated opening
+may differ in size from the real one. Physical search therefore fits the robot fingers to the reconstructed
+handle and checks clearance along the approach. Visual ranking determines the search order. Physical checks
+determine whether a motion can be issued.
+8
+
+
+Sensing
+ZED head RGB-D observation
+Visual contact intent
+Selected generated keyframe c⋆
+3D geometry
+Objects and support; hand pose omitted
+Figure 5. Representative real-robot H→O planning example for cup-handle grasping on the AR5/O30 station. Left:
+actual ZED head RGB-D observation. Middle: selected generated task keyframe in which the hand encloses the exposed
+red handle; the image is used only as visual contact intent. Right: calibrated Blender reconstruction of object and
+support geometry from the same measured observation. The reconstruction focuses on the measured object and support
+geometry. The robot hand is omitted for clarity.
+3.3
+From Task Keyframe to an Executable Plan
+Calibrated scene reconstruction. The selected task keyframe supplies contact intent. As shown in
+Figure 6, System2 combines calibrated RGB-D or multi-view observations, robot state, and visible-part
+segmentation to measure depth-supported landmarks, contours, holes, apertures, rims, and occluders. The
+planning model acts as the Blender reconstruction operator: it emits structured tool calls for closed object
+meshes and completes unobserved surfaces from symmetry, proportion, and part continuity, marking them as
+estimates. The runtime aligns the proposed meshes with part clouds, depth probes, landmarks, and support
+constraints, executes accepted calls in headless Blender, and applies projection, silhouette, surface, depth,
+URDF, and camera precision gates. Failed objects are regenerated individually. The resulting calibrated scene
+is authoritative for collision checking, reachability, and contact placement.
+Within an episode, later subtasks reuse the calibrated scene and update the poses of objects that have
+moved. Where deployment settings permit cross-episode reuse, the planner can also retain unchanged tabletop,
+robot, and object geometry across related scenes. In our RoboDojo Agent Track evaluation, reuse is confined
+to the current episode.
+Embodiment-conditioned action planning. Planning starts from per-arm Cartesian waypoints and
+hand commands. Each waypoint specifies a 7-vector end-effector pose (position and quaternion) and an
+opening command; task-level dexterous execution may additionally attach a gesture or an embodiment-specific
+hand-joint target. EmbodimentSpec generates the base action schema: each configured arm contributes a
+7-vector end-effector pose and a hand-opening vector whose dimension is declared by its hand specification
+(one in the current configurations). Execution may then attach an embodiment-specific hand command. An
+X5A configuration uses a 6-axis arm and a scalar jaw command per arm; an AR5/O30 configuration uses a
+7-axis arm and may execute a 20-joint O30 target or named gesture, with scalar opening retained as a fallback.
+The resulting compiled key state is
+xt =
+{︂(︁
+qa,t ∈Rda, ha,t ∈Ha
+)︁}︂
+a∈A
+,
+(4)
+where A is the configured arm set, da is that arm’s degree of freedom, and Ha is the hand command space
+selected by the embodiment. There is no universal 6-channel hand vector, and the current action contract
+carries no explicit per-segment duration field. A chunk is an ordered sequence of discrete execution steps:
+the simulator advances it at a fixed control rate, while the real-robot backend dispatches its arm and hand
+commands sequentially.
+9
+
+
+Continuous joint compilation. Cartesian waypoints are not dispatched sparsely to a position-controlled
+arm. Each segment is converted to joints by inverse kinematics initialized from the previous solution, then
+subdivided so that consecutive arm targets remain close and remain on the same IK branch. The compiled
+path is accepted only when forward kinematics matches the target and all joint, clearance, and collision checks
+pass:
+qa,t = IKnear(Ta,t; qa,t−1)
+s.t.
+⎧
+⎪
+⎪
+⎪
+⎪
+⎨
+⎪
+⎪
+⎪
+⎪
+⎩
+∥FK(qa,t) −Ta,t∥≤ϵIK,
+qa,t ∈[qmin, qmax],
+C(qa,t, Ta,t) ≥δ,
+∥qa,t −qa,t−1∥∞≤η,
+(5)
+where C denotes the applicable collision and clearance condition and η bounds the per-step joint increment.
+System2 returns two coupled outputs: the verified arm–hand command chunk and the contact representation
+selected during physical search. The latter specifies the participants, contact loci, and relative geometry for
+a hand–object (H→O) contact or for the object–object relationship between the held object and the target
+or support in an HO→O task. Figure 7 shows an example from a scissors-threading task. Together, these
+outputs define the interface to System0.
+A
+RGB-D reconstruction
+Real robot
+Single head camera
+Color image
+Aligned depth
+Point cloud
+Fitted mesh
+Fit
+B
+Multi-view reconstruction
+RoboDojo
+Three calibrated cameras
+Head camera
+Left wrist
+Right wrist
+Fit
+Fitted mesh
+C
+Blender validation
+90th-percentile contour error / limit (px)
+Outline
+7.81 / 15.53
+Inner rim
+2.83 / 15.53
+Head
+1.41 / 4.06
+Left wrist
+3.61 / 7.03
+Right wrist
+2.90 / 5.66
+Rebuild failed meshes
+Precision checks
+Proceed to contact search
+Figure 6. Calibrated scene reconstruction. (A) A single RGB-D camera supplies the cup’s color and depth. Gray
+regions in the depth map lack valid samples. (B) Three calibrated views constrain the same bowl rim in RoboDojo. (C)
+Bars show contour errors relative to their individual limits. Both scenes passed validation. Hidden surfaces remain
+estimates.
+10
+
+
+A
+Thumb distal side →lower hole wall
+B
+Index-fingertip edge →upper hole rim
+Figure 7. Contact representation for a scissors-threading task. The representation records the participating surfaces,
+predicted contact locus, and relative geometry: (A) the thumb distal side against the lower inner wall of the hole, and (B)
+the index-fingertip edge against the upper inner rim. Modeled pre-contact gaps are 0.13 mm and 0.50 mm, respectively.
+Circles mark magnified nearest-point projections rather than measured contact areas; physical contact and stability
+require feedback confirmation.
+3.4
+System0 Boundary
+Scope. System0 is the architecture’s contact-control layer. It was disabled in the real-robot trials. System2
+plans the trajectory, checks geometry and task-specific support, and reviews each completed chunk using
+a fresh observation. The robot backend checks command tracking during execution. These checks do not
+implement a real-time contact loop. We will report the effect of integrating System0 separately.
+4
+Experiments
+We evaluate the complete planning and execution workflow on four RoboDojo tasks (Sec. 4.1). We then
+describe how we assess task success on the real robot and examine planning time, token expenditure, and
+scene reuse (Sec. 4.2).
+4.1
+Simulation Experiments
+4.1.1
+RoboDojo Task Performance
+Evaluation protocol. We evaluate a four-task subset of RoboDojo with 10 episodes per task (40 total),
+one task each from Generalization, Precision, Long-Horizon, and Memory. We ran all 10 Stack Bowl episodes
+zero-shot on standard layouts, without training a task-specific policy. Each episode reconstructs its scene from
+current observations, with no asset reuse across episodes or tasks.
+Metric. Score is the mean process reward multiplied by 100. It gives credit for partial progress. Success
+rate (SR) is the fraction of episodes that meet the full task criterion. Table 1 reports Score alone. The mean of
+90.5 applies only to the four tasks shown in Figure 8.
+Results. The largest gap relative to the published GPT-6 Astra scores occurs on Insert Tubes, where
+Linker-IRIS scores 88.0 and GPT-6 Astra scores 6.0. The smallest gap occurs on Stack Bowl (92.0 versus
+66.5), where the two evaluations differ in both episode count and layout mix. These comparisons describe the
+full systems on the selected tasks and cannot isolate the effect of keyframe selection.
+11
+
+
+Task
+Capability
+Ours
+GPT-6 Astra
+GPT-5.5
+DeepSeek-Flash
+Stack Bowl
+Generalization
+92.0
+66.5
+0.3
+3.0
+Insert Tubes
+Precision
+88.0
+6.0
+0.0
+0.0
+Put bottles into dustbin
+Long-Horizon
+82.0
+35.3
+1.3
+2.0
+Cover Blocks
+Memory
+100.0
+49.3
+0.0
+3.0
+Four-task mean
+90.5
+39.3
+0.4
+2.0
+Table 1. RoboDojo Score on four selected tasks, weighted equally. Baselines from Zhang et al. [4, Table 6] use 50
+episodes per task for GPT-6 Astra and GPT-5.5 and 10 for DeepSeek V4.1-Flash. For Stack Bowl, our score covers
+standard layouts only. The baselines weight standard and randomized layouts equally.
+Stack Bowl
+Generalization
+Insert Tubes
+Precision
+Cover Blocks
+Memory
+Put bottles into dustbin
+Long-Horizon
+Trial 1
+Right arm places bottle
+Left arm picks it up
+Trial 2
+Left arm grasps bottle
+Bottle drops into bin
+Figure 8. RoboDojo simulation snapshots. The top row shows the final states of Stack Bowl and Insert Tubes and an
+intermediate step in Cover Blocks. Each pair below shows a separate trial of Put bottles into dustbin.
+4.2
+Real-Robot Experiments
+4.2.1
+Setup and Execution
+Robot platform. The real-robot embodiment is a left ROKAE AR5 arm with seven revolute joints and
+one interchangeable LinkerHand, O6 or O30. The default station configuration uses the 20-DoF O30 hand
+and a single fixed head ZED 2i camera. The embodiment specification fixes the arm joint names and limits,
+tool transform, base-to-hand transform, hand model and presets, camera calibration, workspace bounds, and
+action dimensions. Unmodeled or inconsistent hardware configuration is rejected before execution. The
+“single-depth” perception mode uses the head RGB-D stream and requires depth-supported landmarks for
+each measured object and the tabletop; it does not fall back to multi-view measurements from wrist cameras.
+Tasks and success criteria. We evaluate three task categories. GeneralGrasp tests whether the robot
+can stably grasp fruits of different shapes and sizes. FunctionalGrasp requires the robot to choose contact
+points and a hand posture that let it apply force in the direction required by the subsequent action. Tasks
+include grasping a cup or scissors for use, holding a parcel bag by its handle, and grasping a spray bottle
+with a finger aligned with the spray head. For tissue extraction, the robot must pinch the exposed edge and
+12
+
+
+pull one sheet completely out of the box without tearing it or losing its grip. Both grasp categories use the
+hand-to-object (H→O) topology. Insert is a peg–die insertion task and instantiates the hand–object-to-object
+(HO→O) topology: the held peg must be transported, aligned, and inserted into the die. Task success is
+checked from a fresh post-execution observation and the task-specific geometric relation, rather than from
+command completion. Receipt of a command, exhaustion of a queue, or return of the action chunk is not
+treated as evidence of success.
+Category
+Topology Object
+Required action
+Successes
+Rate
+GeneralGrasp
+H→O
+Pineapple, starfruit,
+dragon fruit, mangosteen
+Maintain a stable grasp
+10/10
+100.0%
+FunctionalGrasp
+H→O
+Water cup
+Grasp the handle
+5/10
+50.0%
+Scissors
+Thread two fingers through the loop
+4/10
+40.0%
+Parcel bag
+Grasp the bag by its handle
+10/10
+100.0%
+Spray bottle
+Align a finger with the spray head
+10/10
+100.0%
+Tissue box
+Pull out one intact sheet
+9/10
+90.0%
+Insert
+HO→O
+Peg and die
+Insert the peg into the die
+8/10
+80.0%
+Table 2. Real-robot results with System0 disabled. We ran 10 trials per task. Overall, 56 of 70 trials succeeded (80.0%).
+Task
+Approach
+Hand placement
+Task execution
+Pineapple
+GeneralGrasp
+0 s
+30 s
+51 s
+Starfruit
+GeneralGrasp
+8 s
+20 s
+34 s
+Cup handle
+FunctionalGrasp
+116 s
+128 s
+139 s
+Spray bottle
+FunctionalGrasp
+32 s
+59 s
+73 s
+Tissue pull
+FunctionalGrasp
+75 s
+100 s
+138 s
+Peg and die
+Insert
+135 s
+141 s
+156 s
+Figure 9. Real-robot execution with System0 disabled. Each row shows one trial from the head camera.
+13
+
+
+Execution loop. The robot executes System2 trajectories through the RAX backend with System0
+disabled. Figure 9 shows how the hand closes around two fruits, engages a cup handle, aligns a finger with
+the spray head while lifting the bottle, pulls a tissue from a box, and guides a peg into a die. Each iteration
+captures RGB-D, camera calibration, arm joints, TCP pose, and the commanded hand opening. System2
+uses the current observation to reconstruct or update the measured scene, select a task keyframe, search or
+revise the physical contact state, and emit one arm–hand action chunk. The chunk is compiled as a continuous
+sequence of seven-axis arm targets plus an O6/O30 hand command. The ROKAE adapter checks backend
+configuration and motion-arming status, sends joint targets and hand commands through the RAX backend,
+and stops on invalid joint dimensions or backend errors. For the directly connected O30 SDK, the executor
+additionally checks hand readback, blocking fault bits, target match, and target reached before continuing
+after a commanded hand pose. These checks guard execution tracking; they are not a tactile, force, vision, or
+slip feedback controller.
+Fresh-observation review. After a chunk completes, the runner does not continue from the previous
+belief state. It captures a new observation and invokes a System2 review that compares the current scene and
+robot state with the declared task relation. Failed verification can trigger a recovery or a new subtask plan
+when the controller has that capability; otherwise execution ends in failure and requests a hold. Quantitative
+real-robot success is reported only where an archived run directory provides the observation, action chunk,
+execution record, and post-execution verification.
+4.2.2
+Architectural Efficiency
+Results. Table 3 compares the three approaches. On its first run, Code as Policy costs roughly $50 in
+tokens and takes about 2 hours. Reusing a skill reduces this to 10–20 minutes, though gesture formation
+still needs human guidance. Astra Direct Control costs roughly $200 in tokens and takes about 60 minutes.
+Linker-IRIS initially costs $25–30 in tokens and takes about 6 minutes for scene modeling and planning. With
+a calibrated scene already available, Linker-IRIS skips modeling and plans in about 3 minutes at a token cost
+of $10–15.
+Dimension
+Code as Policy
+Astra Direct Control
+Linker-IRIS
+Main strength
+Rigorous, spatially sound exe-
+cution
+Image-relation
+adaptation,
+high generality
+Reusable assets;
+plan-then-
+execute, fast
+Main weakness
+Hand guidance needed; poor
+cross-object transfer
+High token cost; no reusable
+skill
+Depends on modeling + cali-
+bration
+Experience reuse
+Reuses task experience & con-
+trol programs
+Mostly online observation
+Reuses scene, robot geometry
+& object assets
+Table 3. Comparison of real-robot control methods. The real-robot workflow permits cross-episode scene reuse. Our
+RoboDojo Agent Track evaluation does not.
+14
+
+
+Code as Policy
+Astra Direct Control
+Linker-IRIS
+0
+50
+100
+150
+200
+$50
+$200
+$27.5
+Token cost (first-time, $)
+Code as Policy
+Astra Direct Control
+Linker-IRIS
+0
+30
+60
+90
+120
+120
+60
+6
+Planning + asset modeling time (first-time, min)
+Figure 10. First-run token costs and planning times. For Linker-IRIS, the time includes initial scene modeling, and the
+cost bar shows the midpoint ($27.50) of the estimated $25–30 range. With scene reuse, Linker-IRIS costs $10–15 and
+takes about 3 min.
+Real-robot planning time and token cost. Compared with the 60 min required by Astra Direct Control,
+Linker-IRIS reduces planning time by about 90% on the first run (6 min including modeling) and 95% with
+scene reuse (3 min). Reusing the scene halves the planning time. The estimated token-cost reduction relative
+to Astra Direct Control is
+ηcost = 1 −CIRIS
+CAstra
+∈
+{︄
+[85%, 87.5%]
+first run,
+[92.5%, 95%]
+with scene reuse.
+(6)
+Measurement scope. We timed Astra Direct Control and Linker-IRIS on the same task and real-robot
+workstation. Figure 10 plots first runs only. The costs CAstra and CIRIS denote the respective estimated token
+expenditures in US dollars. These measurements describe this task and setup, without averaging across seeds.
+5
+Conclusion
+We introduced Linker-IRIS to separate two decisions in dexterous manipulation. Imagined contact
+references express how the hand or a held object should interact with a target. Geometry-grounded search then
+determines whether the robot can realize that interaction along a feasible path. An embodiment-pluggable
+harness connects the two stages to the available cameras, arm, and hand or gripper. System2 returns an action
+chunk and its contact representation without training a task-specific System1 policy.
+On four selected RoboDojo tasks, Linker-IRIS achieves a mean process score of 90.5 over 40 episodes. In
+real-robot experiments with System0 disabled, Linker-IRIS achieved an overall task success rate of 80.0%
+(56 of 70 trials). Isolating the contribution of visual strategy selection will require a controlled comparison
+with a single reference and with language-only planning. We will report the effects of integrating System0
+separately.
+6
+LLM Usage Statement
+We use a planning/foundation model for task decomposition and SOP orchestration and an image-
+generation model for candidate task keyframes. A vision-language model ranks the visual candidates by task
+completion, then contact stability, then posture naturalness. Physical search checks feasibility. Blender is
+15
+
+
+used for calibrated procedural scene reconstruction. All experimental observations and cost estimates were
+recorded and verified by the authors, who take full responsibility for this work.
+References
+[1] M. J. Kim, K. Pertsch, S. Karamcheti, T. Xiao, A. Balakrishna, S. Nair, R. Rafailov, E. P. Foster, P. R. Sanketi,
+Q. Vuong, T. Kollar, B. Burchfiel, R. Tedrake, D. Sadigh, S. Levine, P. Liang, and C. Finn. OpenVLA: An Open-
+Source Vision-Language-Action Model. 8th Conference on Robot Learning (CoRL 2024), PMLR 270: 2679–2713,
+2025.
+[2] K. Black, N. Brown, D. Driess, A. Esmail, M. R. Equi, C. Finn, N. Fusai, L. Groom, K. Hausman, B. Ichter,
+S. Jakubczak, T. Jones, L. Ke, S. Levine, A. Li-Bell, M. Mothukuri, S. Nair, K. Pertsch, L. X. Shi, L. Smith,
+J. Tanner, Q. Vuong, A. Walling, H. Wang, and U. Zhilinsky. π0: A Vision-Language-Action Flow Model for
+General Robot Control. Robotics: Science and Systems XXI, 2025. doi:10.15607/RSS.2025.XXI.010.
+[3] Gemini Robotics Team, S. Abeyruwan, J. Ainslie, J.-B. Alayrac, M. Gonzalez Arenas, T. Armstrong,
+A. Balakrishna, R. Baruch, M. Bauza, M. Blokzijl, S. Bohez, K. Bousmalis, A. Brohan, T. Buschmann,
+A. Byravan, S. Cabi, K. Caluwaerts, F. Casarini, O. Chang, J. E. Chen, X. Chen, H.-T. L. Chiang, K. Choromanski,
+D. D’Ambrosio, S. Dasari, T. Davchev, C. Devin, N. Di Palo, T. Ding, A. Dostmohamed, D. Driess, Y. Du,
+D. Dwibedi, M. Elabd, C. Fantacci, C. Fong, E. Frey, C. Fu, M. Giustina, K. Gopalakrishnan, L. Graesser,
+L. Hasenclever, N. Heess, B. Hernaez, A. Herzog, R. A. Hofer, J. Humplik, A. Iscen, M. G. Jacob, D. Jain,
+R. Julian, D. Kalashnikov, M. E. Karagozler, S. Karp, C. Kew, J. Kirkland, S. Kirmani, Y. Kuang, T. Lampe,
+A. Laurens, I. Leal, A. X. Lee, T.-W. E. Lee, J. Liang, Y. Lin, S. Maddineni, A. Majumdar, A. H. Michaely,
+R. Moreno, M. Neunert, F. Nori, C. Parada, E. Parisotto, P. Pastor, A. Pooley, K. Rao, K. Reymann, D. Sadigh,
+S. Saliceti, P. Sanketi, P. Sermanet, D. Shah, M. Sharma, K. Shea, C. Shu, V. Sindhwani, S. Singh, R. Soricut,
+J. T. Springenberg, R. Sterneck, R. Surdulescu, J. Tan, J. Tompson, V. Vanhoucke, J. Varley, G. Vesom, G. Vezzani,
+O. Vinyals, A. Wahid, S. Welker, P. Wohlhart, F. Xia, T. Xiao, A. Xie, J. Xie, P. Xu, S. Xu, Y. Xu, Z. Xu, Y. Yang,
+R. Yao, S. Yaroshenko, W. Yu, W. Yuan, J. Zhang, T. Zhang, A. Zhou, and Y. Zhou. Gemini Robotics: Bringing AI
+into the Physical World. arXiv preprint arXiv:2503.20020, 2025.
+[4] W. Zhang, K. Wang, Y. Ouyang, X. Huang, L. Li, K. Su, W. Jin, W. Chai, H. Liang, Z. Dou, Y. Chen, and
+T. Chen. An Unexpected Robot Policy: Early Evaluations of GPT-6 Astra on RoboDojo and Beyond. arXiv preprint
+arXiv:2609.24170, 2026.
+[5] OpenAI. Meet Skydive. December 14, 2026.
+[6] B. Han, Y. Peng, H. Dong, Y. Hu, Y. Jia, F. Wang, K. Zheng, Y. Zhang, Y. Zeng, X. Zhang, C. Song, R. Zou,
+A. Dong, Y. Guan, K. L. Cheng, X. Zhu, Y. Shen, N. Xue, and W. Ning. Learning Heterogeneous Tactile
+Representation for General Dexterous Manipulation. arXiv preprint arXiv:2611.12806, 2026.
+[7] Y.-L. Wei, Z. Luo, Y. Lin, M. Lin, Z. Liang, S. Chen, and W.-S. Zheng. OmniDexGrasp: Generalizable Dexterous
+Grasping via Foundation Model and Force Feedback. IEEE International Conference on Robotics and Automation
+(ICRA), 2026. arXiv:2510.23119.
+[8] J. Gu, J. Chen, X. Cao, Y. Shen, H. Sui, S. Zheng, X. Xiao, H. Lu, F. Xu, L. Shi, D. Shi, R. Zhang,
+W. Zhan, M. Tomizuka, and R. Wu. Real2Worlds2Real: Scaling Self-Improving Agentic Real2Sim2Real for
+Robot Manipulation. arXiv preprint arXiv:2611.31098, 2026.
+[9] G. Chen, Q. Xia, J. Peng, H. Zhang, P. Jing, B. Ma, J. Qian, Y. Cheng, Z. Jiao, B. Zhou, Y. Qu, L. Ye, K. Zhang,
+K. Wang, W. Zeng, Y. Chen, P. Yang, Z. Zeng, S. Luo, H. Wang, C. Liu, A. Yuille, F. Shi, C. Zheng, Y. Li, C. Jiang,
+and P. Y. Chen. Agentic Real2Sim: Physics-based World Modeling with Vision-Language Agents. arXiv preprint
+arXiv:2607.19190, 2026.
+[10] C. Chi, S. Feng, Y. Du, Z. Xu, E. Cousineau, B. C. M. Burchfiel, and S. Song. Diffusion Policy: Visuomotor Policy
+Learning via Action Diffusion. Robotics: Science and Systems XIX, 2023. doi:10.15607/RSS.2023.XIX.026.
+[11] T. Z. Zhao, V. Kumar, S. Levine, and C. Finn. Learning Fine-Grained Bimanual Manipulation with Low-Cost
+Hardware. Robotics: Science and Systems XIX, 2023. doi:10.15607/RSS.2023.XIX.016.
+16
+
+
+[12] NVIDIA, J. Bjorck, F. Castañeda, N. Cherniadev, X. Da, R. Ding, L. Fan, Y. Fang, D. Fox, F. Hu, S. Huang,
+J. Jang, Z. Jiang, J. Kautz, K. Kundalia, L. Lao, Z. Li, Z. Lin, K. Lin, G. Liu, E. Llontop, L. Magne, A. Mandlekar,
+A. Narayan, S. Nasiriany, S. Reed, Y. L. Tan, G. Wang, Z. Wang, J. Wang, Q. Wang, J. Xiang, Y. Xie, Y. Xu, Z. Xu,
+S. Ye, Z. Yu, A. Zhang, H. Zhang, Y. Zhao, R. Zheng, and Y. Zhu. GR00T N1: An Open Foundation Model for
+Generalist Humanoid Robots. arXiv preprint arXiv:2503.14734, 2025.
+[13] Figure AI. Introducing Helix 02: Full-Body Autonomy. January 27, 2026.
+[14] B. Zitkovich, T. Yu, S. Xu, P. Xu, T. Xiao, F. Xia, J. Wu, P. Wohlhart, S. Welker, A. Wahid, Q. Vuong, V. Vanhoucke,
+H. Tran, R. Soricut, A. Singh, J. Singh, P. Sermanet, P. R. Sanketi, G. Salazar, M. S. Ryoo, K. Reymann, K. Rao,
+K. Pertsch, I. Mordatch, H. Michalewski, Y. Lu, S. Levine, L. Lee, T.-W. E. Lee, I. Leal, Y. Kuang, D. Kalashnikov,
+R. Julian, N. J. Joshi, A. Irpan, B. Ichter, J. Hsu, A. Herzog, K. Hausman, K. Gopalakrishnan, C. Fu, P. Florence,
+C. Finn, K. A. Dubey, D. Driess, T. Ding, K. M. Choromanski, X. Chen, Y. Chebotar, J. Carbajal, N. Brown,
+A. Brohan, M. Gonzalez Arenas, and K. Han. RT-2: Vision-Language-Action Models Transfer Web Knowledge to
+Robotic Control. 7th Conference on Robot Learning (CoRL 2023), PMLR 229: 2165–2183, 2023.
+[15] D. Ghosh, H. R. Walke, K. Pertsch, K. Black, O. Mees, S. Dasari, J. Hejna, T. Kreiman, C. Xu, J. Luo, Y. L. Tan,
+L. Y. Chen, Q. Vuong, T. Xiao, P. R. Sanketi, D. Sadigh, C. Finn, and S. Levine. Octo: An Open-Source Generalist
+Robot Policy. Robotics: Science and Systems XX, 2024. doi:10.15607/RSS.2024.XX.090.
+[16] S. Hutchinson, G. D. Hager, and P. I. Corke. A Tutorial on Visual Servo Control. IEEE Transactions on Robotics
+and Automation, 12(5): 651–670, 1996. doi:10.1109/70.538972.
+[17] Y. Xu, W. Wan, J. Zhang, H. Liu, Z. Shan, H. Shen, R. Wang, H. Geng, Y. Weng, J. Chen, T. Liu, L. Yi, and
+H. Wang. UniDexGrasp: Universal Robotic Dexterous Grasping via Learning Diverse Proposal Generation
+and Goal-Conditioned Policy. IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR),
+pp. 4737–4746, 2023.
+[18] R. Wang, J. Zhang, J. Chen, Y. Xu, P. Li, T. Liu, and H. Wang. DexGraspNet: A Large-Scale Robotic Dexterous
+Grasp Dataset for General Objects Based on Simulation. IEEE International Conference on Robotics and
+Automation (ICRA), pp. 11359–11366, 2023. doi:10.1109/icra48891.2023.10160982.
+[19] H.-S. Fang, C. Wang, M. Gou, and C. Lu. GraspNet-1Billion: A Large-Scale Benchmark for General Object
+Grasping. IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), pp. 11444–11453, 2020.
+[20] B. Poole, A. Jain, J. T. Barron, and B. Mildenhall. DreamFusion: Text-to-3D using 2D Diffusion. 11th International
+Conference on Learning Representations (ICLR), 2023.
+[21] R. Liu, R. Wu, B. Van Hoorick, P. Tokmakov, S. Zakharov, and C. Vondrick. Zero-1-to-3: Zero-shot One Image to
+3D Object. IEEE/CVF International Conference on Computer Vision (ICCV), pp. 9298–9309, 2023.
+[22] W. Huang, C. Wang, Y. Li, R. Zhang, and L. Fei-Fei. ReKep: Spatio-Temporal Reasoning of Relational Keypoint
+Constraints for Robotic Manipulation. 8th Conference on Robot Learning (CoRL 2024), PMLR 270: 4573–4602,
+2025.
+[23] Z. Liu, M. Zhang, and Y. Li. KUDA: Keypoints to Unify Dynamics Learning and Visual Prompting for Open-
+Vocabulary Robotic Manipulation. IEEE International Conference on Robotics and Automation (ICRA), pp. 10561–
+10569, 2025. doi:10.1109/icra55743.2025.11128038.
+[24] B. Kim, S. H. Park, S. Sim, S. Moon, S. Lee, and J. Shin. Dexterous Point Policy: Learning Point-based Dexterous
+Hand Policies from Human Demonstrations. arXiv preprint arXiv:2606.10614, 2026.
+[25] F. Yang, D. Luo, W. Chen, J. Lin, J. Cai, K. Yang, Z. Li, and Y. Wang. Multi-Keypoint Affordance Representation
+for Functional Dexterous Grasping. IEEE Robotics and Automation Letters, 10(10): 10306–10313, 2025.
+doi:10.1109/lra.2025.3601041.
+[26] J. Liang, W. Huang, F. Xia, P. Xu, K. Hausman, B. Ichter, P. Florence, and A. Zeng. Code as Policies: Language
+Model Programs for Embodied Control. IEEE International Conference on Robotics and Automation (ICRA),
+pp. 9493–9500, 2023. doi:10.1109/icra48891.2023.10160591.
+[27] P. Isola. Robot-Use Agents. Massachusetts Institute of Technology, September 7, 2026.
+17
+
+
+[28] J. Lee, I. Baek, S. Kim, S. Jeon, M. Kim, B. Kim, and N. Kwak. RobotUse: Allocating Computation, Context, and
+Decisions. arXiv preprint arXiv:2610.04929, 2026.
+[29] Z. Chu, E. T. Barr, C. Le Goues, P. O’Hearn, M. Harman, F. Sarro, and H. Ye. OpenRUA: Robot-Use Agents Are
+Zero-Shot Visuomotor Policies. arXiv preprint arXiv:2610.02459, 2026.
+[30] Y. Guo, H. Yan, Z. Zhong, T. Ban, J. Gao, X. Ji, C. Liu, Y. Liu, Q. Lu, Y. Ma, C. Shi, Q. Yang, P. Yuan,
+S. Zhou, X. Zhu, H. Li, and J. Chen. Fast-RUA: Post-Training a Real-Time Robot-Use Agent. arXiv preprint
+arXiv:2612.06021, 2026.
+[31] L. Ye, X. Li, A. Wang, Z. Wang, L. Yang, Z. Song, J. Hu, X. Chen, K. Yang, C. Yuen, J. Xiong, and H. Jiang.
+Lower Cost, Better Actions: ManipISA for Open-Weight Robot Agents. arXiv preprint arXiv:2612.05002, 2026.
+[32] Y. Yang, K. Gu, Y. Wen, H. Li, Y. Zhao, T. Wang, and X. Liu. ManiAgent: An Agentic Framework for General
+Robotic Manipulation. arXiv preprint arXiv:2510.11660, 2025.
+[33] Z. Wang, Y. Dang, X. Shi, M. Gao, C. Yin, S. Tam, H. Liu, Y. Wang, Y. Lu, S. Zhang, X. Cong, and Y. Yao.
+JustRUA: A Controlled Study of GPT-6 Robot-Use Agents. arXiv preprint arXiv:2611.16009, 2026.
+[34] Y. Lai, J. Zhong, Y.-J. Li, L. Wang, C. Liu, Y. Tang, M. Li, X. Xiao, W.-L. Chao, K. Psounis, X. Yang, L. Zhao,
+Z. Mai, and R. Fan. Toward Agentic Robotics: A Large-Scale Study of Harness Design for Robot-Use Agents.
+arXiv preprint arXiv:2611.34778, 2026.
+18

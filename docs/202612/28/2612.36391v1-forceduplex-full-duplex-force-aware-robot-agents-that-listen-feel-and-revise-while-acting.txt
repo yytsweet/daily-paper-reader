@@ -1,0 +1,697 @@
+ForceDuplex: Full-Duplex Force-Aware Robot
+Agents that Listen, Feel and Revise While Acting
+Wangyu Sun1, Shuai Li, Yuhua Zheng, Naimeng Cang, Suoquan Wu, and Yihong Zhao
+1Hangzhou Institute for Advanced Study, University of Chinese Academy of Sciences
+sunwangyu25@mails.ucas.ac.cn
+Abstract—Today’s robot foundation-model agents are half-
+duplex: they observe, think, then act, so a new instruction
+or unexpected contact must wait for the current action or
+inference to finish. We introduce ForceDuplex, a full-duplex
+robot-use agent that keeps listening, seeing and feeling while
+moving, revising its physical commitments mid-motion and mid-
+contact. ForceDuplex rests on four ideas. (i) A semantic–physical
+contract of versioned, leased and revocable commitments lets a
+slow vision-language model (VLM) steer a fast local controller
+without blocking it. (ii) In-generation interleaving injects new
+language and contact evidence into an unfinished decoding of
+the same VLM context, so a later correction can apply before
+an earlier one finishes. (iii) Compile-once, point-anywhere actions:
+a warm-up pass compiles the live scene into a variable-size
+action-embedding set, and a 2.6 MB force-gated pointer head
+selects among abstract, scene-instantiated actions without a fixed
+action vocabulary. (iv) Bidirectional certificates: a white-box hybrid
+contact solver returns stall and infeasibility certificates that wake
+the VLM for retreat, re-observation and re-entry. Revisions are
+expressed as goal patches with explicit scope inheritance, enabling
+language to query object-owned force history (“go back to where
+it was lighter”). In paired MuJoCo ablations over 432 tasks, full
+ForceDuplex completes 90.0% versus 38.9% for a half-duplex
+agent and 49.3% for an admittance baseline, recovers 48/48
+jammed insertions, revokes in 4 ms median instead of 2.4 s, and
+executes 96/96 mid-motion edits. The pointer head reaches 97.8%
+zero-shot accuracy on held-out objects and phrasings at 58 ms
+P95 on one RTX 4090. A physical UR5 deployment with wrist
+force sensing and a native 125 Hz loop completes open-vocabulary
+pick-and-place of an unseen object onto an unseen platform.
+I. INTRODUCTION
+Humans do not stop moving to listen. A person carrying a
+part toward a tray can be told “no, the other one” and bend
+the trajectory without putting the part down; a person wiping
+a surface can be told “softer” and reduce pressure on the next
+stroke; a person whose peg catches on a hole rim feels the jam,
+backs off and looks again. Each case requires three streams—
+speech, vision and touch—to update a single ongoing intention
+while the body keeps acting.
+Robot foundation models have made large strides in mapping
+language and images to actions [1], [2], [9], [10], and real-
+time chunking overlaps inference with execution [4]. Yet the
+dominant interaction pattern remains half-duplex. An instruction
+is consumed, an action chunk or program is produced, and new
+language is queued to the next boundary. Contact is handled
+either inside a black-box policy or by a fixed low-level reflex
+that cannot tell the language model why it stopped. Spoken-
+dialogue models such as Moshi [12] show that full-duplex
+interaction is a qualitatively different regime for conversation.
+We argue the same is true for physical agents, and that the
+missing piece is not a larger model but an interface: a precise
+contract describing what the slow model may promise, how
+long that promise lives, who may revoke it, and how the
+physical layer reports back.
+ForceDuplex is such an interface together with the models
+that use it. Our contributions are:
+1) Full-duplex robot-use agents. We formulate listen-while-
+acting manipulation as a contract between a streaming
+VLM and a local controller. Every commitment carries a
+version, a lease and a scope; any newer version atomically
+invalidates outstanding commitments and outstanding
+inference, and a lease can never be renewed by the
+passage of time alone (Sec. III).
+2) In-generation interleaving. New utterances and contact
+summaries enter the same key–value context while a
+previous response is still being decoded. A later revision
+may finish first and win by revision order, instead of
+waiting for, or discarding, the earlier one (Sec. IV).
+3) Goal patches with scope inheritance. The model never
+emits a task-phase sequence. It emits short patches to
+a goal state, and an explicit scope-transition operator
+decides what is inherited, cleared or rebound. Language
+can query object-owned force history, e.g. return to the
+region with the lowest past load (Sec. V).
+4) Compile-once, point-anywhere actions. A warm-up
+compiles the live table into a variable-size action-
+embedding matrix; a force-gated implicit pointer head
+trained on abstract actions then binds to whatever the
+scene offers, giving zero-shot generalization to unseen
+objects and phrasings with no fixed action vocabulary
+(Sec. VI).
+5) Bidirectional semantic–physical certificates. A white-
+box hybrid contact solver returns stall, infeasibility and
+state-limit certificates that drive retreat, re-observation,
+recompilation and re-entry, closing the loop from touch
+back to language (Sec. VII).
+6) Evidence across three levels: paired large-scale sim-
+ulation ablations and stress tests, an in-generation in-
+terleaving study with speech input, and a physical
+UR5 deployment with open-vocabulary pick-and-place
+of unseen objects (Sec. VIII).
+arXiv:2612.36391v1  [cs.RO]  22 Dec 2026
+
+
+Fig. 1. ForceDuplex revising its intention while acting (MuJoCo, 125 Hz, frozen VLM, live side and wrist views with force overlays). Top left: while carrying
+the block toward the left disc, the user says “change to the right disc, place it gently”; the goal is patched in flight (version 02) and the gripper continues
+without stopping. Top right: wiping with 4 N. Bottom left: “halve the pressure” and then “wipe back” are injected into the same unfinished decoding; the later
+instruction is applied within the active context and the measured normal force drops to 2 N while the stroke reverses. Bottom right: multi-axis insertion with a
+displaced fixture handled by the white-box hybrid contact solver.
+II. RELATED WORK
+Vision-language-action models.
+RT-2 [1], OpenVLA [9] and
+π0 [10] map images and text to actions; Diffusion Policy [11]
+and flow-based heads generate continuous chunks. Code as
+Policies [2] composes perception and control primitives. These
+systems are trained or prompted per episode and treat a new
+instruction as a new episode. ForceDuplex instead keeps one
+live intention and edits it, and its pointer head scores a scene-
+instantiated set of actions, following the pointer principle of
+indexing variable inputs [3] rather than decoding into a fixed
+vocabulary.
+Latency and asynchronous execution.
+Real-time chunk-
+ing [4] overlaps inference with execution so that a robot
+does not freeze while thinking. This addresses continuity;
+ForceDuplex addresses validity: which pending outputs remain
+admissible after intent changes, and how a controller can be
+steered and revoked mid-contact.
+Full-duplex interaction.
+Moshi [12] demonstrated full-
+duplex spoken dialogue with simultaneous listening and speak-
+ing. We transfer the notion to embodied action, where the
+“speech” is a physical commitment with inertia, contact and
+safety constraints, and where revocation must be enforced by
+the device rather than by the model.
+Contact control.
+Hybrid position/force control [5] and
+impedance control [13] assign different objectives to different
+task directions. ForceDuplex does not replace them; it lets a
+language agent commission a contact controller, receive white-
+box certificates from it, and decide what to do next.
+III. THE FORCEDUPLEX CONTRACT
+Three clocks.
+ForceDuplex separates the semantic clock of
+the VLM (tens to hundreds of ms per response), the perception
+clock of cameras (25–40 ms) and the control clock of the station
+(8 ms, 125 Hz). No clock waits for a slower one.
+Commitments.
+Each output of the semantic process is an
+ActionProposal p = (v, a, m, g, γ, s, ℓ) with version v,
+action identity a, mode m ∈{free-6D, contact, gripper}, 6-D
+target g, grip γ, speed s and lease ℓ. The station admits p
+only if v equals the current version and the lease, measured
+from the exposure time of the observation that produced p,
+has not expired. A renewal must carry a newer observation;
+a control tick alone cannot extend a commitment. Every user
+utterance increments v, which (a) invalidates all older proposals
+
+
+at the station, (b) cancels outstanding inference tickets and
+(c) switches the model memory to a fresh session key so that
+stale context cannot leak into the new intention.
+Station
+feedback.
+At
+125 Hz
+the
+station
+returns
+StationFeedback with the active version and mode, pose,
+grip, compensated wrench, handover reason, solver status,
+compliance offset, virtual energy storage and peak force.
+This stream feeds both the policy (as observation) and the
+certificate logic (Sec. VII).
+Physical floor.
+A single native writer drives the arm over
+RTDE to a resident controller script. Protection belongs only
+to the explicit model decision, the human operator and native
+hard guards: force and moment limits, speed limits, workspace
+bounds and a 350 ms true-link-loss watchdog. We deliberately
+add no vision- or model-timeout stops above this floor: the
+agent’s semantics, not ad-hoc gates, decide when to pause.
+IV. IN-GENERATION INTERLEAVING
+A full-duplex agent must accept input while the model
+is still producing output. ForceDuplex keeps one frozen
+MiniCPM-o 4.5 backbone [6] with a bounded attention cache
+(system prefix retained, older blocks evicted from 4096 toward
+2600 tokens). During open-vocabulary grounding the decoder
+exposes insertion points after the 1st, 7th and 12th token; a new
+frame, utterance or contact summary can be appended there, and
+the decoder continues in the same context. Each interpretation
+is tagged di = (ui, ri, si, ki, vi, ∆Ci, Hi)—utterance, revision,
+source order, the last completed physical tick, the version read,
+the goal delta and the frozen evidence query. Revisions win
+by revision number, not by arrival time, so a short correction
+injected after the first field of a longer instruction can complete
+inside the active cache and be applied first. Grounding caches
+are isolated from the policy cache, and a replay of the cached
+context reproduces the live top-5 field ranking with cosine
+similarity 0.99994. Text or streaming speech (on-device ASR)
+can be the input channel.
+V. GOAL PATCHES WITH SCOPE INHERITANCE
+ForceDuplex does not ask the VLM for an action sequence.
+Each response is a patch of one to four atoms over a typed
+goal state C:
+patch = atom (SP atom)0..3,
+atom = field DIGIT1..3 | - field | op,
+with fields for entity, reference frame, path relation, region,
+direction, speed, load, axis, grip, history query and placement
+style, and operators such as min, max, reverse, half,
+lighter, slower, resume. Field indices are interpreted
+only against the candidate table of the current request, and
+each first letter is a single constrained token, so decoding is
+short and unambiguous. The goal is updated by
+Ci = ΠF≤k
+[︁
+Φdi,Hi
+(︁
+RSi−1→Si(Ci−1)
+)︁]︁
+,
+(1)
+where S = (E, K, relation) is the scope, R decides what
+survives a scope change, Φ applies the local delta using frozen
+evidence Hi, and ΠF≤k projects onto physical facts measured
+up to tick k (e.g. an object already grasped stays grasped).
+Changing only direction keeps the region and load; redirecting
+during a carry keeps the measured grasp and rebuilds the
+remaining path; switching objects clears loads and contact
+axes. Because the state retains object-owned force history, the
+patch Q min selects the past region with the lowest mean
+load and binds it to the current geometry. Bounded geometric
+resolvers turn C into piecewise Hermite references, wiping
+into a tangent plus normal-force objective, and insertion into a
+hybrid solver task.
+VI. COMPILE-ONCE, POINT-ANYWHERE ACTIONS
+Warm-up compilation.
+Before execution a warm-up pass
+grounds the table with the VLM on both views, back-projects
+wrist RGB-D, estimates a principal axis per object and emits
+a SceneActionSpace: objects with anchors (pre-grasp,
+grasp, pre-place, support, insertion entry) and a typed candidate
+table of actions (relative motion, gripper, 6-D reach, contact
+placement, insertion, retreat). Each action is embedded from its
+object name, verb description and geometry into E ∈RK×400,
+with K changing per scene (6–28 in our data). This happens
+once per scene; it is the only place where open vocabulary
+enters.
+Implicit pointer head.
+At run time a query qt ∈R384 is
+formed from the backbone state, lexical features, propriocep-
+tion and a force encoder over the last 64 six-axis samples
+(dilated temporal convolutions with rates 1, 4, 16, gated by
+0.5 + σ(g(ht))). Two read-outs score the candidates: a scaled
+bilinear product q⊤
+t Wek/
+√
+384 and a single masked cross-
+attention pointer. The selected action also receives a bounded
+6-D residual (±3 mm, ±30 mrad), a handover probability and
+an abort probability. Because the head scores rows of E rather
+than fixed classes, it is trained on abstract actions and binds
+at run time to whatever objects the warm-up found. The head
+has 0.57–0.65 M trainable parameters (2.3–2.6 MB).
+VII. BIDIRECTIONAL SEMANTIC–PHYSICAL CERTIFICATES
+Near contact, control passes from free-space 6-D servoing
+to a local hybrid solver (HICS) running natively at 125 Hz.
+Handover triggers on a geometric envelope (15 mm, 5◦) or
+an early reaction above 2 N, with a 40 ms bumpless blend
+initialized from the measured pose, velocity and tared wrench.
+The solver uses coupled 6-DoF admittance, force/position
+subspaces, planar collision constraints and a virtual energy
+bound, and reports a step status. We deliberately avoid multi-
+point contact prediction under unknown friction.
+The key mechanism is the return path. When the solver
+certifies infeasible or state_limit, or axial progress
+stalls under persistent opposition, the station revokes the
+proposal, brakes, retreats 15 mm, and injects a contact-blocked
+certificate into the streaming context. The agent re-observes the
+fixture, recompiles the action set and re-enters. Language and
+touch thus share one channel: a user edit and a jam certificate
+are both version events, but an edit replaces the intent while a
+certificate preserves it and asks for new evidence.
+
+
+TABLE I
+PAIRED FORCEDUPLEX ABLATIONS IN MUJOCO. ALL PLANNED TRIALS CONTRIBUTE TO SUCCESS RATES.
+Policy
+Success (%)
+TTFM
+Revoke
+Peak force (N)
+Jam
+Novel
+Rate
+95% CI
+(ms)
+(ms)
+P95
+Max
+(%)
+(%)
+V5.2 fixed
+20.4
+[17.1, 23.8]
+86.1
+6.0
+15.22
+15.77
+0.0
+0.0
+V6.0 DSL half
+38.9
+[36.3, 41.4]
+72.7
+2422.0
+15.46
+20.65
+0.0
+33.3
+V6.0 DSL full
+72.5
+[69.9, 75.0]
+72.8
+4.0
+15.55
+21.37
+0.0
+33.3
+V6.1 free 6D
+49.5
+[47.2, 51.9]
+59.3
+4.0
+15.41
+25.26
+0.0
+29.2
+V6.1 admittance
+49.3
+[46.1, 52.5]
+59.4
+4.0
+11.96
+25.26
+0.0
+29.2
+V6.3 HICS
+90.0
+[88.7, 91.4]
+59.5
+4.0
+11.96
+25.26
+100.0
+29.2
+Each policy runs 432 trials in nine equal strata. Jam and novel each use 48 trials. Intervals use 10,000 stratified paired cluster bootstrap resamples. TTFM
+is host time to the first 1 mm of simulated motion. Revoke uses the simulation clock over 96 edits. Both are medians with missed events at +∞(NR if
+unreached). Force uses the highest 1 ms force norm per trial, including overload stops. Novel items are named geometric surrogates held out from pointer
+training.
+VIII. EXPERIMENTS
+We evaluate at three levels: (A) large-scale paired simulation
+of complete configurations, (B) an in-generation interleaving
+study with a frozen backbone and live rendering, and (C) a
+physical UR5 deployment. All inference runs on one RTX 4090
+(BF16).
+A. Paired ablation of six agent configurations (MuJoCo)
+Each configuration runs the same 432 inputs in nine strata
+of 48: open pick-and-place, held-out objects, occlusion with
+pushed targets, edits in free space, edits in contact, soft
+placement, small- and large-offset insertion, and jam recovery.
+Configurations are: V5.2 fixed state machine; SceneDSL half
+duplex; SceneDSL full duplex; pointer head with free 6-D
+motion; pointer head with a simple admittance baseline; and
+full ForceDuplex (pointer + HICS + certificates). Intervals use
+10,000 stratified paired cluster bootstrap resamples [8].
+Table I and Fig. 2 summarize the results. Full duplex
+matters most: with identical scene language, full duplex
+completes 72.5% versus 38.9% for half duplex, revokes 96/96
+edits within 500 ms (half duplex: 0/96), and cuts the median
+edit-to-zero command from 2422 ms to 4 ms. Certificates turn
+jams into successes: full ForceDuplex recovers 48/48 jammed
+insertions that every other configuration fails, completes
+44/48 soft placements (admittance: 5/48) and 48/48 large-
+offset insertions (admittance: 35/48). Overall it reaches 90.0%
+(389/432), +40.7 points over the admittance baseline with
+paired interval [37.7, 43.8], while lowering P95 peak force
+from 15.4 to 11.96 N relative to free-space control. The pointer
+head answers 1,040/1,040 requests within 80 ms (P95 56.66 ms),
+and in contact edits the median input-to-revocation and input-
+to-braking times are 3 ms and 15 ms.
+Stress.
+We further ran 17,280 episodes over three task
+seeds with Wi-Fi jitter (80–150 ms), sustained occlusion, force
+drift and contact-time edits. Full ForceDuplex keeps 140/144
+completions under sustained occlusion and 144/144 under
+contact-time edits (median revoke 3.0 ms, brake 11.0 ms), and
+improves on admittance by +18.1 points [16.0, 20.0]. Under
+heavy link jitter, every configuration degrades; leases correctly
+stop motion when renewals stop arriving (1020 watchdog stops),
+TABLE II
+POINTER HEAD: ZERO-SHOT ACTION SELECTION ON 552 SCENES WITH
+HELD-OUT OBJECT NAMES AND INSTRUCTION TEMPLATES (MEAN OF 3
+SEEDS).
+Force representation · read-out
+Seen Unseen Handover F1 P95 (ms)
+No force · dot
+40.00
+40.00
+0.000
+–
+Text wrench · dot
+98.99
+96.80
+0.987
+–
+Overlay proxy · dot
+99.86
+98.02
+0.997
+–
+Temporal gate · dot
+99.96
+97.31
+0.999
+57.88
+Temporal gate · cross-attn
+99.98
+97.78
+0.998
+57.98
+Unseen holds out 12 object names and 6 templates; K varies from 6 to 28. Accuracy
+is exact action identity per scene. Without force input the best achievable accuracy on
+this paired design is 40%.
+which identifies renewal transport, not the policy, as the next
+engineering bottleneck.
+B. Abstract actions bind to unseen scenes
+Table II evaluates the pointer head offline. Training uses
+recorded dual-view exposures with programmatic contact
+conditions; test scenes hold out object names and phrasings.
+Without force, the head cannot distinguish continue, handover
+and retract on identical images (40% ceiling). With any force
+representation it exceeds 96.8% zero-shot; the temporal gate
+gives the best handover F1 (0.9988) with 8 false positives in
+4,968 negatives, and cross-attention the best seen accuracy.
+End-to-end latency, including the backbone, stays below 58 ms
+P95—well within the 80 ms budget required for full-duplex
+control. Errors are dominated by same-object phase confusions
+(151 of 184 for cross-attention); wrong-object selections are
+rare (19 of 8,280).
+C. In-generation interleaving with a live agent
+In the configuration of Fig. 1 a frozen backbone, a vision
+process and a 125 Hz single-writer physics process run concur-
+rently for three fixtures (carry, wipe, insert).
+• Redirect while carrying. “Right disc, gently” arrives while
+the block is held; the patched goal is adopted 168 ms later,
+the target is 20 mm away and the final placement error is
+2.05 mm.
+
+
+A Overall success
+432 paired MuJoCo tasks
+B Success by task (%)
+n = 48 per column
+Policy
+%
+0
+25
+50
+75
+100
+Open
+pick
+Novel
+pick
+Hidden
+shift
+Edit
+free
+Edit
+contact
+Gentle
+place
+Bore
+≤2 mm
+Bore
+≤6 mm
+Jam
+retry
+V5.2 fixed
+20.4
+0
+0
+50.0
+37.5
+12.5
+41.7
+25.0
+16.7
+0
+SceneDSL · half
+38.9
+85.4
+33.3
+0
+0
+0
+66.7
+100
+64.6
+0
+SceneDSL · full
+72.5
+87.5
+33.3
+100
+100
+100
+66.7
+100
+64.6
+0
+Pointer · free 6D
+49.5
+97.9
+29.2
+0
+50.0
+100
+4.2
+100
+64.6
+0
+Pointer · admittance
+49.3
+89.6
+29.2
+16.7
+66.7
+58.3
+10.4
+100
+72.9
+0
+V6.3 · HICS
+90.0
+89.6
+29.2
+100
+100
+100
+91.7
+100
+100
+100
+C Paired gain of V6.3
+Percentage points
+D Latency and peak force
+Comparator
+0
+20
+40
+60
+80
+Gain
+TTFM (ms)
+Edit (ms)
+P95 (N)
+Max (N)
+V5.2 fixed
++69.7
+86.1
+6.0
+15.22
+15.77
+SceneDSL · half
++51.2
+72.7
+2422.0
+15.46
+20.65
+SceneDSL · full
++17.6
+72.8
+4.0
+15.55
+21.37
+Pointer · free 6D
++40.5
+59.3
+4.0
+15.41
+25.26
+Pointer · admittance
++40.7
+59.4
+4.0
+11.96
+25.26
+V6.3 · HICS
+Ref.
+59.5
+4.0
+11.96
+25.26
+Bars and differences use 95% paired cluster bootstrap intervals. All timeouts and failures remain in the task counts.
+Medians include missed events (NR = not reached). TTFM uses host time to 1 mm. Edits use simulated time to revoke. Force uses 1 ms peaks.
+Fig. 2. Primary paired ablation in MuJoCo. Each task column shares inputs across configurations; the right panel shows paired completion gains of full
+ForceDuplex.
+• Two utterances, one decoding. “Halve the pressure” is
+submitted at tick 652; “wipe back” is injected once the first
+field is emitted and completes inside the active cache. The
+stroke reverses at tick 682 and the merged goal (reverse,
+2 N) holds from tick 686; submit-to-adopt latencies are 162
+and 271 ms, with a minimum 2.01 N during the transition.
+• Force history as a referent. With seven surface regions,
+the history query selects the region of lowest past load
+(1.84 N, s.e. 0.066 N); “only change direction” keeps the
+region, ending 4.89 mm from its center. Mirroring the
+statistics flips the choice as expected.
+• Physical commitments. With the socket displaced by 5 mm,
+the hybrid solver converges in three axes and inserts
+16.01 mm.
+• Control never waits. Over 5,181 control ticks the median
+period is 8 ms, per-fixture P99 is 8.13–8.25 ms and the
+maximum single control computation is 3.73 ms; 9 of 11
+inputs are first applied within 300 ms.
+D. Physical UR5 deployment
+ForceDuplex runs on a UR5 with a wrist six-axis force/torque
+sensor, a Robotiq 2F gripper, a side RGB-D camera and a wrist
+RGB-D camera. A PC with the RTX 4090 hosts the backbone
+and policy; a second host owns the sensors and a native C++
+RTDE loop that is the single writer to a resident controller script
+on the CB3 cabinet. The two hosts communicate over 5 GHz Wi-
+Fi tuned to a link-check P95 of about 9.8 ms. Live grounding,
+optical-flow tracking, dual-ray triangulation and wrist depth
+back-projection bind open-vocabulary phrases to metric targets;
+commitments carry versions and 500 ms leases, and the station
+applies the same contract as in simulation. In supervised
+operation, the agent received a free-form Chinese instruction
+naming an object it had never been trained on and a black
+platform likewise absent from training, grounded both from the
+live views, and completed the pick-and-place. The run exercised
+the full chain of grounding, versioned commitments, lease
+renewal, gripper confirmation and contact-aware lowering on
+hardware. Field logs also guided the design: they showed how
+per-frame depth sampling inside a single box can masquerade
+as target motion, which motivated anchoring verified targets
+during execution and protecting grasp and release phases from
+transient perception.
+IX. DISCUSSION AND OUTLOOK
+ForceDuplex shows that full-duplex behavior for robots
+is primarily an interface problem: once commitments are
+
+
+versioned, leased and scoped, and once the contact layer can
+talk back in certificates, a frozen VLM can steer a fast controller
+through edits, jams and history-referenced corrections without
+blocking. The current study uses one checkpoint and three
+simulation seeds; the pointer head is trained on programmatic
+contact conditions, and our hardware evidence is a supervised
+deployment rather than a statistical campaign. Large-scale
+physical evaluation of mid-motion edits and contact recovery
+on hardware is the natural next step.
+X. CONCLUSION
+We introduced ForceDuplex, a full-duplex force-aware
+robot agent that listens, feels and revises while acting. Its
+contract, in-generation interleaving, goal patches, compile-once
+pointer actions and bidirectional certificates together yield 4 ms
+revocation, certificate-driven jam recovery and zero-shot action
+binding in simulation, and open-vocabulary pick-and-place of
+unseen objects on a physical UR5.
+REFERENCES
+[1] A. Brohan et al., “RT-2: Vision-language-action models transfer web
+knowledge to robotic control,” in Proc. Conf. Robot Learning, vol. 229,
+2023, pp. 2165–2183.
+[2] J. Liang et al., “Code as policies: Language model programs for embodied
+control,” in Proc. IEEE Int. Conf. Robotics and Automation, 2023,
+pp. 9493–9500.
+[3] O. Vinyals, M. Fortunato, and N. Jaitly, “Pointer networks,” in Adv.
+Neural Inf. Process. Syst., vol. 28, 2015.
+[4] K. Black, M. Y. Galliker, and S. Levine, “Real-time execution of action
+chunking flow policies,” in Adv. Neural Inf. Process. Syst., 2025.
+[5] M. H. Raibert and J. J. Craig, “Hybrid position/force control of
+manipulators,” J. Dyn. Syst., Meas., Control, vol. 103, no. 2, pp. 126–133,
+1981.
+[6] OpenBMB, “MiniCPM-o 4.5,” model card, Hugging Face.
+[7] E. Todorov, T. Erez, and Y. Tassa, “MuJoCo: A physics engine for
+model-based control,” in Proc. IEEE/RSJ Int. Conf. Intelligent Robots
+and Systems, 2012, pp. 5026–5033.
+[8] B. Efron, “Bootstrap methods: Another look at the jackknife,” Ann.
+Statist., vol. 7, no. 1, pp. 1–26, 1979.
+[9] M. J. Kim et al., “OpenVLA: An open-source vision-language-action
+model,” in Proc. Conf. Robot Learning, 2024.
+[10] K. Black et al., “π0: A vision-language-action flow model for general
+robot control,” arXiv:2410.24164, 2024.
+[11] C. Chi et al., “Diffusion policy: Visuomotor policy learning via action
+diffusion,” in Proc. Robotics: Science and Systems, 2023.
+[12] A. Défossez et al., “Moshi: A speech-text foundation model for real-time
+dialogue,” arXiv:2410.00037, 2024.
+[13] N. Hogan, “Impedance control: An approach to manipulation: Part I—
+Theory,” J. Dyn. Syst., Meas., Control, vol. 107, no. 1, pp. 1–7, 1985.
