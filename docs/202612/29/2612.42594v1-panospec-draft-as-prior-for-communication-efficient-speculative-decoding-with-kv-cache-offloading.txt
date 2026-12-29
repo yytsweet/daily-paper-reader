@@ -1,0 +1,709 @@
+Title: PanoSpec: Draft-as-Prior for Communication-Efficient Speculative Decoding with KV Cache Offloading
+
+URL Source: https://arxiv.org/pdf/2612.42594v1
+
+Published Time: Tue, 29 Dec 2026 03:10:30 GMT
+
+Number of Pages: 18
+
+Markdown Content:
+# PanoSpec: Draft-as-Prior for Communication-Efficient Speculative Decoding with KV Cache Offloading 
+
+# Hengrui Lu 1 Xiang Li 1 Wenjie Li 2 Kai Fan 1 * 
+
+> 1
+
+Xidian University 2Hebei Normal University 
+
+hrlu@stu.xidian.edu.cn lixiangmail@stu.xidian.edu.cn liwenjie@hebtu.edu.cn kfan@mail.xidian.edu.cn 
+
+# Abstract 
+
+In long-context inference, self-speculative decod-ing reduces how often the GPU fetches an of-floaded key–value (KV) cache, but each verifica-tion pass may still transfer the full history from the host. We show that the quantized KV cache used for drafting can also reduce the bytes transferred per pass. PanoSpec uses short codes to distinguish BF16 values in each quantization interval. The GPU infers code widths from these intervals for parallel, bit-exact recovery. These smaller trans-fers shorten verification and increase decoding throughput even when the draft predictions stay the same. Given a GPU memory budget and pre-scribed draft values, we derive the minimum fixed number of supplementary bits per block for bit-wise recovery. Across two models, PanoSpec improves single-GPU decoding throughput by 37.5%–55.9% over the fastest sparse or quantized drafting baseline evaluated for each model. 
+
+# 1. Introduction 
+
+A coding agent may read a repository, edit several files, and inspect a long test log before issuing a single command. A research agent accumulates search results and passages from earlier sources as it decides what to look up next. In both cases, a short response can draw on a long history. In production traces of coding agents, Nixon et al. (2026) report median input and output lengths of 129.1K and 227 tokens per request. Traces of deep research agents show how this imbalance develops as tool results accumulate across calls (Arya et al., 2026). Consider a coding agent running its model locally on one GPU. The weights may fit, but the KV cache can outgrow the remaining memory. Decoding directly from a quantized cache saves space but uses approximate keys and values (Liu et al., 2024b; Hooper et al., 2024). Offloading the full cache to host memory (Sheng et al., 2023) preserves 
+
+> *
+
+Corresponding author. Preprint. December 26, 2026. 
+
+its precision. With dense attention, fetching the history at every step can dominate decoding time. Self-speculative decoding amortizes this cost by drafting several tokens with a smaller GPU cache and verifying them together with a single transfer. For a given output length, traffic depends on how often verification runs and how many bytes each pass transfers. A draft built from selected positions (Yue et al., 2026a) or a quantized copy of the history (Tiwari et al., 2025) can reduce the number of passes by helping the model commit more tokens at once. Lossless compression can shrink each transfer by exploiting regularities in the KV values (Guo & Joshi, 2026; Zhu et al., 2026). These two approaches have a natural connection. To draft with a quantized cache, the GPU already holds an approxi-mation to every key and value. If the host compresses the original cache on its own, the decompressor reconstructs each value from scratch. Yet the GPU already knows, for example, which quantization interval contains a value. How much more does the host have to send to identify the original value exactly? 
+
+We call this use of the draft Draft-as-Prior (Figure 1). The same GPU memory helps predict future tokens and recover past KV. Two representations can yield identical draft values yet reveal different amounts of information about the origi-nal cache. We derive how much the host must send for exact recovery when the draft values and GPU memory budget are fixed. In PanoSpec, the host sends a code identifying the original BF16 value within its interval. Intervals with fewer possible values can use shorter codes. On long, untruncated LongBench v2 prompts (Bai et al., 2025), PanoSpec decodes faster than sparse and dense quan-tized drafting baselines. With proposals and acceptance decisions fixed, PanoSpec transfers 38%–40% fewer bytes than our standalone lossless codec, which compresses the history without the draft. On both models, each byte of draft KV saves about one byte per verification pass, nearly matching a dedicated cache of the same size. 1arXiv:2612.42594v1 [cs.LG] 26 Dec 2026 PanoSpec: Draft-as-Prior for Speculative Decoding with KV Cache Offloading 
+
+(a) Conventional KV cache offloading       
+
+> KV cache at prefill Each decoding round Host GPU
+> PCIe
+> Quantized KV
+> Draft
+> Dequantized KV
+> Verify ABCABDOriginal KV Original KV Full cache per round
+
+(b) PanoSpec reuses the draft cache for verification         
+
+> KV cache at prefill Each decoding round Host GPU
+> PCIe
+> Quantized KV
+> Draft
+> Dequantized KV
+> Verify ABCABDOriginal KV Supplement
+> Recover
+> Supplement per round Intervals
+> Figure 1. Draft-as-Prior. Both systems draft with the same quantized KV cache. PanoSpec also uses its quantization intervals to reconstruct the original KV cache bit for bit, so the host only needs to store and send the missing information (the supplement). In both panels, the verifier accepts A and B and replaces C with D.
+
+Our contributions are as follows. • We characterize the shortest fixed-length supplement that allows exact recovery while preserving specified draft values under a GPU memory budget. • We introduce PanoSpec, which reduces host storage and verification traffic while recovering the KV cache bit for bit. The GPU infers code widths from the draft, so it can locate variable-length codes in parallel without decoding earlier values. • We measure single-GPU throughput across drafting methods. On three models, reusing the draft speeds up decoding even with identical predictions. 
+
+# 2. Background and Motivation 
+
+2.1. Offloaded Self-Speculative Decoding 
+
+Self-speculative decoding uses one model to propose and verify tokens (Zhang et al., 2024). Proposals can use ap-proximate KV when verification uses the full history (Le et al., 2026). In Figure 1, we call the compact GPU cache the draft KV .Suppose the draft proposes A, B, C. In one causal pass, the verifier scores B after A and C after the prefix A, B. All positions share one read of each history block. Greedy decoding keeps the matching prefix and corrects the first mismatch. If the target agrees on A and B but prefers D to C, the decoder commits A, B, D. A full match allows one extra token (Leviathan et al., 2023). Newly committed KV stays on the GPU. 
+
+2.2. Existing Approaches What does the draft read? Sparse drafts read selected positions (Sun et al., 2024; Sadhukhan et al., 2025). SnapKV selects them at prefill (Li et al., 2024), while Vegas updates them using the verifier’s attention scores (Yue et al., 2026a). A dense draft and verifier can share KV while using different activation precisions (Zhao et al., 2025). QuantSpec varies the precision of the cache itself, drafting from the upper four bits of each INT8 entry (Tiwari et al., 2025). 
+
+When does the history move? Compression can shorten the initial KV transfer from prefill to decoding (Liu et al., 2024a; Guo & Joshi, 2026), and drafting can begin before all bits arrive (Han et al., 2026). With offloading, the verifier needs the history every round (Yao et al., 2026). Systems can reduce waiting by scheduling verification per request (Ziashahabi et al., 2026) or overlapping transfers with com-putation (Yue et al., 2026b). 
+
+What must cross the link each round? The GPU can predict which entries to fetch (Lee et al., 2024), for instance using a low-bit KV copy as in SpeCache (Jie et al., 2025). Even with dense attention, some entries can stay on the host if the CPU computes their contribution (Aswin Raj R, 2026). When the GPU needs the entire history, the draft can still save bytes per entry by identifying each value’s quantization interval. To our knowledge, PanoSpec is the first to exploit draft KV as side information for lossless compression of the target KV cache. 
+
+2.3. Communication per Generated Token 
+
+In Figure 1, two matches yield three committed tokens (A, B, D) per transfer. Let Dj be the historical KV bytes fetched in round j and Lj the number of tokens committed. Then bytes per output token =∑︁ j Dj∑︁  
+
+> j
+
+Lj
+
+= DL . (1) 2PanoSpec: Draft-as-Prior for Speculative Decoding with KV Cache Offloading 
+
+Better predictions can raise L, while smaller transfers lower 
+
+D. Caching 1 GiB that would cross the link every round saves 1 GiB per pass. How much of this saving can we retain if we use that memory for drafting? 
+
+# 3. The Two Roles of Draft KV 
+
+To isolate the effect on communication, fix the values the model reads during drafting for each possible input. The proposals then stay the same under the same computation. We ask how many bits the host still needs to send for the GPU to recover the original history. 
+
+3.1. Prediction and Information 
+
+Both 1.125 and 1.25 round to the integer 1. Knowing this rounded value tells the GPU that the original lies between 0.5 and 1.5, but leaves the two values indistinguishable. If space permits, we can give them distinct resident codes and arrange for the draft to read both as 1. The verifier can now distinguish these two values without receiving that distinction from the host. Let X be a block of original KV bit patterns and U = u(X)
+
+the values prescribed for drafting. The GPU stores a code 
+
+Z = f (X). It reads U from Z alone and recovers X with a supplement W from the host. Thus the two readers must satisfy 
+
+g(Z) = U, d(Z, W ) = X. (2) Both sides know the encoding rules. All block-specific information retained on the GPU counts toward the resident budget, including scales and other group parameters. Knowing Z reduces the verifier’s uncertainty about X. For any distribution of X, the chain rule for entropy (Cover & Thomas, 2006) gives 
+
+H(X) − H(X | Z) = H(Z) = H(U ) + H(Z | U ). (3) The first equality holds because X determines Z, and the second because Z determines U . All entropies are in bits. The first term on the right measures information supplied by the draft values themselves. The second measures ad-ditional distinctions between originals that yield the same draft values. Even if this second term vanishes, the first remains available to the verifier. The distinction matters for choosing what to store. Consider a bit that splits the possible histories into two equally likely sets. Revealing the bit reduces uncertainty about the history by one bit. If both sets call for the same next proposal, that distinction may be useless for drafting. If they call for different proposals, the same bit can determine whether the first token is accepted. Appendix A.1 quantifies the difference in the number of accepted proposals. 
+
+3.2. Communication Cost of Preserving a Draft 
+
+Caching B of the n raw bits in each block guarantees that the host can send the remaining n − B bits for every block. Equation (3) describes an average. To obtain a guarantee for every block while preserving the draft, we need to count which originals can share a code. Let X be the set of possible blocks, with |X | ≤ 2n and 
+
+1 ≤ B ≤ n. Allow each block a B-bit resident code and an 
+
+r-bit supplement. For a given code z, define 
+
+S(z) = {x ∈ X : f (x) = z}.
+
+All members of S(z) must yield the same draft value or the GPU cannot tell which value to use. Moreover, |S(z)| ≤ 2r ,since the supplement must distinguish all members. If N (u)
+
+originals yield draft value u, they need at least ⌈N (u)/2r ⌉
+
+resident codes of their own. 
+
+Example 1. Suppose eight originals yield two draft val-ues, and the GPU has two bits, hence four codes. Can the host send just one bit? Each code can then cover a pair of originals. The answer depends on how the originals split between the two classes.          
+
+> Class sizes Codes for first For second Total 6 and 2 3145 and 3 325
+
+In the first case, every original has a partner within its class. In the second, each class leaves one unpaired original. The two leftovers cannot share a code because their draft values differ. Thus four codes suffice only for the first split. 
+
+Theorem 1 (Fixed-length supplement) . Allow arbitrary assignment of resident codes. A scheme satisfying (2) for every block with B resident bits and r supplementary bits exists if and only if ∑︂  
+
+> u∈u(X)
+
+⌈︃ 
+
+N (u)2r⌉︃ ≤ 2B . (4) 
+
+Proof. The classes cannot share a resident code, so their separate lower bounds on the number of codes add. Con-versely, partition each class into groups of size 2r with a possibly smaller last group. Assign a distinct resident code to every group. Equation (4) ensures that these codes fit. Each code specifies a draft value, and an r-bit index within the group identifies the original. The smallest feasible nonnegative integer r in (4) is the minimum fixed supplement length rmin . A simple sufficient condition puts it close to direct caching. 
+
+Corollary 1. If the number of distinct draft values is at most 
+
+2B−1, then rmin ≤ n − B + 1 .
+
+3PanoSpec: Draft-as-Prior for Speculative Decoding with KV Cache Offloading 
+
+Proof. Set r = n − B + 1 . Before rounding, the sum in (4) is at most 2n/2r = 2 B−1. Rounding costs less than one code per class, which fits in the remaining 2B−1 codes. This is one bit per independently encoded block. A draft whose values fit in B − 1 bits can therefore coexist with a saving of at least B − 1 bits from the raw transfer, using 
+
+B bits on the GPU. The extra bit can be necessary. For the five–three split, divide the first class into groups of three and two, and keep the second class intact. Two bits suffice within each group, whereas one bit fails. Appendix A.2 extends this argument to variable-length prefix codes. 
+
+3.3. Exploiting a Fixed Draft Representation 
+
+Theorem 1 permits reassigning the resident codes. In prac-tice the model reads the draft at every proposal step. Arepresentation that makes these reads expensive can con-sume the time saved during verification. We therefore keep the quantized layout and its reader fixed. Given a used code z, the shortest fixed-length index for that code has length 
+
+r⋆(z) = ⌈log 2 |S(z)|⌉ . (5) Fewer bits cannot distinguish the candidates, and numbering them from zero attains the bound. A uniform length must cover the largest group. Allowing the width to depend on z
+
+gives lengths of two, one and two bits for the three groups above. These variable widths have a useful property. The GPU knows z before the supplement arrives. It can therefore determine the widths in parallel, then sum the preceding widths to find each index. In the example, the three indices start at bit positions zero, two and three. No per-index length field is needed. The challenge is to determine useful widths without enumerating all possible KV blocks. 
+
+# 4. PanoSpec 
+
+PanoSpec encodes the historical KV once. The GPU retains the quantized draft Z, and the host holds the supplement W
+
+for subsequent verification passes. The key to an efficient implementation of Section 3.3 is to replace enumeration of entire blocks with a simple calculation for each scalar. The quantization label and group parameters give both the approximate value needed for drafting and an interval from which to recover the original. 
+
+4.1. Quantized KV as a Prior 
+
+We group keys and values separately by channel across 64 consecutive tokens. A group stores a BF16 minimum a, a BF16 step s, and one integer label q per scalar. Given b label 
+
+> GPU
+
+0 1  
+
+> Draft 0.0
+
+1.0 2.0 3.0     
+
+> Interval
+> [0 .5,1.5]
+> Offset Value
+> 0192 ···  ···  ···  0.5 1.5 ···  ···  ···
+> 128 160 1.0 1.25
+> Host
+> 1 0 1 0 0 0 0 0
+> 8 bits over PCIe
+> Recover
+> Original KV
+
+1.25             
+
+> Figure 2. Drafting and recovery from the same label. The draft reads 01 as 1.0. The corresponding interval [0 .5,1.5] contains 193 BF16 values. The host sends the eight-bit offset 160 , the number of BF16 steps from 0.5to 1.25 .
+
+bits, the group has 2b equally spaced grid points starting at 
+
+a. Quantization assigns x to a nearest grid point. The draft attention kernel reads 
+
+ˆx = a + sq. (6) Keys and values may use different widths bK and bV . To-gether their group parameters cost 64 bits per 64 key–value scalar pairs. The resident cost is therefore bK + bV + 1 bits per pair, compared with 32 bits for BF16. We write K4V2, for example, for four key bits and two value bits. For an interior grid point, the midpoints to its neighbors bound the ordinary rounding interval 
+
+[ ˆ x − s/ 2, ˆx + s/ 2 ] .
+
+Reading q, a and s thus tells the verifier where to look for the original. Each thread can find this range independently. A scalar interval can include values inconsistent with the other entries in the group, so enumerating this interval can cost more than indexing a jointly feasible block. It avoids a joint search and leaves the draft reader unchanged. Appendix B specifies the boundary and rounding rules. 
+
+4.2. Lossless Conditional Coding An integer index for BF16. A numerical interval alone does not specify a bit width. BF16 values are more closely spaced at small magnitudes, so intervals of equal numerical length can contain very different numbers of bit patterns. We assign consecutive integers to adjacent BF16 values. Let 
+
+m be the low 15 bits of x interpreted as an unsigned integer, and let σ be the sign bit. Define 
+
+I(x) = {︄ 32767 − m σ = 1 ,
+
+32768 + m σ = 0 . (7) This bijection reverses the negative half and keeps the two signed zeros distinct. For finite values it orders the patterns by numerical value, breaking the tie at zero. 4PanoSpec: Draft-as-Prior for Speculative Decoding with KV Cache Offloading 
+
+Encoding an offset. An interval index and an offset within that interval together identify a value. A standalone tensor codec such as Shannonic encodes both (Ibrahim et al., 2026). In PanoSpec, the GPU knows the interval from the draft, so only the offset crosses the link for ordinary values. For endpoint ranks ℓ and h, the offset and recovery rule are 
+
+δ = I(x) − ℓ, x = I−1(ℓ + δ). (8) For P = h − ℓ + 1 patterns, ⌈log 2(P + 1) ⌉ bits cover the ordinary offsets and one reserved marker. In Figure 2, the label that gives 1 during drafting places 1.25 in a range of 193 patterns. An eight-bit offset identifies it exactly. 
+
+Wide intervals and exceptions. Near zero, even a narrow interval can span many exponents. When the calculated width reaches 11 bits, we switch to a sign bit and a ten-bit offset in a local window of magnitudes. The interval end-points also determine this window. In particular, a window covering 1,024 consecutive magnitude patterns spans eight complete BF16 exponent bins when aligned to a bin bound-ary. This lets both signs use the same set of magnitudes without paying for all the smaller exponents between the endpoints. Both formats reserve the all-ones code. If the offset is unrepresentable or collides with the marker, the encoder writes the marker and appends the original 16 bits to the block’s exception area. The marker has the same width as the code it replaces. 
+
+Proposition 1 (Bitwise recovery) . For each successfully encoded history block X, decoding its supplement with the same resident code gives d(Z, W ) = X bit for bit. Proof. For an ordinary offset, (8) restores the original rank and hence its unique bit pattern. For a local window, adding its base recovers the 15 magnitude bits and the stored sign completes the pattern. For a marker, the decoder copies the corresponding 16 bits verbatim. These disjoint cases cover every element in the block. Consequently, with the same prefix, verification batches and deterministic target computation, the verifier reads identical inputs to those obtained by transferring BF16 directly. Its choices agree at each position. Committing the same prefix and correction preserves the equality for the next round. Appendix B.5 tests recovery and generation separately. 
+
+4.3. Parallel Reconstruction for Verification 
+
+Each frame lists the starting offsets of its 512-scalar blocks. Within a block, each thread needs to know how many bits precede its code. Threads infer code widths from the draft labels and group parameters. An exclusive prefix sum over the widths (Blelloch, 1989) gives every code’s position be-fore any code is read. Threads then read the codes in parallel and scan the marker indicators to locate the exceptions. More precisely, write wi for the main width of element i
+
+and ei for the indicator that it carries a marker. Measured in bits from the start of its block, the addresses of its main code and, if needed, its raw exception are 
+
+pi =∑︂ 
+
+> k<i
+
+wk,pexc  
+
+> i
+
+= 32 ⌈︃∑︁ k wk
+
+32 ⌉︃ + 16 ∑︂ 
+
+> k<i
+
+ek. (9) The first term in the second line aligns the exception area to a word boundary. Thus a marker affects only the location of subsequent exceptions. It never changes where another thread must read its main code. Only the coarser block offsets travel with the frame. After encoding, the host can discard the original BF16 his-tory and keep only the supplement frames. The GPU reads the quantized KV directly for drafting. In each verification round, it fetches the same frames and reconstructs BF16 in a reusable buffer for the target attention kernel. It can prefetch the next frame while processing the current one. Section 5.4 measures whether the time saved on transfers outweighs the cost of reconstruction. 
+
+# 5. Evaluation 
+
+We first compare decoding throughput on a single GPU. We then hold the draft fixed to measure how much communi-cation its resident representation saves and how this affects verification time. Finally, we extend the history until a dense INT4 draft no longer fits. 
+
+5.1. Experimental Setup Models and workloads. We use a single NVIDIA RTX 3090 (24 GiB) for local inference. On our prompts, each model fits on the GPU but leaves too little room for the full BF16 KV cache. Qwen3-8B and Qwen2.5-7B-Instruct-1M (Yang et al., 2025a;b) each process nine untruncated LongBench v2 prompts from distinct documents, three each for single-document QA, multi-document QA and code repository understanding. Input lengths in Table 1 include instructions. We propose up to 16 tokens per round and decode greedily until the first end-of-sequence token or 1,024 output tokens. 
+
+Baselines. All methods use the same engine and BF16 target. SnapKV selects 2K positions at prefill. After each verification, Vegas updates a working set covering 7% of the history. QuantSpec combines the high and low four bits for INT8 verification. At 512K on Qwen2.5, this cache and the BF16 weights each require about 14 GiB, exceeding 24 GiB together. Our adaptation (QuantSpec †) retains the INT4 draft and offloads the BF16 history for verification. 5PanoSpec: Draft-as-Prior for Speculative Decoding with KV Cache Offloading                                                             
+
+> Table 1. Single-GPU decoding on LongBench v2. Throughput is the geometric mean over nine prompts per model. Traffic measures historical KV transferred for verification per output token. †denotes INT4 drafting with offloaded BF16 history. Peak GPU Committed Traffic Throughput (tokens/s) Method (GiB) tokens/round (GiB/token) Decode With preparation
+> Qwen3-8B ·100,299–117,915 input tokens
+> SnapKV 17.88 8.04 1.834 8.20 7.85 Vegas 18.20 12.09 1.220 9.27 8.87 QuantSpec †21.32 15.53 0.949 11.44 10.91
+> PanoSpec 21.34 15.53 0.427 15.73 14.78
+> Qwen2.5-7B-Instruct-1M ·400,301–521,530 input tokens
+> SnapKV 17.89 10.92 2.163 6.73 5.92 Vegas 16.95 13.13 1.817 6.96 6.19 QuantSpec †22.38 14.96 1.582 7.31 6.47
+> PanoSpec 22.46 14.96 0.682 11.40 9.45
+> SnapKV Vegas QuantSpec †PanoSpec Gain over the fastest baseline Decode throughput (tokens/s)
+> 0510 15
+
+(a) Qwen3-8B     
+
+> Single-doc QA Multi-doc QA Code repository
+> +35.5% +38.0% +39.1%
+> 0510 15
+
+(b) Qwen2.5-7B-Instruct-1M       
+
+> Single-doc QA Multi-doc QA Code repository
+> +59.2% +55.9% +47.0%
+> Figure 3. Decoding throughput by task on LongBench v2. Bars show geometric means over three prompts, excluding preparation. Each arrow starts at the fastest baseline for that model and task and shows the gain from PanoSpec.
+
+Draft width. We first reserve memory for weights and working space, then compare feasible widths by tokens committed per round and the time to draft and verify them. For both models in Table 1, PanoSpec uses K4V4, matching the label widths of QuantSpec †. Appendix F.1 gives the selection criterion and pilot results. 
+
+Measurement. We use dense prefill for all methods and report its cost separately (Appendix E.2). Since PanoSpec encodes the resulting KV, it can also follow faster prefill methods that retain all positions, such as MInference (Jiang et al., 2024). After warm-up, we time drafting, transfers, reconstruction, verification, commitment and working-set updates. Throughput with preparation includes the final prompt segment and setup. We report geometric mean throughput across prompts, traffic from (1) and peak GPU memory including weights (Appendix C). 
+
+5.2. Overall Performance 
+
+PanoSpec achieves the highest throughput on all 18 prompts, with or without preparation. QuantSpec † is the fastest base-line on average for both models (Table 1). Relative to QuantSpec †, PanoSpec increases decoding throughput by 
+
+37.5% on Qwen3 and 55.9% on Qwen2.5. Including prepa-ration, the gains are 35.4% and 46.1% (Appendix E.1). Across tasks, the gain over the fastest baseline ranges from 35.5% to 59.2% (Figure 3). On the Qwen2.5 code task, Vegas is the fastest baseline at 8.01 tokens/s. PanoSpec reaches 11.78 tokens/s, a 47.0% gain. On Qwen3, PanoSpec commits more tokens per round than Vegas (15.53 vs. 12.09) and transfers fewer bytes per round. Traffic falls from 1.220 to 0.427 GiB per output token. On a separate 200K workload, a larger Vegas working set needs fewer rounds at similar peak memory (71 vs. 74). Smaller transfers still make PanoSpec 67.4% faster (Appendix E.3). PanoSpec and QuantSpec † propose and accept the same tokens in every round. At nearly equal peak memory, PanoSpec more than halves traffic per output token. How much of this saving comes from reusing the draft? 
+
+5.3. The Information Value of Draft KV Holding the draft fixed. Standalone lossless compression reduces the bytes needed to transfer KV (Guo & Joshi, 2026; Zhu et al., 2026) or store it on the GPU (Liang & Mi, 2026). 6PanoSpec: Draft-as-Prior for Speculative Decoding with KV Cache Offloading 
+
+(a) KV transfer per round (GiB) (b) Decode time (s) and throughput (c) Draft reuse vs. caching                                        
+
+> Draft + other Verify + commit tokens/s
+> 0816 24 0200 400 600
+> Qwen3 Qwen2.5
+> Raw BF16 14.74 318 373 11.80
+> Standalone 10.64 318 281 13.60
+> PanoSpec 6.63 319 199 15.73
+> Raw BF16 23.67 226 431 7.60
+> Standalone 17.02 227 325 9.05
+> PanoSpec 10.21 227 211 11.40 −37.7% −40.0% 33557799GiB saved per round Resident draft (GiB) Cache (1:1)
+> Qwen3
+> η= 0 .967
+> Qwen2.5
+> η= 1 .023
+> Figure 4. Reusing a fixed K4V4 draft for verification. (a) Arrows show traffic reductions relative to standalone compression. (b) Times are totals over nine prompts per model and include transfer and reconstruction. Throughputs are geometric means. (c) Each marker shows the extra traffic saved per round by reusing the draft on one prompt. The dashed line gives the dedicated cache reference. Labels report the aggregate ratios in Eq. (10).
+
+To isolate the additional saving from draft reuse, we vary only the transfer format, fixing the prefix, K4V4 draft and verification batches (Figure 4). The raw BF16 control uses the draft implementation of PanoSpec, which differs from that of QuantSpec †. Our standalone codec stores signs, magnitudes within a shared window and raw exceptions (Appendix D). The GPU recov-ers the history from this stream alone. For the conditional stream, it also infers each value’s interval from the draft. 
+
+How much does the draft save? On Qwen2.5, standalone compression saves 6.65 GiB per round, reducing traffic from 23.67 to 17.02 GiB (Figure 4a). Reusing the draft saves another 6.81 GiB, leaving 10.21 GiB. Relative to standalone compression, traffic falls by 37.7% on Qwen3 and 40.0% 
+
+on Qwen2.5. Storing only the supplement cuts host KV storage by 55% and 57%, respectively, relative to raw BF16 (Appendix D.4). In a separate offline comparison on sampled KV tensors, PanoSpec uses 24% fewer bytes than split-byte Zstd on Qwen3 and 38% fewer on Qwen2.5 (Appendix D.2). 
+
+Comparison with dedicated caching. A dedicated cache saves one byte per resident byte when the verifier reads the entire cache each round. How close does the draft come to this benchmark? For prompt i, let Ci and Ri be the standalone and conditional bytes per round, Mi the resident draft bytes and ni the number of rounds. The additional bytes saved per resident byte per round are 
+
+η =∑︁ i ni(Ci − Ri)∑︁  
+
+> i
+
+niMi
+
+. (10) Most prompts lie close to the one-to-one line in Figure 4c. On Qwen3, a 4.15 GiB draft saves 4.01 GiB per round. On Qwen2.5, a 6.66 GiB draft saves 6.81 GiB. The draft thus achieves ratios of 0.967 and 1.023 while also serving every prediction. Why can this ratio exceed one? Let ρ0, ρ 1 be the average code lengths in excess of H(X) and H(X | Z), respectively. By (3), the average difference in lengths is H(Z) + ρ0 − ρ1.A smaller coding overhead for the conditional stream can lift the saving above the size of Z. These measurements characterize the fixed layout of Section 3.3. 
+
+5.4. From Communication Savings to Throughput Does reconstruction pay for itself? On Qwen2.5, the 40.0% reduction in traffic cuts verification and commitment time by 35.1%, including reconstruction (Figure 4b). Across nine prompts, this time falls from 325.15 to 211.06 seconds. Drafting and other work take about 227 seconds in either case, so almost all 114 seconds saved carry through to de-coding. Throughput rises from 9.05 to 11.40 tokens/s. On Qwen3, the same change saves 82.05 seconds in verification while the remaining work grows by less than half a second. 
+
+Separating the two gains. Relative to raw BF16, the full gain in decoding throughput is 33.3% on Qwen3 and 49.9% on Qwen2.5. The incremental gains over standalone com-pression are 15.7% and 26.0% , respectively. Appendix E.1 reports paired 95% confidence intervals. Across all three transfers, the proposals, target choices, acceptance posi-tions and outputs match over 859 rounds and 13,149 output tokens. 
+
+How soon does the gain appear? We measure how prepa-ration affects shorter outputs using prefixes of the same gen-erations (Appendix E.2). On Qwen3 at 96 tokens, the gain over raw BF16 is 34% for decoding and 16% with prepara-tion. By 512 tokens the gains are 33% and 29%. Decoding benefits even at short lengths, while longer outputs spread the one-time encoding cost over more tokens. 7PanoSpec: Draft-as-Prior for Speculative Decoding with KV Cache Offloading                                      
+
+> Table 2. Qwen3-8B with 200K tokens of offloaded history. We generate 256 tokens for each of three PG-19 books. The top rows use the system baselines from Table 1. The bottom rows share the same K4V2 draft and differ only in how the verifier obtains BF16 history. QuantSpec †ran out of GPU memory during preparation on all three books. Peak GPU Committed Traffic Throughput (tokens/s) Method (GiB) tokens/round (GiB/token) Decode With preparation SnapKV 17.401 5.57 5.054 3.28 3.11 Vegas 17.759 9.85 2.856 4.52 4.25 QuantSpec †Out of memory during preparation K4V2, raw BF16 21.795 11.82 2.380 5.94 5.69 K4V2, standalone 21.849 11.82 1.717 7.19 6.47
+> PanoSpec 21.865 11.82 1.250 8.52 7.82
+
+A third model family. On nine short generations with Yi-9B-200K (Young et al., 2024), reusing the same K4V4 draft reduces traffic by 38.3% and increases decoding throughput by 23.2% over standalone compression (Appendix E.4). 
+
+5.5. Beyond the INT4 Memory Limit Longer histories. We offload 200K tokens from each of three PG-19 books (Rae et al., 2020) and generate 256 tokens per book with Qwen3. The BF16 history occu-pies 28.125 GiB. A K4V4 draft requires 7.91 GiB, and QuantSpec † runs out of memory during setup on all three inputs. Each bit per key–value pair costs 0.88 GiB. Reduc-ing only the values to two bits gives a 6.15 GiB K4V2 draft that retains every position. At the same size, K3V3 commits slightly more tokens per round on separate pilot prompts. With K4V2, the time saved elsewhere in decoding outweighs the cost of one extra verification pass across the three prompts. We therefore use K4V2 for all three books (Appendix F.1). 
+
+Throughput and traffic. With K4V2, PanoSpec com-mits 11.82 tokens per round and decodes at 8.52 tokens/s ,88.4% faster than Vegas (Table 2). Holding the draft fixed, PanoSpec reduces traffic from 20.28 to 14.77 GiB per round relative to standalone compression. This 27.2% reduction increases decoding throughput by 18.6%, with gains of 17%–20% across the three books. The 6.15 GiB draft saves 5.51 GiB per round, or 0.90 GiB per resident GiB. This approaches the dedicated-cache ref-erence in Section 5.3. 
+
+More concurrent histories. A K3V2 draft represents 256K Qwen3 positions in 6.75 GiB (36 GiB in BF16). This lets one GPU serve four 64K requests or two 128K requests concurrently. Across these batches, PanoSpec transfers about 22% fewer bytes than standalone compression (Ap-pendix F.3). 
+
+Scaling with weight quantization. Quantizing the weights frees GPU memory for the draft. For Qwen2.5-7B-Instruct-1M, a K4V4 draft uses 16,128 bytes per token (Ap-pendix F.2), so each additional GiB holds about 65K tokens. A draft covering one million tokens requires 15.02 GiB, leaving 8.98 GiB on a 24 GiB GPU for weights and all other allocations. This opens the possibility of million-token in-ference on a single consumer GPU while preserving the deployed model’s BF16 KV cache bit for bit. 
+
+# 6. Conclusion 
+
+A draft that predicts well lets the target commit more to-kens each time it reads the history. The draft also retains information that the verifier would otherwise have to fetch. PanoSpec puts that information to use by letting the GPU infer how to locate and decode the missing BF16 bits from its quantized KV cache. On two long-context workloads, the traffic saved per pass approaches that of dedicating the same memory to caching verification data. Across three models, this reuse accelerates decoding even when every proposal and acceptance decision stays fixed. A promising next step is to design the quantizer and the lossless code jointly, trading off prediction quality and verification traffic under a common memory budget. 8PanoSpec: Draft-as-Prior for Speculative Decoding with KV Cache Offloading 
+
+# AI Disclosure Statement 
+
+The authors led the research and exercised independent scientific judgment throughout the study. OpenAI Codex assisted with theoretical analysis, experimental work, and scientific writing. 
+
+# References 
+
+Arya, M., Bari, A., Parayil, A., Simmhan, Y., St. Amant, R., R¨ uhle, V., and Rajmohan, S. Understanding KV Residency in Production-Scale Agentic LLM Workloads. 
+
+arXiv preprint arXiv:2610.22863 , 2026. Aswin Raj R. SplitVerify: CPU-GPU Speculative Verifica-tion for Exact Long-Context Decoding. arXiv preprint arXiv:2611.39543 , 2026. Bai, Y., Tu, S., Zhang, J., Peng, H., Wang, X., Lv, X., Cao, S., Xu, J., Hou, L., Dong, Y., Tang, J., and Li, J. Long-Bench v2: Towards deeper understanding and reasoning on realistic long-context multitasks. In Proceedings of the 63rd Annual Meeting of the Association for Compu-tational Linguistics (Volume 1: Long Papers) , pp. 3639– 3664, 2025. doi: 10.18653/v1/2025.acl-long.183. Blelloch, G. E. Scans as primitive parallel operations. IEEE Transactions on Computers , 38(11):1526–1538, 1989. doi: 10.1109/12.42122. Cover, T. M. and Thomas, J. A. Elements of Information Theory . Wiley, 2nd edition, 2006. Guo, Y. and Joshi, S. SplitZip: Ultra Fast Lossless KV Com-pression for Disaggregated LLM Serving. In Advances in Neural Information Processing Systems , 2026. Han, W., Yeung, G. M., Barletta, M., Toner, W., Hoste, A., and Barker, A. Lynx: Progressive Speculative Quan-tization for accelerating KV Transfer in Long-Context Inference. arXiv preprint arXiv:2607.01831 , 2026. Hooper, C., Kim, S., Mohammadzadeh, H., Mahoney, M. W., Shao, Y. S., Keutzer, K., and Gholami, A. KVQuant: Towards 10 Million Context Length LLM Inference with KV Cache Quantization. In Advances in Neural Information Processing Systems , volume 37, pp. 1270–1303, 2024. doi: 10.52202/079017-0040. Ibrahim, K., Maheronnaghsh, M., and Moshovos, A. Shan-nonic: Efficient Entropy-Optimal Compression for ML Workloads. In Proceedings of Machine Learning and Systems , volume 8, pp. 1515–1529, 2026. Jiang, H., Li, Y., Zhang, C., Wu, Q., Luo, X., Ahn, S., Han, Z., Abdi, A. H., Li, D., Lin, C.-Y., Yang, Y., and Qiu, L. MInference 1.0: Accelerating Pre-filling for Long-Context LLMs via Dynamic Sparse At-tention. In Advances in Neural Information Process-ing Systems , volume 37, pp. 52481–52515, 2024. doi: 10.52202/079017-1663. Jie, S., Tang, Y., Han, K., Deng, Z.-H., and Han, J. SpeCache: Speculative Key-Value Caching for Efficient Generation of LLMs. In Proceedings of the 42nd Inter-national Conference on Machine Learning , volume 267 of PMLR , pp. 27917–27928, 2025. Le, H. A. D., Zhong, S., Lu, Y., Dou, Y., Yuan, J., Chuang, Y.-N., Fan, X., Wang, G., Chen, Y., and Hu, X. FAFO: Lossy KV Cache Compression for Lossless Inference Acceleration via Draftless Fumble Decoding. In Proceed-ings of the 43rd International Conference on Machine Learning , volume 306 of PMLR , pp. 63118–63148, 2026. Lee, W., Lee, J., Seo, J., and Sim, J. InfiniGen: Efficient Generative Inference of Large Language Models with Dynamic KV Cache Management. In 18th USENIX Sym-posium on Operating Systems Design and Implementation (OSDI 24) , pp. 155–172. USENIX Association, 2024. Leviathan, Y., Kalman, M., and Matias, Y. Fast inference from transformers via speculative decoding. In Proceed-ings of the 40th International Conference on Machine Learning , volume 202 of PMLR , pp. 19274–19286, 2023. Li, Y., Huang, Y., Yang, B., Venkitesh, B., Locatelli, A., Ye, H., Cai, T., Lewis, P., and Chen, D. SnapKV: LLM knows what you are looking for before generation. In Advances in Neural Information Processing Systems , volume 37, pp. 22947–22970, 2024. doi: 10.52202/079017-0722. Liang, H. and Mi, Z. KVSeal: Serving Long-Context LLMs with Losslessly Compressed KV Caches. arXiv preprint arXiv:2611.40469 , 2026. Liu, Y., Li, H., Cheng, Y., Ray, S., Huang, Y., Zhang, Q., Du, K., Yao, J., Lu, S., Ananthanarayanan, G., Maire, M., Hoffmann, H., Holtzman, A., and Jiang, J. CacheGen: KV Cache Compression and Streaming for Fast Large Language Model Serving. In Proceedings of the ACM SIGCOMM 2024 Conference , pp. 38–56, 2024a. doi: 10.1145/3651890.3672274. Liu, Z., Yuan, J., Jin, H., Zhong, S., Xu, Z., Braverman, V., Chen, B., and Hu, X. KIVI: A Tuning-Free Asymmet-ric 2bit Quantization for KV Cache. In Proceedings of the 41st International Conference on Machine Learning ,volume 235 of PMLR , pp. 32332–32344, 2024b. Nixon, W., Tian, M., Zheng, Y., Gunawi, H. S., and Yang, J. A Large-Scale Characterization of Human-Driven Agen-tic Workloads. arXiv preprint arXiv:2612.11778 , 2026. 9PanoSpec: Draft-as-Prior for Speculative Decoding with KV Cache Offloading 
+
+Peng, B., Quesnelle, J., Fan, H., and Shippole, E. YaRN: Efficient Context Window Extension of Large Language Models. In International Conference on Learning Repre-sentations , pp. 31932–31951, 2024. Rae, J. W., Potapenko, A., Jayakumar, S. M., and Lilli-crap, T. P. Compressive Transformers for Long-Range Sequence Modelling. In International Conference on Learning Representations , 2020. Sadhukhan, R., Chen, J., Chen, Z., Tiwari, V., Lai, R., Shi, J., Yen, I., May, A., Chen, T., and Chen, B. Mag-icDec: Breaking the Latency-Throughput Tradeoff for Long Context Generation with Speculative Decoding. In 
+
+International Conference on Learning Representations ,pp. 6835–6850, 2025. Sheng, Y., Zheng, L., Yuan, B., Li, Z., Ryabinin, M., Chen, B., Liang, P., R´ e, C., Stoica, I., and Zhang, C. Flex-Gen: High-Throughput Generative Inference of Large Language Models with a Single GPU. In Proceedings of the 40th International Conference on Machine Learning ,volume 202 of PMLR , pp. 31094–31116, 2023. Sun, H., Chen, Z., Yang, X., Tian, Y., and Chen, B. Tri-Force: Lossless acceleration of long sequence genera-tion with hierarchical speculative decoding. In Confer-ence on Language Modeling , pp. 4888–4903, 2024. doi: 10.52202/087200-0202. Tiwari, R., Xi, H., Tomar, A., Hooper, C. R. C., Kim, S., Horton, M., Najibi, M., Mahoney, M. W., Keutzer, K., and Gholami, A. QuantSpec: Self-speculative decoding with hierarchical quantized KV cache. In Proceedings of the 42nd International Conference on Machine Learning ,volume 267 of PMLR , pp. 59668–59686, 2025. Yang, A., Li, A., Yang, B., Zhang, B., Hui, B., et al. Qwen3 Technical Report. arXiv preprint arXiv:2505.09388 ,2025a. Yang, A., Yu, B., Li, C., Liu, D., Huang, F., et al. Qwen2.5-1M Technical Report. arXiv preprint arXiv:2501.15383 ,2025b. Yao, J., Shen, S., Du, K., Feng, S., Seo, D., Zhang, R., Huang, Y., Liu, Y., Lu, S., and Jiang, J. VeriCache: Turning Lossy KV Cache into Lossless LLM Inference. 
+
+arXiv preprint arXiv:2605.17613 , 2026. Young, A., Chen, B., Li, C., Huang, C., Zhang, G., et al. Yi: Open Foundation Models by 01.AI. arXiv preprint arXiv:2403.04652 , 2024. Yue, Y., Xue, Y., and Huang, J. Vegas: Self-speculative decoding with verification-guided sparse attention. In 
+
+Proceedings of the 43rd International Conference on Machine Learning , volume 306 of PMLR , pp. 152269– 152282, 2026a. Yue, Y., Xue, Y., Wang, C., Youssef, A., and Huang, J. Coda: Efficient Long-Context LLM Serving via Lossless KV Cache Offloading. arXiv preprint arXiv:2612.22688 ,2026b. Zhang, J., Wang, J., Li, H., Shou, L., Chen, K., Chen, G., and Mehrotra, S. Draft & Verify: Lossless Large Language Model Acceleration via Self-Speculative De-coding. In Proceedings of the 62nd Annual Meeting of the Association for Computational Linguistics (Vol-ume 1: Long Papers) , pp. 11263–11282, 2024. doi: 10.18653/v1/2024.acl-long.607. Zhao, J., Lu, W., Wang, S., Kong, L., and Wu, C. QSpec: Speculative Decoding with Complementary Quantization Schemes. In Proceedings of the 2025 Conference on Empirical Methods in Natural Language Processing , pp. 4779–4795, 2025. doi: 10.18653/v1/2025.emnlp-main. 240. Zhu, W., Sheng, Z., Deng, P., Hu, H., Zhou, X., Wei, X., and Wang, Z. LoomKV: Lossless KV Cache Compression from GPU Memory to SSD for LLM Serving. arXiv preprint arXiv:2611.32954 , 2026. Ziashahabi, A., Entezari Zarch, H., Gao, L., Annavaram, M., and Avestimehr, S. ASPIRE: Asynchronous Batched Self-Speculative Decoding for Long-Context LLM Inference. In Conference on Language Modeling , pp. 20286–20306, 2026. doi: 10.52202/087202-0677. 10 PanoSpec: Draft-as-Prior for Speculative Decoding with KV Cache Offloading 
+
+# A. Prediction and the Cost of Exact Recovery 
+
+A.1. What Can One More Bit Do for the Draft? 
+
+Fix the information already available to the draft. Suppose we reveal a binary feature J of the history with Pr( J = 1) = p,where 0 < p < 1. By (3), this reduces uncertainty about the history by the binary entropy h2(p) bits. How many more proposals can the draft expect to have accepted? For each drafting policy a in a finite set, let vj (a) be the expected number of accepted proposals given J = j, with at most 
+
+γ proposals per round. Observing J lets the draft choose a policy separately for each outcome. The gain over choosing a single policy in advance is 
+
+G = (1 − p) max  
+
+> a
+
+v0(a) + p max  
+
+> a
+
+v1(a) − max 
+
+> a
+
+{︁ (1 − p)v0(a) + pv 1(a)}︁ . (11) The draft can ignore J, so G ≥ 0. A policy optimal on the more likely branch loses at most γ proposals on the other. Since 
+
+h2 lies above the chords joining its values at 0, 1/2 and 1, we have 
+
+0 ≤ G ≤ γ min( p, 1 − p) ≤ γ 
+
+> 2
+
+h2(p).
+
+The gain is zero exactly when one policy is optimal on both branches. Otherwise every fixed policy loses on a branch of positive probability. For p = 1 /2, the upper bound is attained if two policies each have all γ proposals accepted on one branch and fail on the first proposal on the other. Thus the same one-bit reduction in uncertainty can yield zero or γ/ 2 additional accepted proposals. When both branches share an optimal policy, changing p varies the information available for recovery while the draft can keep that policy. 
+
+A.2. Preserving Draft Values with a Variable-Length Supplement 
+
+Corollary 1 compares the draft with caching B raw bits per block. Suppose the cache stores the first B bits of a compressed block. Can we preserve the draft and stay within one extra bit of this reference even on blocks that compress well? Let c0(x) be the length of a binary prefix codeword for block x. Cache its first B bits, padding shorter codewords. The host sends r0(x) = max {c0(x) − B, 0} bits. As in Section 3.2, every resident code must determine the prescribed draft value 
+
+u(x). It can have its own prefix code for the supplement. For each draft value u, define wu =∑︁ x: u(x)= u 2−r0(x).
+
+Theorem 2 (Pointwise bound for a prefix code) . For an integer d ≥ 0, a B-bit resident code preserving u(x) and a prefix supplement of length at most r0(x) + d for every x exist if and only if ∑︂ 
+
+> u
+
+⌈︁ 
+
+2−dwu⌉︁ ≤ 2B . (12) 
+
+Proof. Each resident code z = f (x) can represent only one draft value. For a supplement W (x) satisfying the length bound, Kraft’s inequality (Cover & Thomas, 2006) gives ∑︂   
+
+> x:f(x)= z
+
+2−r0(x)−d ≤∑︂   
+
+> x:f(x)= z
+
+2−| W (x)| ≤ 1.
+
+Thus the class of value u needs at least ⌈︁ 2−dwu⌉︁ distinct codes. Conversely, within each class, pack weights 2−r0(x)−d in nonincreasing order into bins of capacity one. When the next weight is 2−k, the remaining capacity is a multiple of 2−k, since every earlier weight and the initial capacity are such multiples. The weight fits unless the bin is full. Only the last bin can have unused space, so the class uses exactly ⌈︁ 2−dwu⌉︁ 
+
+bins. Assign each bin a distinct resident code. The converse of Kraft’s inequality gives a prefix code of lengths r0(x) + d
+
+within each bin. The bin determines the draft value and the supplement identifies the original. Since 2−r0(x) ≤ 2B 2−c0(x), Kraft’s inequality gives ∑︁ u wu ≤ 2B . With at most 2B−1 draft values, ∑︁ u ⌈wu/2⌉ ≤ 
+
+> 12
+
+∑︁ u wu + |u(X )| ≤ 2B . Hence one extra bit per block suffices. This construction may reassign resident codes. Appendix B describes how PanoSpec encodes the supplement when the draft layout is fixed. 11 PanoSpec: Draft-as-Prior for Speculative Decoding with KV Cache Offloading 
+
+# B. Bit-Exact Recovery on the GPU 
+
+B.1. From a Draft Label to a Code Width 
+
+The encoder sees both the original BF16 pattern and its quantized label. The GPU must find the code width before it can read the pattern. Both sides therefore compute the same candidate interval using only the stored label and group parameters. The encoder then checks whether the original actually fits. For each layer we encode K and V separately. A quantization group contains 64 consecutive positions in one channel of one KV head. For label width b ∈ { 2, 3, 4}, set Q = 2 b − 1. On finite BF16 inputs the group parameters and labels are 
+
+a = min  
+
+> i
+
+xi, s = BF16 (︃ max i xi − aQ)︃ , qi = clip [0 ,Q ](︃ round even 
+
+xi − a
+
+max( s, 10 −12 ))︃ .
+
+The denominator floor handles constant groups, for which s = 0 . Both encoder and decoder use the stored BF16 step s to compute the endpoints in single precision. 
+
+y− = a + max( q − 12 , 0) s, y+ = a + min( q + 12 , Q + 116 )s. 
+
+The last interval extends slightly beyond the final grid point to allow for rounding of s. Let t(y) take the high 16 bits of the single-precision representation of y as a BF16 pattern. Using the rank function in (7), set 
+
+ℓ = I(t(y−)) , h = I(t(y+)) , P = max(1 , h − ℓ + 1) , w = min {11 , ⌈log 2(P + 1) ⌉} .
+
+For example, the label in Figure 2 has a = 0 , s = 1 , b = 2 and q = 1 . The endpoints 0.5 and 1.5 have patterns 0x3F00 and 
+
+0x3FC0 . Their ranks differ by 192, giving 193 candidates and an eight-bit code. The original 1.25 has offset 160 ( 0xA0 ). This leaves 0xFF available as the exception marker. 
+
+B.2. Which Values Need an Exception? 
+
+Rounding an endpoint can put the original just outside the predicted interval. Conversely, rounding a width up to a whole number of bits can leave valid codes beyond the interval. The encoder tests the integer code directly in both cases. 
+
+Rank offset ( w < 11 ). Set c = I(x) − ℓ. Store c if 0 ≤ c < 2w − 1. The decoder adds ℓ and inverts the rank, including the distinction between the two signed zeros. 
+
+Local magnitude window ( w = 11 ). Near zero, many BF16 patterns can lie between the endpoints. The endpoint magnitude fields m− and m+ determine a window of 1,024 magnitudes. For sign σ and magnitude field m, compute 
+
+b0 = max {0, max( m−, m +) − 1023 }, j = m − b0, c = 1024 σ + j. 
+
+Store c if 0 ≤ j < 1024 and c < 2047 . For example, a negative value at the top of the window has c = 2047 . Its magnitude fits, but the code is reserved. 
+
+Raw exception. Whenever a test fails, the encoder writes 2w − 1 in the main stream and appends all 16 original bits to the block’s exception area. The marker occupies exactly w bits. An error in predicting the range can therefore increase the transfer size while preserving both the original pattern and every subsequent main-code address. 
+
+B.3. Frame Size 
+
+A frame covers 4,096 positions across all KV heads and 128 channels per head, for one layer and one of K or V. It contains 
+
+G blocks of 512 scalars. Each block stores its main codes in order, pads to a 32-bit boundary, then stores its Eg exceptions in the same order, two per word. The total byte count is 
+
+4[︄ 4 + G + 1 + 
+
+> G
+
+∑︂ 
+
+> g=1
+
+(︃⌈︃∑︁  
+
+> i∈g
+
+wi
+
+32 ⌉︃ +⌈︃ Eg
+
+2⌉︃)︃]︄ . (13) The first three terms count four header words (length, window base if used, scalar count and format), one start offset per block and one guard word. The encoder counts words before packing so that a prefix sum gives all block starts. The GPU already holds the labels and group parameters, which count toward the draft size in (10). 12 PanoSpec: Draft-as-Prior for Speculative Decoding with KV Cache Offloading 
+
+B.4. Locating Variable-Width Codes in Parallel 
+
+Suppose the first three codes have widths 8, 11 and 7. The third starts at bit 19 even if the second is a marker. The draft alone determines this address. To locate the second value in the exception area, we also need to count earlier markers. Algorithm 1 computes both addresses with parallel prefix sums. 
+
+Algorithm 1 Recover a conditional KV frame on the GPU 
+
+Require: Supplement W with block offsets, resident draft Z with labels and group parameters  
+
+> 1:
+
+for each block g in parallel do  
+
+> 2:
+
+Read its starting address from the frame. All bit positions below are relative to this address.  
+
+> 3:
+
+For each i in parallel, derive wi and either ℓi or b0,i from Z (Appendix B.1).  
+
+> 4:
+
+p ← ExclusiveScan( w), praw ← 32 ⌈∑︁ i wi/32 ⌉. 
+
+> 5:
+
+For each i in parallel, read wi bits at position pi as the unsigned integer ci. 
+
+> 6:
+
+ei ← 1[ci = 2 wi − 1] for all i, r ← ExclusiveScan( e). 
+
+> 7:
+
+for each scalar i in parallel do  
+
+> 8:
+
+if ei = 1 then  
+
+> 9:
+
+Copy 16 bits from position praw + 16 ri. 
+
+> 10:
+
+else if wi < 11 then  
+
+> 11:
+
+Write I−1(ℓi + ci). 
+
+> 12:
+
+else  
+
+> 13:
+
+Write sign ⌊ci/1024 ⌋ and magnitude b0,i + ( ci mod 1024) . 
+
+> 14:
+
+end if  
+
+> 15:
+
+end for  
+
+> 16:
+
+end for Ensure: Original BF16 patterns in the verifier’s attention buffer Both scans are local to a block of 512 scalars. Committed tokens extend a separate GPU cache, so all historical frames remain unchanged across rounds. 
+
+B.5. Recovery and Decoding Agreement 
+
+Proposition 1 guarantees identical inputs to the attention kernel. We check the reconstructed KV directly and then follow the verifier’s decisions through generation. 
+
+KV recovery. The Qwen3 and Yi GPU samples in Table 5 contain over 2.5 billion BF16 values. The standalone and conditional codecs both recovered every bit pattern exactly. In full runs we check recovered counts and per-layer checksums. 
+
+Generation. With the draft reader and verification boundaries fixed, we compare each compressed run to raw BF16 on every proposal, target choice, acceptance position and output token. The two LongBench v2 rows account for the 859 rounds in Section 5.4.                          
+
+> Table 3. Agreement across transfer formats. A request matches if both compressed runs agree with raw BF16 throughout. Model and workload Draft Verification rounds Output tokens Matched requests Qwen3, LongBench v2 K4V4 520 8,076 9/9 Qwen2.5, LongBench v2 K4V4 339 5,073 9/9 Qwen3, PG-19 200K K4V2 65 768 3/3 Yi, 200K K4V4 50 660 9/9 Total 974 14,577 30/30
+
+Why hold verification boundaries fixed? Regrouping queries can change the order of floating-point reductions. Even with raw BF16, replaying the same prefixes in groups of 17 rows changed the target choice at 53, 38, 5 and 2 positions in table order. Fixed boundaries isolate the effect of the transfer format. 13 PanoSpec: Draft-as-Prior for Speculative Decoding with KV Cache Offloading 
+
+# C. Evaluation Protocol 
+
+C.1. Workloads and Stopping Rules 
+
+We pair methods on the same input. K denotes 1,024 tokens and GiB denotes 230 bytes.                                 
+
+> Table 4. Single-request workloads and PanoSpec drafts. The first two rows give selection bands for full prompts (observed lengths in Table 1). Other lengths count offloaded positions. Capped runs stop early at EOS. Comparison Model Inputs Length Draft Generation LongBench v2 Qwen3-8B 996K–120K input K4V4 1,024 cap LongBench v2 Qwen2.5-7B-Instruct-1M 9384K–512K input K4V4 1,024 cap PG-19 continuation Qwen3-8B 3200K history K4V2 256 fixed Matched memory Qwen3-8B 9200K history K4V2 96 fixed Fixed draft Yi-9B-200K 9200K history K4V4 96 cap
+
+LongBench v2. We time the first stage of the two-stage protocol (Bai et al., 2025), in which the model reads the document and generates a rationale. Answer extraction uses only the question, choices and rationale. We tokenize full prompts without truncation. Within each length band we sample three distinct documents per task (single-document QA, multi-document QA and code repository understanding) and one question per document. We order documents and questions with seed 20261222, interleave tasks and rotate method order across prompts. The input manifest records question identifiers and lengths. 
+
+Fixed histories. We sample distinct PG-19 test books (Rae et al., 2020) in seeded order. For Table 2, we use the first 204,929 tokens of each of three books and offload 204,800 positions. The matched-memory comparison uses three summarization, three code completion and three four-value retrieval prompts. We retokenize these nine sources for Yi, keeping the question at the end. Appendix F.3 covers concurrent requests. 
+
+C.2. What Changes between Methods? 
+
+All runs use greedy decoding with BF16 weights and a BF16 target KV cache. On Qwen3 we disable thinking and use YaRN (Peng et al., 2024) with a factor of 4 for LongBench v2 and concurrent requests, and 6.5 at 200K. Qwen2.5 uses its long-context configuration. 
+
+System comparisons. SnapKV pools attention from the last 32 prefill tokens with a max-pooling width of five and retains 2,048 historical positions per KV head in addition to the local window. Selection stays fixed. Vegas uses 64-token pages and refreshes a 7% working set from verification attention in the main comparisons. The first 64 positions are handled separately. Sparse drafts can stop early based on the logit margin and relative drafting and verification costs. Dense drafts propose up to 16 tokens, subject to the remaining output budget. 
+
+Fixed-draft comparisons. Both QuantSpec † and the raw BF16 control in Figure 4 fetch BF16 history. Our adaptation of QuantSpec (Tiwari et al., 2025) retains its INT4 draft and uses the common BF16 weights and verifier. The raw control uses the PanoSpec draft reader. We hold this reader, the packed draft and the verification batches fixed across raw BF16, standalone compression and conditional compression. 
+
+C.3. Timing and Aggregation 
+
+We warm up each model, method, history length, batch shape and protocol. Single-request methods share prefill of complete 4,096-token chunks. Setup covers the final prompt segment kept on the GPU, draft construction, encoding and method-specific initialization. Peak GPU allocation covers setup and decoding, including weights. For yi output tokens, decode time ti and setup time si, we take geometric means of yi/t i and yi/(si + ti). Both exclude warm-up, common prefill, correctness checks and answer extraction. For traffic and tokens per round, we pool bytes, rounds and tokens before taking ratios. Decoding includes working-set updates. We report refresh and verification traffic separately. 14 PanoSpec: Draft-as-Prior for Speculative Decoding with KV Cache Offloading 
+
+# D. What the Draft Saves in Transmission 
+
+D.1. The Standalone Codec and the Value of Reuse 
+
+The standalone codec in Figure 4 uses the 11-bit format of Appendix B.2 without reading the draft. For each layer and separately for K and V, it samples every 37th row of 128 channels and chooses the window of 1,024 magnitudes covering the most samples. Ties favor the smallest base. Each frame carries this base. Both codecs use the same markers, raw exceptions, offsets and alignment. The draft lets the GPU infer an interval for each scalar, often reducing its code width. How much of the saving comes from that information? Let C0 and R be mean standalone and conditional lengths in bits per block with a B-bit draft. With overheads ρ0 = C0 − H(X) and ρ1 = R − H(X | Z), equation (3) gives 
+
+B − (C0 − R)
+
+⏞ ⏟⏟ ⏞
+
+> shortfall relative to caching
+
+= B − H(Z)
+
+⏞ ⏟⏟ ⏞
+
+> unused capacity
+
++ ρ1 − ρ0
+
+⏞ ⏟⏟ ⏞
+
+> difference in coding overhead
+
+. (14) For a fixed block size, the saving per draft bit η = ( C0 − R)/B exceeds one precisely when the reduction in coding overhead exceeds the draft’s unused capacity. The same draft can therefore yield different ratios against different codecs. 
+
+D.2. How Much Does the Choice of Standalone Codec Matter? 
+
+For an offline size comparison, we split each 4,096-position tile into high and low bytes. We compress each stream with Zstandard (Zstd) at level 1 and count the smaller of its compressed and raw lengths plus a four-byte length field.                                  
+
+> Table 5. Encoded bytes as a fraction of BF16, including framing. All codecs use the same tensors from one input per model. Layer indices start at zero. The last two columns report ηagainst each reference. Encoded size (%) Saving per draft byte Model, history Layers Draft Standalone Zstd Conditional vs. standalone vs. Zstd Qwen3, 200K 1, 11, 23, 35 K4V2 72.12 68.78 52.07 0.917 0.764 Qwen2.5, 512K 1K4V4 72.82 65.93 40.81 1.138 0.893 Yi, 200K 1, 15, 31, 47 K4V4 71.39 67.25 42.71 1.020 0.873
+
+On the sampled Qwen2.5 layer, K4V4 occupies 9/32 of the BF16 size. Switching the reference to Zstd lowers the saving per draft byte from 1.138 to 0.893. The same supplement is still 38.1% smaller than the Zstd stream. 
+
+D.3. When Repeated Values Favor Standalone Compression 
+
+Repeated tokens have identical value vectors at Yi’s first attention layer. At the next layer their values depend on the prefix. We compute both layers on the CPU for the same 200K input, rounding FP32 projections to BF16.               
+
+> Table 6. Adjacent Yi layers. Sizes cover all 200K positions of K and V. Distinct V vectors are counted in the first 4,096 positions. Input to attention Standalone Zstd Conditional Distinct V vectors Layer 0 71.93% 36.18% 42.34% 1,265 Layer 1 71.45% 63.19% 38.34% 4,095
+
+The conditional stream is 17.0% larger than Zstd at layer 0 and 39.3% smaller at layer 1. For V in the first tile, Zstd grows from 24.7% to 67.4% of BF16 as repetition falls. The conditional size barely changes (48.7% to 47.2%). 
+
+D.4. Host Storage across All Layers 
+
+The host needs one copy of each supplement frame in (13). Counting each LongBench v2 prompt once, the mean host KV size falls from 14.75 to 6.63 GiB on Qwen3 and from 23.82 to 10.25 GiB on Qwen2.5. The per-round traffic in Figure 4 weights each prompt by its verification rounds. These storage figures count encoded bytes, including metadata and padding. Timed runs reserve a BF16-sized pinned buffer. 15 PanoSpec: Draft-as-Prior for Speculative Decoding with KV Cache Offloading 
+
+# E. Throughput across Workloads 
+
+E.1. Paired Gains on LongBench v2 
+
+PanoSpec achieves the highest throughput on all 18 prompts, with and without preparation. The first three rows of Table 7 compare systems. The last two hold the draft fixed, isolating the full gain over raw BF16 and the additional gain over standalone compression.                                
+
+> Table 7. Throughput gains over each reference, in percent. Brackets give paired 95% intervals over nine prompts per model. Each column uses the same prompts for every comparison. Qwen3-8B Qwen2.5-7B-Instruct-1M Reference Decode With preparation Decode With preparation SnapKV 91.8 [59.2, 131.1] 88.4 [57.2, 125.6] 69.3 [43.3, 100.0] 59.6 [38.2, 84.3] Vegas 69.6 [56.0, 84.5] 66.6 [53.5, 80.9] 63.8 [47.1, 82.2] 52.7 [40.0, 66.5] QuantSpec †37.5 [35.6, 39.5] 35.4 [33.8, 37.0] 55.9 [52.8, 59.1] 46.1 [42.6, 49.6] Raw BF16 33.3 [31.8, 34.9] 30.4 [29.2, 31.6] 49.9 [47.0, 52.8] 39.2 [36.1, 42.4] Standalone 15.7 [14.3, 17.1] 15.2 [14.1, 16.2] 26.0 [24.1, 27.9] 22.4 [20.2, 24.6]
+
+For prompt i, let zi be the log throughput ratio of PanoSpec to the reference. We transform the mean and endpoints of 
+
+¯z ± t0.975 ,8sz /√9 by z ↦ → 100(exp( z) − 1) , where sz is the sample standard deviation. The intervals describe variation across the selected prompts. Pooling tokens and elapsed time across prompts instead gives decoding gains of 37.4% and 55.9% over QuantSpec †.
+
+Variation across tasks. Figure 3 compares systems. With the draft fixed, the decoding gains over standalone compression are 15.5%, 15.7% and 15.8% on Qwen3 for single-document QA, multi-document QA and code, respectively. On Qwen2.5 the corresponding gains are 27.9%, 25.6% and 24.4%. Each task contributes three prompts. 
+
+Sensitivity to host memory pressure. We retain the first complete measurements. Four Qwen3 timing windows recorded at least one second of host memory stalls (Linux PSI, some ). Excluding affected pairs gives decoding gains of 37.4% over QuantSpec † (eight pairs), 33.4% over raw BF16 (eight) and 65.6% over Vegas (seven). No standalone pair or Qwen2.5 run met this threshold. 
+
+E.2. Amortizing Preparation over Longer Outputs 
+
+At 96 output tokens on Qwen2.5, setup accounts for half of PanoSpec’s time after common prefill. By 256 tokens its share falls to 28.3%. The decoding gain over raw BF16 stays close to 49%, so the increase in speedup including preparation comes from spreading setup over more tokens.                                                       
+
+> Table 8. Speedup at successive output lengths. Both references share the draft with PanoSpec. For each threshold we use the first complete round that reaches it in each trace. Setup share is the mean fraction of PanoSpec time spent in setup after common prefill. Speedups are geometric means of paired ratios. vs. raw BF16 vs. standalone Model Tokens Pairs Setup share Decode With prep. Decode With prep. Qwen3 96 936.2% 1.34 1.16 1.16 1.13 256 917.2% 1.33 1.25 1.16 1.14 512 99.6% 1.33 1.29 1.16 1.15 1,024 55.6% 1.33 1.31 1.16 1.15 Qwen2.5 96 949.9% 1.49 1.18 1.25 1.16 256 928.3% 1.49 1.32 1.26 1.20 512 616.3% 1.49 1.38 1.25 1.22
+
+The mean common prefill times were 60.21 s on Qwen3 and 555.85 s on Qwen2.5. Mean PanoSpec setup times were 3.60 and 9.66 s. On Qwen3, four generations ended at EOS and five reached the cap (553–1,024 tokens). All nine Qwen2.5 generations ended at EOS (350–836 tokens). Only prompts reaching a threshold contribute to its row. 16 PanoSpec: Draft-as-Prior for Speculative Decoding with KV Cache Offloading 
+
+E.3. Can a Larger Sparse Draft Close the Gap? 
+
+The sparse methods in Table 1 leave more GPU memory free than PanoSpec. Can Vegas use this space to save enough rounds to offset its larger transfers? On the nine 200K matched-memory prompts in Table 4, we change only the fraction of positions held by Vegas and keep its verification-guided refresh policy. We choose 21% to approximate the footprint of K4V2. At this setting, peak GPU allocations differ by 59–188 MiB across prompts. All methods generate 96 tokens per prompt, for a total of 864.                                       
+
+> Table 9. Changing the Vegas working set on Qwen3-8B. Rounds are totals over the nine prompts. Verification and refresh traffic are in GiB per committed token. Both throughput columns include working-set updates. GiB/token Tokens/s Draft Peak GiB Rounds Tokens/round Verify Refresh Decode With prep. Vegas 2% 16.52 102 8.47 3.320 0.061 5.24 4.42 Vegas 7% 17.91 86 10.05 2.799 0.175 4.96 4.18 Vegas 21% 21.91 71 12.17 2.311 0.424 4.79 3.98
+> PanoSpec K4V2 22.09 74 11.68 1.262 08.01 6.54
+
+At 21%, Vegas commits more tokens per round than PanoSpec (12.17 vs. 11.68). Each round still transfers 28.125 GiB for verification, compared with 14.735 GiB for PanoSpec. Dividing by committed tokens as in (1), PanoSpec saves 45.4% of verification traffic. Refresh adds another 0.424 GiB per token to Vegas. PanoSpec decodes faster on all nine prompts. Its geometric mean speedup over Vegas at 21% is 1.674 × (paired 95% interval 
+
+[1 .40 , 2.00] ), or 1.645 × with preparation. The throughput comparison includes differences in drafting and refresh costs. The next comparison fixes both the draft and the verification schedule. 
+
+E.4. Reusing the Same Draft on Yi-9B-200K 
+
+We retokenize the same nine sources for Yi-9B-200K (Young et al., 2024) and compare three ways of supplying the same history to its 48 layers. All three runs use K4V4. Three prompts reach EOS after 26, 29 and 29 tokens, and six reach the 96-token cap. The three formats produce the same 660 tokens in 50 rounds (Table 3).                        
+
+> Table 10. Fixed-draft comparison on Yi-9B-200K. Verification time includes reconstruction and commitment. Setup is the mean per request. Throughput is the geometric mean across requests. Per verification round Tokens/s Transfer GiB Time (ms) Setup (s) Decode With preparation Raw BF16 18.750 960.05 2.58 8.23 6.09 Standalone 13.396 726.34 4.20 9.72 5.79 Conditional 8.266 484.64 3.47 11.98 7.10
+
+The cost of preparation matters for short outputs. Standalone compression improves decoding throughput over raw BF16, but the extra setup time reverses their order on these short generations. Reusing the draft cuts another 38.3% from the standalone stream and reduces verification time by 242 ms per round. Relative to standalone compression, throughput rises by 23.2% for decoding and by 22.7% with preparation. The conditional stream leads both comparisons on every prompt. 
+
+E.5. Variation across PG-19 Books 
+
+On the three books in Table 2, PanoSpec decodes 2.67 ×, 1.50 × and 1.67 × as fast as Vegas, in input order. With K4V2 fixed, gains over standalone compression vary much less ( 1.19 ×, 1.20 × and 1.17 ×, respectively). Each PanoSpec run generates 256 tokens without reaching EOS. The first two continuations contain repeated passages. 17 PanoSpec: Draft-as-Prior for Speculative Decoding with KV Cache Offloading 
+
+# F. Draft Bit Width and Context Capacity 
+
+F.1. Choosing a Width under a Memory Budget 
+
+Let H be the BF16 size of all offloaded histories and Bdraft the space left after weights, local KV and workspaces. Including one bit of group parameters per scalar pair (Section 4.1), k-bit keys and v-bit values fit when 
+
+M (k, v ) = H k + v + 1 32 ≤ Bdraft . (15) K4V4 fits both LongBench v2 groups. At 200K on Qwen3, H = 28 .125 GiB. Dropping two bits per pair reduces the draft from 7.91 to 6.15 GiB. Both K4V2 and K3V3 meet this budget. To compare feasible widths, let V be verification and commitment time, T all other decoding time and L tokens committed, each averaged over rounds. A new width improves the pooled time per token τ = ( T + V )/L exactly when 
+
+τ (L′ − L) + ( V − V ′) > T ′ − T. (16) This follows from T ′ + V ′ < τ L ′. Each additional committed token is worth τ seconds at the original speed. When the number of tokens per round stays fixed, the verification time saved must exceed any extra time spent elsewhere.                                 
+
+> Table 11. Qwen3 pilot at 200K. We generate 96 tokens each for one summarization, one code completion and one retrieval prompt. Times are per round. Throughput is the geometric mean across prompts. Draft Resident GiB Rounds Tokens/round Verify ms Other ms Tokens/s K2V2 4.395 48 6.00 774.3 688.0 4.26 K3V2 5.273 30 9.60 726.0 771.7 6.49 K3V3 6.152 27 10.67 683.1 813.9 7.17 K4V2 6.152 28 10.29 682.5 651.1 7.77
+
+K4V2 needs one more round than K3V3. Across the pilot this costs 0.67 s in verification and saves 3.75 s elsewhere, a net saving of 3.08 s. We fix K4V2 before evaluating the three separate PG-19 books in Table 2. 
+
+F.2. Capacity per Additional GiB 
+
+Qwen2.5-7B-Instruct-1M has 28 layers, four KV heads and 128 channels per head. K4V4 costs 28 ×4×128 ×9/8 = 16 ,128 
+
+bytes per token. Thus each GiB freed by smaller weights adds space for 230 /16 ,128 ≈ 66 ,576 positions. This gives the draft capacity estimate in Section 5.5. 
+
+F.3. Sharing the Budget across Concurrent Requests 
+
+On Qwen3 we distribute 256K positions (36 GiB in BF16) across distinct PG-19 books. Each request has 129 local input tokens and generates 256 tokens with its own acceptance decisions. Both QuantSpec † and K4V2 exhaust GPU memory during preparation on the first batch of each shape. Dropping one key bit from K4V2 to K3V2 shrinks the draft from 7.875 to 6.750 GiB, enough for either batch shape to fit.                           
+
+> Table 12. Concurrent requests with K3V2. Verification traffic sums all transfers in completed batches, in GiB. Savings are relative to standalone compression. History ×requests Batches Peak GiB Raw BF16 Standalone Conditional Savings
+> 64K ×4322.83 2,520.00 1,815.93 1,416.88 22.0%
+> 128K ×2122.44 864.00 622.80 485.37 22.1%
+
+All three transfers agree over 14 requests, 328 rounds and 3,584 output tokens. We completed three of three planned 64K batches and one of three 128K batches. Host memory pressure affected one batch of each shape, so we report capacity and traffic only. The 128K requests exceed 131,072 positions once local tokens are included. 18

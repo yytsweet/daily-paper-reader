@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-28</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-29</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 19 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 22 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>10</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-28 18:50:53 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-29 19:48:37 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,9 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今天共处理19篇机器人学习与VLA方向论文，其中精读7篇、速读12篇，重点看“机器人原生操作基线”和“记忆增强世界-动作模型”。</p>
-<p>最值得看的是《Datum》用简单基线达到8.0分的强表现，以及《REARVIEW》面向人形全身操作的关键时刻前瞻与记忆增强思路；速读中“视觉-动作对齐”和“按执行阶段检索回放”也提供了识别外观相似但动作不同场景的实用方向。</p>
-<p>普通读者可以先从《Datum》了解该领域容易复现的基线做法，再按需翻阅《REARVIEW》中关于记忆与前瞻的细节。</p>
+<p>今日精读10篇、速读12篇，覆盖量化提示进化、VLA动作生成、具身决策与交互Agent等前沿方向。最值得关注的是QRPE以量化引导相对提示进化驯服量化误差（满分10.0），以及TrajScale-VLA用轨迹对齐尺度自回归生成动作（9.0）；速读中Speak/Plan/Switch的用户意图演化基准也很有启发。普通读者可先看这两篇精读的核心思路，再结合NUDGE了解低延迟场景下如何对VLA进行结构化动作纠错，进而理解其落地价值。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -80,12 +78,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">7 篇</strong>
+    <strong class="dpr-home-dashboard-count">10 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Datum: A Simple yet Surprisingly Strong Baseline for Native Robot-Use Agents">Datum: A Simple yet Surprisingly Strong Baseline for Native Robot-Use Agents</span></li><li><span class="dpr-home-dashboard-paper-title" title="REARVIEW: A Memory-Augmented World-Action Model with Key-Moment Lookahead for Humanoid Whole-Body Manipulation">REARVIEW: A Memory-Augmented World-Action Model with Key-Moment Lookahead for Humanoid Whole-Body Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="CPAR: Current-Anchored Future Prediction with Progressive Action Refinement for World Action Models">CPAR: Current-Anchored Future Prediction with Progressive Action Refinement for World Action Models</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="QRPE: Taming Quantization Errors via Quantization-guided Relative Prompt Evolution">QRPE: Taming Quantization Errors via Quantization-guided Relative Prompt Evolution</span></li><li><span class="dpr-home-dashboard-paper-title" title="TrajScale-VLA: Trajectory Aligned Scale Autoregressive Action Generation for Vision-Language-Action Models">TrajScale-VLA: Trajectory Aligned Scale Autoregressive Action Generation for Vision-Language-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="HuffEdge: A Resource-Efficient FPGA Accelerator for Memory-Bound LLM Inference via Entropy-Aware Quantization and Huffman Coding">HuffEdge: A Resource-Efficient FPGA Accelerator for Memory-Bound LLM Inference via Entropy-Aware Quantization and Huffman Coding</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>7</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>7</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>3</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -96,9 +94,9 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="SLOVA: Multi-Task Policy Learning via Visual-Action Alignment for Separating Look-Alike Observations Whose Actions Differ">SLOVA: Multi-Task Policy Learning via Visual-Action Alignment for Separating Look-Alike Observations Whose Actions Differ</span></li><li><span class="dpr-home-dashboard-paper-title" title="PIVOT: Reference-Calibrated Progress from Vision-Language-Action Representations">PIVOT: Reference-Calibrated Progress from Vision-Language-Action Representations</span></li><li><span class="dpr-home-dashboard-paper-title" title="Alignment-Keyed Replay: Retrieving by Execution Phase to Specialize Vision-Language-Action Models">Alignment-Keyed Replay: Retrieving by Execution Phase to Specialize Vision-Language-Action Models</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Speak, Plan, Switch: A Benchmark and Interactive Agent Harness for Acting on Evolving User Intent">Speak, Plan, Switch: A Benchmark and Interactive Agent Harness for Acting on Evolving User Intent</span></li><li><span class="dpr-home-dashboard-paper-title" title="NUDGE: Efficient Structured Action Correction for Vision-Language-Action Models under Latency">NUDGE: Efficient Structured Action Correction for Vision-Language-Action Models under Latency</span></li><li><span class="dpr-home-dashboard-paper-title" title="JevBot: Embodied Decision Models as Efficient Robot-Use Agents">JevBot: Embodied Decision Models as Efficient Robot-Use Agents</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>12</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>8</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>4</strong></span></div>
 </section>
 </div>
 

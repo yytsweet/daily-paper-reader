@@ -1,0 +1,348 @@
+Title: QUESO: Storage-Assisted Quantization Error Compensation for On-Device LLM Inference
+
+URL Source: https://arxiv.org/pdf/2612.44512v1
+
+Published Time: Tue, 29 Dec 2026 06:38:23 GMT
+
+Number of Pages: 7
+
+Markdown Content:
+# QUESO: Storage-Assisted Quantization Error Compensation for On-Device LLM Inference 
+
+Seong Hoon Seo Donghyun Lee Geonha Lee Hojoon Kim Yeonhong Park Jae W. Lee 
+
+Seoul National University 
+
+{andyseo247, eudh1206, ghlee420, hojoon.kim, ilil96, jaewlee }@snu.ac.kr 
+
+Abstract —On-device large language model (LLM) inference enables low-latency and privacy-preserving computation but faces challenges from limited memory capacity and bandwidth. While quantization can fit a model into limited memory, it degrades accuracy at low bit widths. To recover the loss, existing compen-sation methods keep residuals alongside the quantized weights or fetch them from the host memory of a discrete-GPU system during single-token decoding, but neither suits an edge device with scarce, unified memory. Yet the same device has what these methods leave unused: a storage tier, and slack to read from it whenever multi-token processing, as in speculative decoding and diffusion LLMs, makes decoding less memory-bound. We therefore propose QUESO, the first system to leverage storage devices to compen-sate for quantization errors: it keeps residuals in storage and prefetches them within the available slack. Specifically, QUESO integrates low-precision residual quantization, adaptive precision selection, and an optimized GPU GEMM kernel. Overall, QUESO recovers much of the accuracy lost to low-bit quantization at minimal throughput cost, about 5% on average under speculative decoding and almost none under block diffusion. 
+
+I. I NTRODUCTION 
+
+On-device large language model (LLM) inference gives low-latency responses and keeps sensitive user data on the device, but deploying LLMs on resource-constrained edge devices remains a daunting challenge. In particular, memory bandwidth and capacity hinder the throughput of generation and the size of the deployable model, respectively. This bandwidth bottleneck is especially pronounced for on-device inference, which serves a single user’s query at a time. As decode generates one token per iteration, the model weights are repeatedly loaded from memory while compute units remain underutilized, so throughput is bound by memory bandwidth rather than compute. Multi-token processing relieves this bot-tleneck: speculative decoding [1], [2], adopted in industry on-device deployments [3], [4], and emerging block-diffusion LLMs [5], [6] process multiple tokens per forward pass and make better use of the underutilized compute. The same shift also creates an opportunity that has so far gone unused: multi-token processing loads each weight once for all the tokens of a forward pass and no longer saturates DRAM bandwidth. On the capacity side, quantization [7]–[9] is now standard in production [4], [10]. Quantization substantially reduces the memory footprint of a model at the cost of model quality, and the accuracy loss becomes non-negligible in the low-bit regime (e.g., 3–4 bits), which is popular for on-device inference. To offset this accuracy loss, prior works compensate for quantization error with the residual , the difference between the full-precision and quantized weights, compressed and added 6 8 10 12 14  
+
+> Throughput (Tok/s)
+> 55 60 65 70 75 80
+> Accuracy (%)
+> Base Model Speculative Decoding 3-bit Quantization QUESO
+> FP16 3-bit
+
+Fig. 1. GSM8K accuracy and throughput on NVIDIA Jetson AGX Orin for Llama-3.1-8B-Instruct. We use SpinQuant for quantization and EAGLE-3 for speculative decoding. QUESO recovers accuracy with minimal slowdown. 
+
+back at runtime [11]–[14]. Most keep the residual as a low-rank approximation next to the quantized weights [11]–[13]. The memory budget then caps the rank, and with it the accuracy gain. An alternative [14] keeps quantized residuals in the host memory of a discrete-GPU system and fetches a subset during single-token decoding. Neither suits an edge device with scarce, unified memory, and neither uses the DRAM bandwidth headroom that multi-token processing leaves. In short, multi-token processing improves throughput but not memory usage, and quantization saves memory but loses accuracy. To overcome this tradeoff, we propose QUESO, a novel system for quantization error compensation in on-device LLM inference that is designed for unified memory architec-tures and leverages multi-token processing. QUESO performs 
+
+qu antization error compensation through storage offloading of residuals, scheduling residual prefetch to overlap with multi-token processing and adapting the residual precision to the available slack. The prefetch stays hidden because multi-token processing leaves DRAM bandwidth headroom that absorbs the transfer from storage to DRAM. As shown in Fig. 1, QUESO pushes the accuracy-throughput-capacity frontier by simulta-neously delivering high accuracy, high throughput, and low memory usage, a trilemma unsolved by existing approaches. To summarize, our contributions are as follows:  
+
+> •
+
+We propose QUESO, the first system that leverages storage devices in unified memory architectures to enhance the quality of quantized LLM inference with multi-token processing, orthogonal to the weight-quantization method.  
+
+> •
+
+We design a low-precision residual quantization method and an adaptive precision selection mechanism that varies the average residual precision with the number of tokens processed together and assigns mixed precision to linear arXiv:2612.44512v1 [cs.LG] 28 Dec 2026 layers according to their quantization error sensitivity.  
+
+> •
+
+We implement an efficient GPU GEMM kernel for quanti-zation error compensation and pipelined residual prefetch that hides the transfer from storage behind computation.  
+
+> •
+
+We evaluate QUESO across devices, models, and quantiz-ers under speculative decoding, and on a block-diffusion LLM: it recovers much of the accuracy lost to quantization at about 5% average throughput cost with speculative decoding and almost none with block diffusion. II. B ACKGROUND AND MOTIVATION 
+
+A. Characteristics of On-Device LLM Inference 
+
+Unified Memory Architecture. Edge devices commonly adopt a unified memory architecture, where the CPU, GPU, and NPU share a single physical memory [15], [16]. Under tight power and thermal envelopes, a separate memory per accel-erator is inefficient, as it increases footprint and requires data copying between physical memories. Examples include Apple MacBooks with M-series chips [17], NVIDIA Jetson [18], and RTX Spark [19]. With one memory shared by all processors, there is no second memory tier: the tier below shared DRAM is storage (e.g., flash) rather than host memory. 
+
+Multi-Token Processing. LLM inference has two phases: pre-fill, which processes all prompt tokens in one forward pass, and decode, which generates one token per forward pass. On-device inference serves a single user query at a time, so in decode the linear layers perform memory bandwidth–bound matrix–vector multiplications (GEMV), multiplying one activation vector by a weight matrix. Multi-token processing , as in prefill, multiplies the same weight matrix by a matrix of activation vectors in-stead, transforming GEMV into a matrix–matrix multiplication (GEMM) and improving compute utilization and throughput. Two main forms bring multi-token processing to decode as well. Speculative decoding [1], [2] uses a lightweight draft model to propose multiple tokens that the target model verifies in a single forward pass (Fig. 2a). Tree-structured drafting [20]– [22] further raises the number of tokens verified per forward pass. Diffusion LLMs [23]–[26] generate tokens in parallel rather than left to right. Their block-diffusion variants [5], [6] process a block of tokens per forward pass, attending bidirectionally within a block and causally across blocks. Each pass commits high-confidence positions and re-masks the rest for later passes (Fig. 2b). The number of tokens per forward pass therefore varies with the phase and the method. 
+
+Quantization. Besides bandwidth, memory capacity constrains on-device inference: laptops and high-end smartphones have around 16 GB and 10 GB of memory, respectively [27], [28], shared among processors, the operating system, and back-ground processes. Thus, full-precision (e.g., FP16) LLMs with several or tens of billions of parameters are often impractical to deploy. Quantization relieves the capacity limit by mapping continuous valued parameters into a set of discrete levels, at the cost of accuracy. On-device LLMs predominantly use weight-only quantization [7], [8], [29], [30], which stores weights in a quantized format and dequantizes them on-the-fly while keeping activations in full precision. Weights dominate memory Masked tokens (block=8)                              
+
+> (a) Speculative Decoding
+> Target Model Draft Model
+> 𝑡 !
+> 𝑡 "
+> 𝑑 #𝑑 $𝑑 %𝑑 &𝑑 '
+> 𝑡 #𝑡 $𝑡 %𝑡 &N/A
+> 𝑑 "𝑑 #𝑑 $𝑑 %𝑑 &
+> 𝑑 "
+> (b) Block Diffusion LLM
+> 𝑡 #𝑡 $𝑡 %𝑡 &𝑡 '𝑡 (𝑡 )𝑡 "
+> 𝑚 &𝑡 '𝑡 %𝑚 $𝑡 (
+> Model
+> 𝑚 "𝑚 #𝑡 )
+> 𝑚 $𝑚 %𝑚 &𝑚 '𝑚 (𝑚 )𝑡 !
+> Model
+> 𝑚 "𝑚 #
+> Fig. 2. Multi-Token Processing in the Decode Phase.
+
+footprint, and full-precision activations enable more aggressive weight quantization. 
+
+B. Offloading in LLM Inference 
+
+Several works have tackled the memory capacity bottleneck by offloading model weights or KV caches. On edge devices, LLM in a Flash [31] and PowerInfer-2 [32] keep the weights in flash and load only the neurons predicted active for each token, and SliceMoE [33] keeps the low-bit slice of each MoE expert in DRAM and fetches the higher-bit slice from flash. On discrete-GPU systems, ZeRO-Inference [34] and FlexGen [35] stream weights and KV caches from host memory or disk for batched inference. QUESO instead keeps the quantized model resident and fetches only residuals within the slack of multi-token processing, to boost accuracy, not to extend capacity. 
+
+C. Quantization Error Compensation Techniques 
+
+Low-Rank Residual Approximation. Storing residuals in full precision would negate the memory savings of quantization, so prior works compress residuals. A representative approach fac-torizes a residual matrix into two smaller ones, as in LoftQ [11], CALDERA [12], and QERA [13]. The low-rank matrices share memory with the quantized weights, so the memory budget caps the rank: even rank 128 adds about 19% to a 4-bit model and recovers only a small part of the loss (Table III). They are also multiplied with the input separately from the quantized weights on every forward pass, so their memory traffic and compute grow with the rank and are never hidden. 
+
+Residual Offloading to Host Memory. DecDEC [14] instead keeps quantized residuals in the host memory of a discrete-GPU system and transfers only a small, input-dependent subset during single-token decoding. It identifies salient channels, those with large input activations, and reads their residuals by zero-copy access, over PCIe and straight into the GPU’s com-pute units, without consuming GPU memory or its bandwidth. This path does not exist on a unified-memory device: residuals fetched from any lower tier must pass through the same shared DRAM that already bottlenecks decoding, and the single-token window leaves no bandwidth headroom to hide them. Its per-channel selective fetch also issues many small random reads, while block-addressable storage favors large sequential ones. III. QUESO D ESIGN 
+
+Fig. 3 provides an overview of QUESO, which keeps compressed residuals in storage and overlaps their prefetch Prefetch 0  
+
+> GPU Exec. Storage Load Block 0 Block 1
+
+Offline Phase Runtime Phase      
+
+> 𝑾 𝑭𝑷𝟏𝟔
+> "𝑹 𝟑𝒃𝒊𝒕
+> "𝑹 𝟐𝒃𝒊𝒕
+> "𝑹 𝟏𝒃𝒊𝒕
+> =−𝑹 𝑭𝑷𝟏𝟔
+> "𝑹 𝟑𝒃𝒊𝒕 "𝑹 𝟐𝒃𝒊𝒕 "𝑹 𝟏𝒃𝒊𝒕
+> Storage GPU
+> &𝑾 *𝑭𝑷𝟏𝟔
+> &𝑾 𝑭𝑷𝟏𝟔
+> "𝑹 𝟏𝒃𝒊𝒕 =+"𝑹 𝑭𝑷𝟏𝟔
+> Dequantize
+> "𝑹 𝟏𝒃𝒊𝒕 Prefetch Prefetch 1 Prefetch 2
+> &𝑾 𝟒𝒃𝒊𝒕
+> Dequantize
+> &𝑾 𝑭𝑷𝟏𝟔
+> Quantize Quantize Calculate Quantization Error
+> &𝑾 𝟒𝒃𝒊𝒕
+> 𝑾 𝑭𝑷𝟏𝟔
+> Weight Quantization
+> Dequantize
+
+Fig. 3. System Overview of QUESO. 
+
+with multi-token processing. The offline phase (Sections III-A and III-B) prepares multiple low-precision versions of residuals and constructs the precision selection table , which assigns a residual precision to each linear layer. The runtime phase (Sections III-C and III-D) prefetches the residuals for all linear layers in a transformer block 1 during the computation of the preceding block. The prefetched residuals are then dequantized and added to the quantized weights within the GEMM kernel. 
+
+A. Adaptive Precision Selection 
+
+The number of tokens processed together ( Nt) varies at run-time, and with it the per-block budget , the amount of residual data that can be prefetched from storage within the computation time of a transformer block. The precision selection table maps each Nt to a residual precision of 0, 1, 2, or 3 bits for each linear layer in a block, subject to two constraint tables, the max precision table and the per-block budget table .
+
+Max Precision Table. The max precision table specifies the maximum residual precision, pmax , whose additional memory reads do not slow down the GEMM kernel, for each Nt. We profile the bandwidth utilization of the quantized GEMM kernel relative to memory-bound GEMV. The utilization falls as Nt
+
+grows, since the kernel becomes less memory-bound [36]. The table sets pmax to the highest precision whose reads fit in the remaining memory bandwidth, and to 0 when the kernel is too memory-bound for even 1-bit reads. In Fig. 4, reading 4-bit weights for Nt between 65 and 80 uses 64.2% of the bandwidth, so 2-bit residuals (32.1%) fit in the remaining 35.8% and 3-bit residuals (48.2%) do not. 
+
+Per-block Budget Table. The per-block budget table records the per-block budget Bblock = α × Tblock × BW storage for each Nt, where Tblock is the computation time of a transformer block and BW storage is the storage bandwidth. We profile 
+
+Tblock for each Nt and measure BW storage on the target device. The hyperparameter α compensates for fluctuations in storage bandwidth, and we empirically set α = 0 .8.
+
+Precision Selection Table. The table’s mixed-precision as-signment across linear layers uses the per-block budget more effectively than a uniform precision, which must round down to whole bits and leave the rest of the budget unused, and it improves residual compensation by allocating higher precision 
+
+> 1
+
+A transformer block consists of attention and MLP modules, each contain-ing linear layers (e.g., q/k/v/o in attention and up/gate/down in the MLP). 𝐵 ()*+, = 𝛼 ∗ 𝑇 ()*+, ∗ 𝐵𝑊 -.*/012 
+
+> = 0.8 ∗ 7.28 ms ∗ 4 GB/s = 23.3 MB
+
+Constraint 1: Max Precision Table Constraint 2: Per-block Budget Table                                                      
+
+> 𝑵 𝒕 𝑻 𝑩𝒍𝒐𝒄𝒌 𝑩 𝑩𝒍𝒐𝒄𝒌
+> ≤ 16 5.48 ms 17.5 MB 17 - 32 5.55 ms 17.8 MB 33 - 48 5.69 ms 18.2 MB 49 - 64 6.31 ms 20.2 MB 65 - 80 7.28 ms 23.3 MB
+> 81 - 96 8.59 ms 27.5 MB 97 - 112 10.09 ms 32.3 MB ………> 512 48.69 ms 156 MB
+> 𝑵 𝒕 𝑩𝑾 𝒖𝒕𝒊𝒍 𝒑 𝒎𝒂𝒙
+> ≤ 16 85.3 % 0 bit 17 - 32 84.2 % 0 bit 33 - 48 83.4 % 0 bit 49 - 64 74.1 % 1 bit 65 - 80 64.2 % 2 bit
+> 81 - 96 54.4 % 3 bit 97 - 112 46.3 % 3 bit ………> 512 9.6 % 3 bit FLOPs FLOP/byte Remaining BW for 64 < 𝑁 ,≤80: 100% -64.2% = 35.8% BW util of 1 bit: 64.2% * (1 bit / 4 bit) = 16.1% < 35.8% BW util of 2 bit: 64.2% * ( 2 bit / 4 bit) = 32.1% < 35.8% BW util of 3 bit: 64.2% * (3 bit / 4 bit) = 48.2% > 35.8%
+> 𝑵 𝒕 =𝟖𝟎
+> Ld 0 GPU Exec. Storage Load Blk 0 Blk 1 Ld 1 Ld 2
+> 𝑇 -./01
+> 𝛼 ∗ 𝑇 -./01
+> Q Proj. K Proj. V Proj.
+
+…    
+
+> Load 𝑅 2345, 𝑅 6745, 𝑅 8745,
+
+…
+
+Fig. 4. Two Constraint Tables for Adaptive Precision Selection. 
+
+to accuracy-sensitive linear layers. QUESO solves an integer linear program that minimizes a Hessian-based estimate of the loss increase [37], [38] under both constraints. 
+
+B. Residual Quantization 
+
+We use a simple uniform quantization scheme, GPTQ [7], for residual quantization to minimize dequantization overhead. Advanced methods that reshape the distribution before quan-tization (e.g., activation-aware scaling [8] or rotations [9], [39]) require inverse transformations during inference, adding overhead to the on-the-fly residual dequantization. 
+
+Shifted Zero-point. Residuals are symmetric about zero, but conventional uniform quantization includes zero in the grid, so the remaining values cannot cover the positive and negative sides evenly. At 1 bit, where the grid holds only two values, assigning one value to zero prevents representation of either the positive or negative range entirely. At 1 and 2 bits, QUESO therefore shifts the zero-point z by half a step, so that the grid excludes zero, reconstructing residuals as ˆR = s(q − (z − 0.5)) 
+
+for an index q and step size s. On the C4 dataset [40], 1-bit residuals on 3-bit SpinQuant [9] Llama-3.1-8B-Instruct raise perplexity (lower is better) from 14.49 to above 10 6 when the grid includes zero, while the shifted zero-point yields 12.87. 
+
+Storage Overhead. To make the most of storage bandwidth, QUESO materializes each entry of the precision selection table as one file per transformer block, concatenating the residuals of the block’s linear layers so that they are read in a single sequential access. Entries step by 0.5-bit in average residual precision up to 3 bits, so the files total 10.5 bits per weight, 2.63 × the size of a 4-bit model, which is negligible given that storage capacity is orders of magnitude larger than memory. 
+
+C. Pipelined Residual Prefetch 
+
+Fig. 5 provides an overview of QUESO during runtime. Once 
+
+Nt is determined, QUESO retrieves the corresponding mixed-Block 0 GPU Exec. Block 1 Block 0 Block N-1 … Block 1 …Prefill (𝑵 𝒕 = 90) Decode ( 𝑵 𝒕 = 60) 
+
+> Block 0
+
+GPU Exec. Storage Load Load 𝑅  
+
+> Block 0
+> Block 1 Block 0 Block N-1
+
+…     
+
+> Load 𝑅
+> Block 1 Load 𝑅
+> Block 0
+> Load 𝑅 C
+> Average 1.5 bit Residual
+> Load 𝑅 DE
+> 2 bit 1 bit
+
+(a) Quantized LLM Inference (b) Quantized LLM Inference with Residual Compensation 
+
+… 
+
+> Block 1
+
+…    
+
+> Load 𝑅
+> Block 1
+> Load 𝑅 F
+> 2 bit Load 𝑅 G*HI
+> 1 bit
+> 1.0 bit Residual Average
+> Load 𝑅 C
+> 2 bit 0 bit
+
+…Load 𝑅 J         
+
+> 2 bit Load 𝑅 K
+> 3 bit Load 𝑅 L0.2
+> 2 bit Q Proj. Gate Proj. Up Proj. Down Proj. W4R2A16 K Proj. W4R3A16 V Proj. W4R2A16 O Proj. W4R2A16 W4R2A16 W4R1A16 W4R1A16 Load 𝑅 F
+> 2 bit Q Proj. W4R2A16 K Proj. W4A16
+
+…V Proj. W4R2A16 
+
+Prefill (𝑵 𝒕 = 90) Decode ( 𝑵 𝒕 = 60)       
+
+> GEMM w/ Residual
+> Q Proj. Gate Proj. Up Proj. Down Proj. W4A16 K Proj. W4A16 V Proj. W4A16 O Proj. W4A16 W4A16 W4A16 W4A16 Q Proj. W4A16 K Proj. W4A16
+
+…V Proj. W4A16 
+
+> GEMM w/o Residual
+
+Fig. 5. Timeline of QUESO with Pipelined Residual Prefetch. 
+
+precision assignment from the precision selection table. In the example of Fig. 5, the prefill and decode phases have different 
+
+Nt and therefore prefetch distinct mixed-precision residuals from storage. Rather than executing identical quantized GEMM kernels (W4A16 in Fig. 5a), each linear layer runs a quantized GEMM kernel with residual compensation tailored to its as-signed precision (e.g., W4R2A16 for 2-bit residuals). 
+
+Pipeline Implementation. To implement pipelined residual prefetching, we adopt a double-buffering scheme: one buffer holds the quantized residuals being consumed by transformer block i, while a background CPU thread fills the other with residuals to be consumed by block i+1 . We implement two syn-chronization points between the thread and the GPU. Prefetch-ing the residuals for block i+1 starts only after block i begins execution, and the kernels for block i+1 are launched only after the corresponding residuals have been loaded. 
+
+Memory Overhead. The memory overhead from double buffering is the size of the residual matrices for two transformer blocks. Since each linear layer uses at most 3-bit residuals, the overhead is at most 2
+
+n × 3
+
+b of the size of a b-bit model with n
+
+blocks (e.g., 4.7% for a 4-bit model with 32 blocks). 
+
+D. GEMM Kernel for Residual Compensation 
+
+QUESO fuses residual loading, dequantization, and compen-sation into the quantized GEMM kernel, which we describe on an NVIDIA GPU as an example. For a single threadblock tile, the kernel operates as a four-stage pipeline (Fig. 6a), overlapping (1) weight and activation loading from global to on-chip shared memory, (2) their loading from shared memory to registers, (3) weight dequantization on CUDA cores, and (4) matrix multiply-accumulate (MMA) operations on Tensor cores. QUESO extends this pipeline with global and shared memory loads for residuals, followed by CUDA core compu-tations that dequantize the residuals and add them to the corre-sponding weights in registers, so the compensated weights are directly consumed by Tensor core MMA instructions (Fig. 6b). The pmax constraint hides the latency of the residual loads. Residual dequantization on CUDA cores is faster than MMA on Tensor cores, so its latency is also hidden. However, compiler-driven instruction reordering [41] makes perfect over-(a) Quantized GEMM 
+
+Global Mem. 
+
+(b) Quantized GEMM with Residual Compensation 
+
+Shared Mem. CUDA Core Tensor Core 
+
+> Load W/A from Gmem to Smem
+> Load W/A from Smem to Register Dqnt. W. Load W/A from Smem to Register
+> Time
+
+Global Mem. Shared Mem. CUDA Core Tensor Core                    
+
+> Load W/A from Gmem to Smem 2 MMA Load Res.
+> Dqnt. W./Res. +
+> 2 MMA 2 MMA 2 MMA 2 MMA 2 MMA 2 MMA 2 MMA 2 MMA 2 MMA 2 MMA 2 MMA 2 MMA 2 MMA 2 MMA 2 MMA
+> Time
+> Dqnt. W. Dqnt. W. Dqnt. W. Dqnt. W. Dqnt. W. Dqnt. W. Dqnt. W. Dqnt. W./Res. +Dqnt. W./Res. +Dqnt. W./Res. +Dqnt. W./Res. +Dqnt. W./Res. +Dqnt. W./Res. +Dqnt. W./Res. +Load W/A from Smem to Reg. Load Res. Load W/A from Smem to Reg. Load Res.
+
+Fig. 6. Timeline of a Threadblock Tile in the Quantized GEMM Kernel. R7 R5 R3 R1 R6 R4 R2 R0 res       
+
+> R1 R0 R5 R4 R7 R6
+> 32 bit sign exponent exponent exponent
+> R3 R2
+> mantissa sign mantissa mantissa exponent mantissa res<<11 res<<15 res<<3 res<<7 sign sign
+
+Fig. 7. Sign-Bit-Based Dequantization of 1-Bit Residuals. 
+
+lap between CUDA-core and Tensor-core execution difficult in practice, resulting in a slight end-to-end slowdown (Section IV). To keep dequantization lightweight, QUESO reconstructs the packed integer residuals directly with shifts, bit masks, and fixed bit patterns, producing two FP16 values per 32-bit register. 
+
+Mantissa-based Dequantization. For 2- and 3-bit residuals, we extend the mantissa-based dequantization method [42], [43], originally designed for 4-bit weight dequantization. Typi-cally, one shift aligns four residuals. For every two of them, one 
+
+lop3 writes their bits into the mantissa fields of the two FP16 values held in a 32-bit register, and one packed subtraction removes the offsets and the zero-point. Four residuals therefore cost one shift and two such steps, for a total of five instructions. 
+
+Sign-bit-based Dequantization. For 1-bit residuals, we intro-duce sign-bit-based dequantization (Fig. 7). With the shifted zero-point, the grid holds only +0 .5 and −0.5, two values that differ only in sign, so we carry each residual in the sign bit of an FP16 value and fix its exponent and mantissa to the bit pattern of 0.5. For every two residuals, one shift and one lop3 
+
+then suffice. A fixed magnitude leaves no offset to remove, so no subtraction is needed. Four residuals cost four instructions, one fewer than the mantissa path: the sign encoding trades the two subtractions for one extra shift. 
+
+E. Generality Across Platforms 
+
+How much residual data a device can prefetch is governed by its ratio of compute throughput to storage bandwidth: a higher ratio means computation finishes sooner relative to the transfer, leaving less slack for residuals. The two Jetson devices TABLE I ACCURACY AND THROUGHPUT OF QUESO UNDER SPECULATIVE DECODING ON NVIDIA J ETSON ORIN NX                                                                                               
+
+> FP16 SpinQuant 3-bit SpinQuant 4-bit Baseline QUESO Baseline QUESO
+> Acc Acc Tok/s Acc Tok/s Acc Tok/s Acc Tok/s L-3.1-8B-Inst GSM8K 75.5 58.2 7.48 72.5 (+14.3) 7.46 (0.99 ×)73.8 7.85 75.1 (+1.3) 7.40 (0.94 ×)MMLU-Pro 41.0 31.3 5.95 38.8 (+7.5) 5.65 (0.95 ×)37.9 6.25 40.3 (+2.4) 5.74 (0.92 ×)MBPP 58.2 38.8 8.59 54.6 (+15.8) 8.92 (1.04 ×)52.8 9.82 55.2 (+2.4) 9.10 (0.93 ×)Qwen3-8B GSM8K 87.6 79.8 5.96 84.7 (+4.9) 5.59 (0.94 ×)86.5 5.94 85.5 (-1.0) 5.61 (0.94 ×)MMLU-Pro 53.9 47.5 4.65 51.9 (+4.4) 4.41 (0.95 ×)52.4 4.71 53.9 (+1.5) 4.49 (0.95 ×)MBPP 65.0 54.2 6.77 62.8 (+8.6) 6.37 (0.94 ×)63.2 6.87 64.6 (+1.4) 6.50 (0.95 ×)Qwen3-4B GSM8K 85.4 62.6 6.85 84.0 (+21.4) 6.46 (0.94 ×)82.9 6.79 85.4 (+2.5) 6.38 (0.94 ×)MMLU-Pro 49.4 38.8 5.50 47.4 (+8.6) 5.29 (0.96 ×)48.0 5.56 49.0 (+1.0) 5.28 (0.95 ×)MBPP 62.2 35.2 7.30 55.4 (+20.2) 6.81 (0.93 ×)57.4 7.40 61.8 (+4.4) 6.85 (0.93 ×)
+
+we evaluate sit at 1213 and 1823 FLOP per byte, and public estimates place consumer devices in the same band, such as the Apple M4 at 1253 and the Samsung Galaxy S25 at 1418. Enabling QUESO in a GEMM kernel takes two capabilities: a pipeline that hides the residual loads behind computation, and synchronization between the prefetch thread and kernel execution. Neither is specific to NVIDIA. AMD GPUs, for example, support such pipelining [44], and HIP and OpenCL such synchronization. IV. E VALUATION 
+
+A. Methodology 
+
+Baseline. To establish a strong and conservative baseline, we combine state-of-the-art techniques for decoding, quantization, and the quantized GEMM kernel. We adopt EAGLE-3 [22] for speculative decoding and Fast-dLLM v2 [6] for block diffusion, both with torch.compile enabled. We use SpinQuant [9] for speculative decoding and Quant-dLLM-style masked cal-ibration [45] applied to GPTQ [7] for the diffusion LLM, aligning the calibration data with its masked activations. Both settings use Marlin [43] as the quantized GEMM backbone that residual compensation extends. A strong quantization method ensures that accuracy gains reflect the contribution of QUESO rather than a weaker baseline. Marlin’s near-peak performance across token counts and torch.compile ’s removal of idle gaps between kernel executions yield conservative per-block compute times that determine our per-block budget. 
+
+Models and Benchmarks. We evaluate Llama-3.1-8B-Instruct, Qwen3-8B, and Qwen3-4B under speculative decoding, and Fast-dLLM v2 7B [6] under block diffusion. Both settings use 3-bit and 4-bit quantization. We measure accuracy with lm-evaluation-harness v0.4.8 [46] on GSM8K [47] for math-ematical problem solving, MMLU-Pro [48] for knowledge and reasoning, and MBPP [49] for code generation. We use the harness’s default settings: 5, 5, and 3 few-shot examples respectively, and a maximum generation length of 256 for all three. We omit MBPP for Fast-dLLM v2, whose output format does not match the harness’s evaluation. 
+
+Devices. We primarily evaluate QUESO on an NVIDIA Jet-son Orin NX [18] in its 25 W power mode, which deliv-ers 6.7 TFLOPS of peak FP16 compute throughput. For the platform-sensitivity study we add an NVIDIA Jetson AGX Orin at 30 W, which delivers 10 TFLOPS and therefore a higher compute-to-storage ratio. Both devices are equipped with a Samsung 980 Pro SSD. While the SSD is rated for sequential read bandwidths of up to 7000 MB/s [50], the maximum we measure is around 5500 MB/s on previously used SSDs, which reflects typical usage. We build the constraint tables of Section III from measurements on each device, using NVIDIA Nsight for GEMM bandwidth utilization and transformer block latency and fio [51] for storage bandwidth. 
+
+Throughput Measurement. We follow the default decoding configuration and evaluation setup of each: 60 nodes with a draft tree depth of 8 for EAGLE-3, and a block size of 32 with a confidence threshold of 0.9 for Fast-dLLM v2. All evaluations use temperature zero. The 60 nodes are the candidate tokens verified together in one forward pass, so Nt is 60. The acceptance length is bounded not by Nt but by the tree depth of 8. A larger Nt raises the likelihood that at least one high-confidence path matches the target model’s distribution. For throughput we sample 50 queries from each dataset and apply the default chat template. 
+
+B. End-to-End Evaluation 
+
+Speculative Decoding. Table I compares QUESO against the same setup without residual compensation. Following QUESO’s methodology, the average residual precision com-pensated during prefill and decode is 3.0-bit and 1.0-bit, re-spectively. QUESO delivers substantial accuracy improvements while only incurring a geomean 5.3% slowdown. The improve-ments are larger at 3 bits, where QUESO comes within 2.0 points of the 4-bit baseline in every case and ahead in three, at about 80% of its memory footprint, double buffer included. At 4 bits, where the baseline accuracy is already close to full precision, QUESO still achieves consistent recovery, most for Qwen3-4B. Quantization can also reduce the acceptance length, which residual compensation recovers. QUESO is faster TABLE II QUESO UNDER BLOCK DIFFUSION ON NVIDIA J ETSON ORIN NX                                                                             
+
+> FP16 Baseline QUESO
+> Fast-dLLM v2 (7B) Acc Acc Tok/s Acc Tok/s 3-bit GSM8K 79.0 67.6 6.73 74.3 (+6.7) 7.11 (1.06 ×)MMLU-Pro 39.7 27.5 4.63 33.0 (+5.5) 4.65 (1.01 ×)4-bit GSM8K 79.0 76.8 8.06 78.5 (+1.7) 8.02 (0.99 ×)MMLU-Pro 39.7 36.7 4.63 38.3 (+1.6) 4.54 (0.98 ×)TABLE III QUESO AGAINST QERA AT MATCHED AND LARGER MEMORY OVERHEAD
+> GSM8K MMLU-Pro MBPP Latency (ms)
+> L-3.1-8B-Inst 3-bit 4-bit 3-bit 4-bit 3-bit 4-bit 3-bit 4-bit QUESO 1×72.5 75.1 38.8 40.3 54.6 55.2 334.8 321.6 QERA 1×58.3 74.1 31.4 38.2 39.2 54.0 319.5 310.7 QERA 4×61.3 73.9 32.2 38.8 43.8 55.2 334.9 325.7 QERA 8×62.8 75.2 33.1 38.7 45.6 53.8 351.6 342.5
+
+than the baseline on MBPP with 3-bit quantized Llama-3.1-8B-Instruct, where the acceptance length rises from 4.9 to 5.4. 
+
+Block Diffusion. Table II compares QUESO against the same setup without residual compensation. With a block size of 32 tokens per forward pass, the average residual precision com-pensated during prefill and decode is 3.0-bit and 0.5-bit, respec-tively. QUESO delivers accuracy improvements comparable in magnitude to those for speculative decoding. Unlike speculative decoding, it incurs almost no average throughput degradation. Residual compensation recovers the average number of tokens committed per forward pass in most cases, as it can with the acceptance length under speculative decoding. 
+
+Power Overhead. We measure power with tegrastats .QUESO raises average power from 14.9 W to 15.7 W on Orin NX (5.5%) and from 18.8 W to 19.3 W on AGX Orin (2.8%). 
+
+C. Comparison with Low-Rank Residual Approximation 
+
+We compare QUESO against QERA [13], a state-of-the-art low-rank residual approximation method, on Llama-3.1-8B-Instruct under speculative decoding on Jetson Orin NX. We configure QERA with rank-32 matrices per linear layer, which match QUESO’s double-buffering memory overhead (1 × in Table III). We also evaluate rank 128 and 256, which take 4 ×
+
+and 8 × as much memory. We also report the decoding latency, the time the target model takes for one forward pass. As shown in Table III, QUESO yields substantially larger accuracy improvements than QERA at the matched memory budget, since it prefetches residuals from storage per trans-former block, while QERA keeps the low-rank matrices of all linear layers resident. QERA 1× is faster than QUESO, but its accuracy remains close to the baseline without residual com-pensation. At comparable decoding latency (334.9 vs. 334.8 at 3 bits and 325.7 vs. 321.6 at 4 bits), QERA uses 4 × QUESO’s memory overhead and still recovers less accuracy. At 8 ×, it is slower than QUESO and remains less accurate in most tasks.                                                                   
+
+> TABLE IV QUESO UNDER SPECULATIVE DECODING ON NVIDIA J ETSON AGX O RIN
+> Baseline QUESO
+> L-3.1-8B-Inst Acc Tok/s Acc Tok/s 3-bit GSM8K 58.2 12.83 71.3 (+13.1) 12.55 (0.98 ×)MMLU-Pro 31.3 10.04 37.8 (+6.5) 8.84 (0.88 ×)MBPP 38.8 14.75 48.8 (+10.0) 15.16 (1.03 ×)4-bit GSM8K 73.8 13.68 72.8 (-1.0) 12.97 (0.95 ×)MMLU-Pro 37.9 10.43 40.9 (+3.0) 9.79 (0.94 ×)MBPP 52.8 17.18 55.4 (+2.6) 16.22 (0.94 ×)TABLE V ACCURACY OF QUESO ACROSS WEIGHT QUANTIZATION METHODS
+> GSM8K MMLU-Pro MBPP
+> L-3.1-8B-Inst Base QUESO Base QUESO Base QUESO GPTQ 3-bit 41.0 69.2 24.7 37.0 36.0 50.4 GPTQ 4-bit 68.2 76.7 33.4 39.9 53.6 57.0 AWQ 3-bit 50.9 73.6 29.2 39.4 42.6 54.4 AWQ 4-bit 73.0 77.8 37.8 40.4 54.0 57.4
+
+D. Sensitivity Study 
+
+Compute-to-Storage Ratio. We repeat the end-to-end Llama-3.1-8B-Instruct measurements on Jetson AGX Orin, where the higher compute throughput leaves less slack on the same SSD. The average residual precision during decode drops to 0.5-bit. Table IV shows that QUESO still delivers substantial accuracy improvements, while incurring only a 5.1% geomean slowdown. With less slack, QUESO prefetches fewer residuals and recovers less accuracy instead of losing throughput. 
+
+Quantization Method. In addition to SpinQuant, we evaluate QUESO on top of GPTQ and AWQ [8], which do not rely on rotation, on Jetson Orin NX. As shown in Table V, QUESO consistently recovers accuracy across quantization methods. V. C ONCLUSION 
+
+Low-bit quantization is essential for on-device LLM infer-ence, but it can introduce non-negligible accuracy degradation. Multi-token processing is equally essential for throughput, and it also leaves DRAM bandwidth headroom that has so far gone unused. Building on that opportunity, we present QUESO, which compensates for quantization error by offload-ing quantized residuals to storage and hiding the transfer behind computation. Integrated and evaluated on top of state-of-the-art quantization and multi-token processing methods, QUESO recovers much of the accuracy lost to low-bit quantization at minimal throughput cost, about 5% on average under specula-tive decoding and almost none under block diffusion. ACKNOWLEDGMENTS 
+
+This work was supported by Mobile eXperience (MX) Business, Samsung Electronics Co., Ltd. Jae W. Lee is the corresponding author. REFERENCES [1] Y. Leviathan, M. Kalman, and Y. Matias, “Fast inference from trans-formers via speculative decoding,” in The International Conference on Machine Learning (ICML) , 2023. [2] C. Chen et al. , “Accelerating large language model decoding with speculative sampling,” arXiv preprint arXiv:2302.01318 , 2023. [3] J. Soriaga, “Accelerating generative AI at the edge,” https://www.qual comm.com/news/onq/2023/11/accelerating-generative-ai-at-the-edge, 2023. [4] Samsung, “Beyond the cloud: A deep dive into on-device generative AI,” https://semiconductor.samsung.com/news-events/tech-blog/beyond-the-c loud-a-deep-dive-into-on-device-generative-ai/, 2025. [5] M. Arriola et al. , “Block diffusion: Interpolating between autoregressive and diffusion language models,” in The International Conference on Learning Representations (ICLR) , 2025. [6] C. Wu et al. , “Fast-dLLM v2: Efficient block-diffusion LLM,” in The International Conference on Learning Representations (ICLR) , 2026. [7] E. Frantar, S. Ashkboos, T. Hoefler, and D. Alistarh, “GPTQ: Accurate post-training quantization for generative pre-trained transformers,” arXiv preprint arXiv:2210.17323 , 2022. [8] J. Lin et al. , “AWQ: Activation-aware weight quantization for on-device LLM compression and acceleration,” in Proceedings of Machine Learning and Systems (MLSys) , 2024. [9] Z. Liu et al. , “SpinQuant: LLM quantization with learned rotations,” in 
+
+The International Conference on Learning Representations (ICLR) , 2025. [10] Apple, “Apple Intelligence foundation language models: Tech report 2025,” arXiv preprint arXiv:2507.13575 , 2025. [11] Y. Li et al. , “LoftQ: LoRA-fine-tuning-aware quantization for large language models,” in The International Conference on Learning Rep-resentations (ICLR) , 2024. [12] R. Saha, N. Sagan, V. Srivastava, A. Goldsmith, and M. Pilanci, “Com-pressing large language models using low rank and low precision decom-position,” in The Annual Conference on Neural Information Processing Systems (NeurIPS) , 2024. [13] C. Zhang, J. T. H. Wong, C. Xiao, G. A. Constantinides, and Y. Zhao, “QERA: An analytical framework for quantization error reconstruction,” in The International Conference on Learning Representations (ICLR) ,2025. [14] Y. Park, J. Hyun, H. Kim, and J. W. Lee, “DecDEC: A systems approach to advancing low-bit LLM quantization,” in USENIX Symposium on Operating Systems Design and Implementation (OSDI) , 2025. [15] L. Chen et al. , “Characterizing mobile SoC for accelerating heterogeneous LLM inference,” in Proceedings of the ACM SIGOPS Symposium on Operating Systems Principles (SOSP) , 2025. [16] F. Lumpp, H. D. Patel, and N. Bombieri, “A framework for optimizing CPU-iGPU communication on embedded platforms,” in The ACM/IEEE Design Automation Conference (DAC) , 2021. [17] Apple, “Apple unleashes M1,” https://www.apple.com/newsroom/2020/ 11/apple-unleashes-m1/, 2020. [18] NVIDIA, “NVIDIA Jetson Orin,” https://www.nvidia.com/en-us/autono mous-machines/embedded-systems/jetson-orin/, 2022. [19] ——, “NVIDIA RTX Spark,” https://www.nvidia.com/en-us/products/rtx -spark/, 2026. [20] X. Miao et al. , “SpecInfer: Accelerating large language model serving with tree-based speculative inference and verification,” in The ACM International Conference on Architectural Support for Programming Languages and Operating Systems (ASPLOS) , 2024. [21] T. Cai et al. , “Medusa: Simple LLM inference acceleration framework with multiple decoding heads,” in The International Conference on Machine Learning (ICML) , 2024. [22] Y. Li, F. Wei, C. Zhang, and H. Zhang, “EAGLE-3: Scaling up inference acceleration of large language models via training-time test,” in The Annual Conference on Neural Information Processing Systems (NeurIPS) ,2025. [23] S. Nie et al. , “Large language diffusion models,” in The Annual Confer-ence on Neural Information Processing Systems (NeurIPS) , 2025. [24] J. Ye et al. , “Dream 7B: Diffusion large language models,” arXiv preprint arXiv:2508.15487 , 2025. [25] C. Wu et al. , “Fast-dLLM: Training-free acceleration of diffusion LLM by enabling KV cache and parallel decoding,” in The International Conference on Learning Representations (ICLR) , 2026. [26] S. S. Sahoo et al. , “Simple and effective masked diffusion language models,” in The Annual Conference on Neural Information Processing Systems (NeurIPS) , 2024. [27] TrendForce, “CSPs to expand into edge AI, driving average NB DRAM capacity growth by at least 7% in 2025, says TrendForce,” https://www. trendforce.com/presscenter/news/20240625-12200.html, 2024. [28] Yole Group, “Smartphone memory: Gen AI upgrades to drive spike in DRAM demand,” https://www.yolegroup.com/technology-outlook/smart phone-memory-gen-ai-upgrades-to-drive-spike-in-dram-demand, 2024. [29] A. Tseng, Q. Sun, D. Hou, and C. De Sa, “QTIP: Quantization with trellises and incoherence processing,” in The Annual Conference on Neural Information Processing Systems (NeurIPS) , 2024. [30] S. Kim et al. , “SqueezeLLM: Dense-and-sparse quantization,” in The International Conference on Machine Learning (ICML) , 2024. [31] K. Alizadeh et al. , “LLM in a flash: Efficient large language model inference with limited memory,” in Proceedings of the Annual Meeting of the Association for Computational Linguistics (ACL) , 2024. [32] Z. Xue et al. , “PowerInfer-2: Fast large language model inference on a smartphone,” arXiv preprint arXiv:2406.06282 , 2024. [33] Y. Choi et al. , “SliceMoE: Bit-sliced expert caching under miss-rate constraints for efficient MoE inference,” in The ACM/IEEE Design Automation Conference (DAC) , 2026. [34] R. Y. Aminabadi et al. , “DeepSpeed-Inference: Enabling efficient infer-ence of transformer models at unprecedented scale,” in The International Conference for High Performance Computing, Networking, Storage and Analysis (SC) , 2022. [35] Y. Sheng et al. , “FlexGen: High-throughput generative inference of large language models with a single GPU,” in The International Conference on Machine Learning (ICML) , 2023. [36] S. Williams, A. Waterman, and D. Patterson, “Roofline: An insightful visual performance model for multicore architectures,” Communications of the ACM , vol. 52, no. 4, pp. 65–76, Apr. 2009. [37] Z. Yao et al. , “HAWQ-V3: Dyadic neural network quantization,” in The International Conference on Machine Learning (ICML) , 2021. [38] S. Kwon, S. H. Seo, J. W. Lee, and Y. Park, “DP-LLM: Runtime model adaptation with dynamic layer-wise precision assignment,” in The Annual Conference on Neural Information Processing Systems (NeurIPS) , 2025. [39] S. Ashkboos et al. , “QuaRot: Outlier-free 4-bit inference in rotated LLMs,” in The Annual Conference on Neural Information Processing Systems (NeurIPS) , 2024. [40] C. Raffel et al. , “Exploring the limits of transfer learning with a unified text-to-text transformer,” Journal of Machine Learning Research , vol. 21, no. 140, pp. 1–67, 2020. [41] J. Shah et al. , “FlashAttention-3: Fast and accurate attention with asynchrony and low-precision,” in The Annual Conference on Neural Information Processing Systems (NeurIPS) , 2024. [42] Y. J. Kim, R. Henry, R. Fahim, and H. H. Awadalla, “Who says elephants can’t run: Bringing large scale MoE models into cloud scale production,” 
+
+arXiv preprint arXiv:2211.10017 , 2022. [43] E. Frantar, R. L. Castro, J. Chen, T. Hoefler, and D. Alistarh, “MARLIN: Mixed-precision auto-regressive parallel inference on large language models,” in Proceedings of the ACM SIGPLAN Annual Symposium on Principles and Practice of Parallel Programming (PPoPP) , 2025, pp. 239–251. [44] W. Hu et al. , “HipKittens: Fast and furious AMD kernels,” arXiv preprint arXiv:2511.08083 , 2025. [45] T. Zhang et al. , “Quant-dLLM: Post-training extreme low-bit quantization for diffusion large language models,” in The International Conference on Learning Representations (ICLR) , 2026. [46] L. Gao et al. , “The language model evaluation harness,” Jul. 2024. [Online]. Available: https://zenodo.org/records/12608602 [47] K. Cobbe et al. , “Training verifiers to solve math word problems,” arXiv preprint arXiv:2110.14168 , 2021. [48] Y. Wang et al. , “MMLU-Pro: A more robust and challenging multi-task language understanding benchmark,” in The Annual Conference on Neural Information Processing Systems (NeurIPS) , 2024. [49] J. Austin et al. , “Program synthesis with large language models,” arXiv preprint arXiv:2108.07732 , 2021. [50] Samsung, “Samsung 980 PRO PCIe 4.0 SSD,” https://semiconductor.sa msung.com/consumer-storage/internal-ssd/980pro, 2020. [51] J. Axboe, “Flexible I/O tester,” 2022. [Online]. Available: https: //github.com/axboe/fio
