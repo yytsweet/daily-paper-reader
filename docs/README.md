@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-29</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-30</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 22 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 19 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>10</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>7</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>12</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-29 19:48:37 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-30 19:01:49 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,9 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日精读10篇、速读12篇，覆盖量化提示进化、VLA动作生成、具身决策与交互Agent等前沿方向。最值得关注的是QRPE以量化引导相对提示进化驯服量化误差（满分10.0），以及TrajScale-VLA用轨迹对齐尺度自回归生成动作（9.0）；速读中Speak/Plan/Switch的用户意图演化基准也很有启发。普通读者可先看这两篇精读的核心思路，再结合NUDGE了解低延迟场景下如何对VLA进行结构化动作纠错，进而理解其落地价值。</p>
+<p>今日完成19篇论文筛选，精读7篇、速读12篇，重点锁定4-bit训练偏差修正与触觉机器人操作两个高分方向。</p>
+<p>最值得看的是两篇9.0分精读：TetraBack针对微缩4-bit训练中的优化偏差提出识别与修正，TCR-ARM用触觉上下文表征与动作细化提升接触密集操作。</p>
+<p>普通读者可先读这两篇精读，再按兴趣浏览速读中的机器人Agent评测框架与动作风险预测。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
@@ -78,12 +80,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">10 篇</strong>
+    <strong class="dpr-home-dashboard-count">7 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="QRPE: Taming Quantization Errors via Quantization-guided Relative Prompt Evolution">QRPE: Taming Quantization Errors via Quantization-guided Relative Prompt Evolution</span></li><li><span class="dpr-home-dashboard-paper-title" title="TrajScale-VLA: Trajectory Aligned Scale Autoregressive Action Generation for Vision-Language-Action Models">TrajScale-VLA: Trajectory Aligned Scale Autoregressive Action Generation for Vision-Language-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="HuffEdge: A Resource-Efficient FPGA Accelerator for Memory-Bound LLM Inference via Entropy-Aware Quantization and Huffman Coding">HuffEdge: A Resource-Efficient FPGA Accelerator for Memory-Bound LLM Inference via Entropy-Aware Quantization and Huffman Coding</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="TetraBack: Identifying and Correcting Optimization Bias in Microscaled 4-bit Training">TetraBack: Identifying and Correcting Optimization Bias in Microscaled 4-bit Training</span></li><li><span class="dpr-home-dashboard-paper-title" title="TCR-ARM: Tactile Context Representation and Action Refinement for Contact-Rich Robotic Manipulation">TCR-ARM: Tactile Context Representation and Action Refinement for Contact-Rich Robotic Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="Deixis: Following Counterfactual Robot Instructions through Two Points">Deixis: Following Counterfactual Robot Instructions through Two Points</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>7</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>3</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>4</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>3</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -94,9 +96,9 @@
     <strong class="dpr-home-dashboard-count">12 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Speak, Plan, Switch: A Benchmark and Interactive Agent Harness for Acting on Evolving User Intent">Speak, Plan, Switch: A Benchmark and Interactive Agent Harness for Acting on Evolving User Intent</span></li><li><span class="dpr-home-dashboard-paper-title" title="NUDGE: Efficient Structured Action Correction for Vision-Language-Action Models under Latency">NUDGE: Efficient Structured Action Correction for Vision-Language-Action Models under Latency</span></li><li><span class="dpr-home-dashboard-paper-title" title="JevBot: Embodied Decision Models as Efficient Robot-Use Agents">JevBot: Embodied Decision Models as Efficient Robot-Use Agents</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="What Makes a Good Harness for Robot-Use Agents?">What Makes a Good Harness for Robot-Use Agents?</span></li><li><span class="dpr-home-dashboard-paper-title" title="Agent-Guided Reinforcement Learning for Robot Policy Improvement">Agent-Guided Reinforcement Learning for Robot Policy Improvement</span></li><li><span class="dpr-home-dashboard-paper-title" title="Predicting What Matters: Calibrated Action Risk for Accepting Latent Forecasts in Dynamic Robot Manipulation">Predicting What Matters: Calibrated Action Risk for Accepting Latent Forecasts in Dynamic Robot Manipulation</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>8</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>4</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">vla-control <strong>11</strong></span><span class="dpr-home-dashboard-tag">quantization <strong>1</strong></span></div>
 </section>
 </div>
 

@@ -1,0 +1,680 @@
+Title: CacheSplice: An Efficient Self-Speculative System for Long-Context Large Language Model Inference
+
+URL Source: https://arxiv.org/pdf/2612.45583v1
+
+Published Time: Wed, 30 Dec 2026 01:18:12 GMT
+
+Number of Pages: 13
+
+Markdown Content:
+# CacheSplice: An Efficient Self-Speculative System for Long-Context Large Language Model Inference 
+
+# Cunyang Wei 
+
+cunyang@umd.edu Department of Computer Science University of Maryland College Park, Maryland, USA 
+
+# Prajwal Singhania 
+
+prajwal@umd.edu Department of Computer Science University of Maryland College Park, Maryland, USA 
+
+# Abhinav Bhatele 
+
+bhatele@cs.umd.edu Department of Computer Science University of Maryland College Park, Maryland, USA 
+
+# Yafan Huang 
+
+yafan@umd.edu Department of Computer Science University of Maryland College Park, Maryland, USA 
+
+## Abstract 
+
+Large language models (LLMs) are increasingly used in long-context applications, such as code understanding, document analysis, and agents. In long-context inference, the key-value (KV) cache be-comes the bottleneck of both GPU memory and decoding speed. Existing optimizations for long-context inference cannot achieve low GPU memory, high speed, and high accuracy at the same time. We present CacheSplice, an efficient self-speculative inference system that tackles these challenges. We introduce an efficient KV representation that keeps a low-bit KV cache in GPU memory for drafting and offloads the residual bits to host memory. To preserve the accuracy with little data movement, we propose mixed-precision verification, which splices the residual bits back for only the im-portant entries and uses the low-bit KV cache for the rest of the context. We further develop efficient attention kernels that compute directly on the low-bit KV cache, and adapt the configuration to the model, hardware, and workload. We evaluate CacheSplice on A100 systems, where it reduces the KV cache in GPU memory by up to 5.5 × and improves the decoding throughput by up to 3.3 ×
+
+over vLLM, while matching the accuracy of full-precision inference. 
+
+## 1 Introduction 
+
+Large language models (LLMs) have shown remarkable capabili-ties in many domains [11, 40]. As their capabilities improve, more and more applications require inference over very long contexts, such as repository-level code understanding [16], long-document analysis [3], and LLM agents [44]. Long contexts are also critical to scientific agents [4, 7], which accumulate documents, code, and experimental results in their context over many steps. Long-context inference raises new challenges for LLM serving systems. LLM inference relies on the key-value (KV) cache, which stores the keys and values of all previous tokens to avoid recomputing them for every new token [23, 33]. The KV cache grows linearly with the context length and the batch size, and attention has to read all of it for every generated token. It is therefore critical to 
+
+> Conference’17, Washington, DC, USA
+> 2027. ACM ISBN 978-x-xxxx-xxxx-x/YYYY/MM https://doi.org/XXXXXXX.XXXXXXX
+
+both GPU memory and decoding speed. For example, a single 128K-token request of Llama-3.1-8B [11] needs 16 GB for its KV cache, which exceeds the size of the model weights, and spends more than half of its decoding time on attention. As a result, vLLM [18] can serve only one such request at a time on an A100 40 GB GPU. This motivates us to reduce the GPU memory usage and accelerate long-context decoding, while preserving full-precision accuracy. However, these goals conflict with each other. Decoding is bound by the memory bandwidth, so high speed requires keeping the KV cache in GPU memory, which limits the number of requests that a GPU can serve. To save GPU memory, the KV cache can be offloaded to host memory, but the CPU-GPU bandwidth is much lower than that of the GPU memory, and fetching the KV cache for every token inevitably slows down decoding. Compressing the KV cache or dropping a part of it avoids this data movement, but it hurts the accuracy, since every generated token attends to the whole context and every key and value can affect the output. Moreover, a compressed KV cache is not automatically a faster one. If it has to be decompressed before the attention, the memory traffic is not reduced, and an attention kernel that computes directly on the compressed data is therefore necessary. Finally, the best balance among these goals varies with the hardware, the model, and the batch size, so a framework has to be adaptive. Existing inference optimizations therefore sacrifice at least one of these goals. KV cache compression [28, 47] reduces the GPU memory at the cost of accuracy. Offloading [20, 35] moves the KV cache to host memory, but it is limited by the CPU-GPU bandwidth. In contrast, speculative decoding [21, 27], which is supported by mainstream inference engines such as vLLM [18], keeps the accu-racy, but it does not reduce the memory footprint, and its speedup is limited on long contexts. Self-speculative decoding [38, 46] fur-ther removes the draft model, but the KV cache for verification still stays in GPU memory. In summary, none of the existing methods achieves low GPU memory usage, high accuracy, and high speed at the same time. These gaps motivate us to rethink how the KV cache is stored and used in long-context inference. In this paper, we present CacheSplice, an efficient self-speculative inference system for long-context LLM serving that reduces the GPU memory and accelerates decoding with near-lossless accuracy. arXiv:2612.45583v1 [cs.DC] 28 Dec 2026 Conference’17, July 2017, Washington, DC, USA Cunyang Wei, Prajwal Singhania, Abhinav Bhatele, and Yafan Huang 
+
+Our key idea is to share one KV cache between drafting and verifi-cation at different precisions. Specifically, we introduce Dual-Phase Quantization to keep a low-bit KV cache in GPU memory and of-fload the residual bits to host memory. CacheSplice drafts tokens on the low-bit KV cache with the target model itself, and splices 
+
+the residual bits back for verification. We thus need neither a draft model nor an extra KV cache. To overcome the limited CPU-GPU bandwidth, we propose Sparse Verification , which splices only the important entries and uses the low-bit KV cache for the rest. We de-rive a bound on its first-order error, and show that it preserves the accuracy of full-precision inference with very little data movement. To make the low-bit KV cache fast on GPUs, we further design attention kernels that compute directly on the packed bits. Finally, CacheSplice overlaps the data movement with drafting, and adapts the configuration to the hardware, model, and batch size. We evaluate CacheSplice on A100 systems, where it substan-tially reduces the GPU memory and outperforms state-of-the-art inference engines in decoding throughput, while matching the ac-curacy of full-precision inference. Our key contributions are summarized as follows: 
+
+• We present CacheSplice, an efficient self-speculative system for long-context inference that aims to achieve low GPU memory, high accuracy, and high speed together. 
+
+• We introduce an efficient KV representation and a verifica-tion method for self-speculative decoding. We keep only 2 or 4 bits of each key and value in GPU memory for drafting, and offload the residual bits to host memory. For verification, we splice these bits back for only the important entries and use the low-bit KV cache for the rest, with a bounded first-order error and very little data movement. 
+
+• We design efficient attention kernels and runtime optimiza-tions. Our kernels compute directly on the packed low-bit KV cache. We also overlap data movement and adapt the configuration to the hardware, model, and batch size. 
+
+• We evaluate CacheSplice on A100 GPUs. CacheSplice re-duces the KV cache in GPU memory by up to 5.5 × and im-proves the decoding throughput by up to 3.3 × over vLLM, while matching the accuracy of full-precision inference on long-context benchmarks. 
+
+## 2 Understanding Long-Context Inference: Bottlenecks, Limitations, and Key Insights 
+
+In this section, we first break down GPU memory and decoding time to understand the bottleneck in long-context inference. We then examine the limitations existing inference optimizations. Finally, we derive several key insights that guide the design of CacheSplice. 
+
+## 2.1 The Bottlenecks in Long-Context Inference 
+
+In long-context applications, such as coding agents [16] and docu-ment analysis [3], a single request can contain tens of thousands of tokens. As the requests become longer, each of them takes more GPU memory, hence reducing the maximum batching size under a fixed memory budget. This directly limits the throughput, since inference engines [18, 49] rely on batching to decode many requests concurrently. To quantify this effect, we run Llama-3.1-8B [11] in BF16 with vLLM on one A100 40 GB GPU. Figure 1(a) shows the GPU memory that vLLM needs for each context length and batch size. With its default memory limit, vLLM can serve four requests at the same time at 32K tokens, but only a single request at 128K to-kens. Additionally, the decoding throughput decreases accordingly, from 159 to 40 tokens per second. A larger GPU does not solve this problem. Even with 80 GB of GPU memory, vLLM can serve only three requests at 128K tokens, limiting concurrency. 32 64 128     
+
+> Context (K)
+> 1248
+> Batch size
+> 20 24 32 48 24 32 48 80 32 48 80 144
+> Out of memory
+> 32 64 128
+> Context (K)
+> 015 30
+> Memory (GiB)  Limit: 35.5
+> KV cache Runtime Weights
+> 32 64 128
+> Context (K)
+> 010 20 30
+> Time (ms)
+> 25% 37% 52%
+> Attention Others
+
+(a) Memory map (b) Memory (c) Time 
+
+Figure 1: Llama-3.1-8B (BF16) with vLLM on an A100 40 GB GPU. (a) GPU memory (GB) across context lengths and batch sizes. (b) Breakdown of GPU memory usage for a single re-quest. (c) Decoding time per token of a single request, where the percentages are the share of the attention. 
+
+To identify the bottleneck, we profile GPU memory and decoding time of a single request. Figure 1(b) shows the breakdown of GPU memory usage. While the size of the model weights is fixed, KV cache stores the keys and values of all previous tokens in every layer, so its size grows linearly with the context length. For example, increasing the context length from 32K to 128K raises the KV cache size per request from 4 GB to 16 GB, exceeding the size of the model weights. Two 128K-token requests therefore require 32 GB for KV cache alone, leaving insufficient space for the model weights on the 40 GB GPU. Meanwhile, the KV cache also slows down decoding, as shown in Figure 1(c). To generate one token, the attention of every layer has to read the whole KV cache, so the attention time grows with the context length as well. As a result, attention increases from 25% at 32K tokens to more than half of the decoding time at 128K tokens. The KV cache is a dual bottleneck in long-context inference: its memory footprint limits context length and batch size, while its memory traffic limits decoding speed. 
+
+## 2.2 Limitations of Existing Optimizations 
+
+Existing long-context inference optimizations address the KV cache bottlenecks but face trade-offs across three dimensions: 1) accu-racy , compared with full-precision inference; 2) GPU memory per request; and 3) speed , i.e., the decoding throughput. We examine these limitations below and summarize them in Table 1 1.
+
+Reducing GPU memory usage. To achieve this, some methods compress the KV cache by quantizing the keys and values to fewer bits [9, 12, 28], or directly retain only a subset of the tokens [24, 47]. However, there is a clear trade-off between memory saving and accuracy. More aggressive lossy compression potentially loses  
+
+> 1We acknowledge that some methods may fit into several categories and that our discussion does not cover every approach. For example, VeriCache [43] combines compression, offloading, and speculative decoding, while CPU-side attention [14] is not listed separately. We use this grouping to focus on the identified two bottlenecks in Section 2.1: reducing GPU memory usage and accelerating decoding speed. CacheSplice: An Efficient Self-Speculative System for Long-Context Large Language Model Inference Conference’17, July 2017, Washington, DC, USA
+
+Table 1: Summary of existing long-context inference opti-mizations ( ✓ good, partial, ✗ poor). Bold names denote rep-resentative systems; other citations indicate related work.                                                
+
+> Method Examples Accuracy Memory Speed
+> Standard inference vLLM [18]; [49] ✓✗✗
+> KV cache quantization KIVI [28]; [9, 12] ✓
+> Token eviction/selection H2O [47], Quest [37]; [24] ✗✓
+> Offloading FlexGen [35]; [29] ✓✓✗
+> Offloading + selection InfiniGen [20] ✗✓
+> Speculative decoding EAGLE-3 [27]; [21] ✓✗
+> Self-speculation QuantSpec [38]; [34, 36, 48] ✓✓
+> Speculation + offloading VeriCache [43]; [22] ✓✓
+> Low-bit + refinement JetFire [45]; [15] ✓✗
+> Our work CacheSplice ✓✓✓
+
+more context, and the lost information cannot be recovered in subsequent decoding steps. This accuracy loss is evident with low-bit quantization: at 128K tokens, KIVI-2 [28] achieves 62% accuracy on RULER, compared with 68% for BF16 inference (Figure 2(a)). KV cache offloading [30, 35] avoids such accuracy loss by keeping the full-precision KV cache in host memory. However, the whole KV cache has to be read over the CPU-GPU link for every token, so the decoding speed is limited by the CPU-GPU bandwidth (e.g., FlexGen [35] in Figure 2(c)). Selective fetching reduces this traffic by transferring only selected KV entries. However, excluding the remaining entries from attention can again reduce accuracy. For example, InfiniGen [20] achieves 64% accuracy, below the 68% BF16 baseline (Figure 2(a)). These approaches reduce GPU memory usage, but compression risks accuracy loss and offloading introduces CPU-GPU transfer overhead. BF16 KIVI-2 In fi niGen Quest 025 50 75    
+
+> Accuracy (%)  68 62 64 37 vLLM EAGLE-3 DSpark Vanilla SD 020 40 60
+> Memory (GiB)
+> Limit KV cache Run ti me Weights
+> 2832 128
+> Context (K)
+> 0.0 0.5 1.0 1.5
+> Speedup
+> vLLM
+> Vanilla SD DSpark EAGLE-3 FlexGen
+
+(a) Accuracy (b) Memory (c) Speed 
+
+Figure 2: Limitations of existing methods (evaluated on Llama-3.1-8B, A100 GPU 40 GB). (a) Accuracy on RULER [13] at 128K tokens. (b) GPU memory of a single request at 128K tokens. (c) Decoding speed of a single request relative to vLLM without speculation. Vanilla SD uses Llama-3.2-1B as the draft model, and DSpark uses the weights from [41]. Accelerating decoding. To this end, speculative decoding [5, 21] uses a lightweight draft model to propose several tokens, and the target model then verifies them in a single forward pass. Its acceptance and correction procedure preserves the target model’s output distribution, ensuring accuracy. However, speculative decod-ing does not reduce KV cache of the target model. Instead, the draft model adds its own weights and KV cache, so the GPU memory is even higher than that of standard inference (see Figure 2(b)). Recent methods such as EAGLE frameworks [25–27] need only a lightweight draft head, but the target model’s full KV cache still remains in GPU memory. Moreover, the speedup is limited on long contexts, as shown by vanilla speculative decoding (Vanilla SD) and DSpark [6] in Figure 2(c). 2 Both also run out of memory at 128K tokens. EAGLE-3 [27] even becomes slower than vLLM as the context grows, since few of its drafted tokens are accepted [1]. 
+
+Speculative decoding preserves accuracy, but it retains the target KV cache and its speedup is limited on long contexts. 
+
+Since verification corrects draft errors, a natural idea is to draft with a compressed KV cache and verify multiple tokens in one pass. This can mitigate compression-induced accuracy loss while potentially accelerating decoding through batched verification. Sev-eral self-speculative methods [34, 36, 38, 48] follow this idea, with both drafting and verification executed at different precisions of KV cache with the same model. Other self-speculative methods [10, 46] further reduce drafting cost by skipping selected model layers. How-ever, keeping the verification KV cache in GPU memory leaves a substantial memory footprint. To reduce this footprint, methods such as VeriCache [43] and SpecStream [22] offload the verification cache to host memory. Verification must then access the offloaded KV data over the CPU-GPU link. As more requests are batched, their transfers compete for the same link bandwidth, which can limit throughput. An alternative is to keep a low-bit KV cache on the GPU for approximation and then use selected full-precision KV entries from host memory [15, 45] for correction. This reduces ex-cessive high-precision KV cache access from host memory. But such attention refinement (i.e., approximate-then-correct) is required at every step in the decoding loop, inevitably increasing computation and data movement overhead. As shown in Table 1, most existing methods perform well in only one or two dimensions. Achieving high accuracy, low GPU memory usage, and fast decoding together remains challenging because verification or refinement still incurs storage and transfer costs. Moreover, compact KV storage does not automatically translate into faster decoding, because unpacking and dequantization can offset the savings in memory traffic [9]. These limitations motivate rethinking how the KV cache should be stored and accessed for long-context inference. 
+
+## 2.3 Key Insights 
+
+The limitations above motivate the following three key insights: KV cache compression can reduce accuracy when the com-pressed cache is used for standalone inference. In self-speculative decoding, drafting and verification can use different KV cache rep-resentations [34, 36, 38, 48]. Drafting can use an aggressively com-pressed low-bit KV cache, while additional precision is needed only for verification. Consequently, the low-bit cache can remain in GPU memory, saving memory footprint, while the additional KV infor-mation resides in host memory until verification requires it [43]. 
+
+Insight 1: The precision needed for verification does not have to be maintained in the GPU-resident draft cache. 
+
+Yet, keeping high-precision KV in host memory introduces trans-fer overhead during verification, but must every entry be fetched at high precision? On the one hand, attention often concentrates on a small subset of tokens [19, 37], making these entries natural  
+
+> 2The default attention kernel of vLLM on A100 GPUs, FlashAttention-2 [8], does not parallelize over the KV cache when several tokens are verified at once, which slows down the verification. We therefore apply this PR that fixes this problem. Conference’17, July 2017, Washington, DC, USA Cunyang Wei, Prajwal Singhania, Abhinav Bhatele, and Yafan Huang
+
+candidates for refinement [45]. On the other hand, the remain-ing tokens still contribute to attention and should not simply be discarded. Verification can retain an approximation of these con-tributions using the low-bit KV cache already resident for drafting (Insight 1 ), without additional fetching. Insight 2: With the full context represented at low precision, attention sparsity offers an opportunity to reduce high-precision KV transfers cost. 
+
+Moreover, the low-bit KV cache retained for drafting offers an opportunity to accelerate attention, since each draft step reads fewer bytes from GPU memory. However, using this cache with half-precision attention kernels requires unpacking and dequantization, which introduce overhead. If the converted KV is also written back to GPU memory before attention, the additional writes and reads further reduce the bandwidth savings. A smaller cache therefore does not necessarily produce a faster draft step. Insight 3: Efficient attention kernels should be proposed to translate the reduced memory traffic of low-bit KV into faster decoding. 
+
+## 3 CacheSplice: An Efficient Self-Speculative System for Long-Context LLM Inference 
+
+In this work, we propose CacheSplice, an efficient inference sys-tem optimized for long-context generation. Following the principle of self-speculative decoding [34, 36, 38, 48], CacheSplice uses the same model but KV caches at two different precisions for draft-ing and verification. While the low-bit KV base is kept in GPU memory, complementary residuals are stored in host memory for verification. This design significantly reduces the GPU memory footprint compared with vanilla speculative decoding, which stores not only two models but also two KV caches (from Insight 1 ). When retrieving high-precision residuals, CacheSplice avoids high data movement costs by exploiting attention sparsity (from Insight 2 ). This attention sparsity is identified directly during draft inference. Moreover, with optimized attention kernels and runtime configu-rations, CacheSplice guarantees high decoding throughput (from 
+
+Insight 3 ), enhancing serving capability. Host Memory 
+
+γ draft tokens    
+
+> Low-Bit Attn.
+> (Sec. 4.1)
+> Mixed-Prec. Attn.
+> (Sec. 4.2)
+> Pipelined Fetch
+> (Sec. 4.3) Shared Low-Bit Base
+> Adaptive Configuration (Sec. 4.4)
+> determines KV format and .
+> A Residual KV Entry
+> A Low-Bit KV Entry
+> A Selected Residual KV for Splicing
+
+γ
+
+> Shared Model Weights
+> GPU
+> Draft
+> Model Low-bit KV Cache
+> Residual KV Cache
+> Draft Inference Residual Selection Verify with Spliced KV
+> Verify
+
+Figure 3: Overview of one self-speculative decoding draft-verify round in CacheSplice, where drafting and verifica-tion share the same LLM weights and low-bit base KV. 
+
+Figure 3 illustrates one draft-verify round in the decoding loop of CacheSplice, following prefill and the construction of the low-bit and residual KV caches. During drafting, CacheSplice accelerates inference with the Low-Bit Draft Attention Kernel (Section 4.1), generating 𝛾 draft tokens and selecting important historical KV en-tries for residual fetching. During verification, CacheSplice splices the selected residuals fetched from host memory with their corre-sponding GPU-resident low-bit KV entries. The model then verifies the draft tokens in one batched forward pass, with unselected his-torical KV entries still contributing at base precision. This stage is accelerated by the Mixed-Precision Verification Attention Kernel 
+
+(Section 4.2). To hide transfer latency, CacheSplice uses Pipelined Fetch (Section 4.3) to overlap residual fetching with subsequent draft steps. The draft length 𝛾 and the KV precisions are deter-mined by Adaptive Configuration (Section 4.4), based on the current workload (e.g., context length and batch size) and hardware charac-teristics (e.g., CPU–GPU bandwidth and GPU memory capacity). Draft tokens are accepted consecutively until the first mismatch with verification. At that position, the verifier’s prediction replaces the rejected token, and all subsequent draft tokens are discarded. The next round starts from the updated prefix. In this section, we explain two basic designs of CacheSplice: Dual-Phase Quantization 
+
+(Section 3.1) and Sparse Verification (Section 3.2). 
+
+## 3.1 Dual-Phase Quantization 
+
+Dual-Phase Quantization stores a low-precision KV cache (the Low-Bit KV Cache ) in GPU memory for drafting. Its complementary residual bits (the Residual KV Cache ) are stored in host memory for verification. During verification, the residual entries are spliced with their corresponding low-bit entries to recover higher precision. We use residual bits rather than a full-precision KV copy, which would require more host memory and more CPU–GPU data move-ment during verification. Inspired by QuantSpec [38], we represent both caches as complementary parts of the same integer represen-tation. While QuantSpec uses a fixed 4-bit KV cache for drafting, CacheSplice further supports 2-bit drafting KV by tailoring the quantization grids and applying a Hadamard rotation to the values. The two caches (low-bit base + residual: 2+6 or 4+4 bits) together represent each KV element with an 8-bit integer code. For an ele-ment 𝑥 , let 𝑐 denote its code and ˆ 𝑥 = 𝑧 + 𝑠𝑐 its reconstructed value, where 𝑠 and 𝑧 are the quantization step and offset. The upper 𝑏 𝑑 
+
+bits, denoted by 𝑐 𝑑 , are stored in the low-bit KV cache, while the lower 𝑏 𝑟 bits, denoted by 𝑐 𝑟 , are stored in the residual KV cache: 
+
+𝑐 = 2𝑏 𝑟 𝑐 𝑑 + 𝑐 𝑟 , 𝑏 𝑑 + 𝑏 𝑟 = 8. (3.1) Verification recovers 𝑐 by splicing both parts. When we reconstruct 
+
+𝑥 using only 𝑐 𝑑 , we denote the result by ˆ 𝑥 𝑑 . Since drafting does not read 𝑐 𝑟 , we approximate it by the midpoint of its range: ˆ𝑥 𝑑 = 𝑧 + 𝑠 (︂ 2𝑏 𝑟 𝑐 𝑑 + 𝛿 )︂ , 𝛿 = 2𝑏 𝑟 − 12 . (3.2) The accuracy of this low-bit reconstruction depends on the grid parameters 𝑠 and 𝑧 , which we choose separately for keys and values. For keys, we use per-channel quantization and preserve the group extrema in the low-bit reconstruction. Large key magnitudes tend to concentrate in a few channels [12, 28]. Within each layer and KV head, we therefore group key elements at the same vector position across tokens, separating these large channels from the others. Let 𝑠 𝑑 denote the spacing between adjacent low-bit recon-struction levels. For each group, we place the low-bit reconstruction levels evenly between its minimum 𝑚 and maximum 𝑀 :
+
+𝑠 𝑑 = 𝑀 − 𝑚 
+
+2𝑏 𝑑 − 1 , 𝑠 = 𝑠 𝑑 
+
+2𝑏 𝑟 , 𝑧 = 𝑚 − 𝛿𝑠. (3.3) CacheSplice: An Efficient Self-Speculative System for Long-Context Large Language Model Inference Conference’17, July 2017, Washington, DC, USA 
+
+This gives ˆ 𝑥 𝑑 = 𝑚 + 𝑠 𝑑 𝑐 𝑑 . So 𝑐 𝑑 = 0 and 𝑐 𝑑 = 2𝑏 𝑑 − 1 can represent group minimum 𝑚 and maximum 𝑀 , respectively. For values, we apply a Hadamard rotation before per-token quan-tization to improve the low-bit reconstruction. Per-token grouping is commonly used for values [12, 28, 38]. However, a few large values can stretch the quantization range of a token. Without ro-tation, 91% of the values map to the two middle levels of a 2-bit quantizer in our Llama-3.1-8B measurements. As a result, many differences among these values are lost. We therefore multiply each value vector by a normalized Hadamard matrix H [2, 39]. This spreads large components across channels. We observe that the rotated values are approximately symmetric around zero, making them better suited to our symmetric quantization grid. Let 𝑎 be the largest absolute value in the group. We then use a symmetric grid with 𝑠 = 𝑎 /128 and 𝑧 = −𝑎 . Together, the key-grid design and value rotation increase the 2-bit draft acceptance rate from 88% to 93%. The rotation requires no separate runtime operation. Let P
+
+denote the attention-weight matrix and V the value matrix. Since H
+
+is orthogonal, PV = (PVH )H⊤. We therefore fold H into the value projection and H⊤ into the output projection offline. CacheSplice supports two KV formats, -2 and -4, that trade GPU memory usage for draft accuracy. CacheSplice-2 uses a 2-bit base and a 6-bit residual, while CacheSplice-4 uses 4 bits for each. Allocating more bits to the GPU-resident low-bit base increases memory usage but can improve draft accuracy and acceptance. Both formats retain 8 bits in total for reconstruction. At 32K tokens, their KL divergence from BF16 is comparable to BF16 numerical noise (Figure 4(a)). We measure this noise between two BF16 runs with different prefill chunk sizes. This result supports using 8-bit recon-struction for spliced KV entries instead of retaining BF16 entries. Section 4.4 will describe how CacheSplice selects between the two formats based on the workload and hardware characteristics. Llama 8B Qwen3 14B 0.0 0.5 1.0 1.5     
+
+> KL (×10 −3 ) BF16 noise CacheSplice-2 CacheSplice-4
+> 32K 64K 128K
+> Context
+> 012
+> Time (ms)  Top-k
+> Ours
+> 4812
+> Threshold τ
+> 020 40
+> Error (%)  Drop 2 bits 4 bits
+
+(a) Precision (b) Selection Time (c) Error 
+
+Figure 4: (a) KL divergence from BF16 with 8 bits at 32K tokens. The noise is measured between two BF16 runs with different chunk sizes in the prefill. (b) Selection time per draft step of a single request ( 𝑘 = 512 ). (c) Relative error of the attention output when the unselected tokens are dropped or kept with 2 or 4 draft bits (Llama-3.1-8B, 32K tokens). 
+
+## 3.2 Sparse Verification 
+
+Sparse Verification uses spliced KV for selected historical entries and low-bit KV for the rest to verify whether the draft tokens are accepted. For each selected entry, CacheSplice fetches its residual from the residual KV cache in host memory. It then splices the residual with the corresponding entry in the GPU-resident low-bit KV cache to reconstruct 8-bit KV. This keeps all historical tokens in attention and uses higher precision for important entries, as dis-cussed in Section 2.3. Fetching only selected residuals also reduces CPU–GPU data movement compared with transferring the full KV cache for verification [43]. To select these entries, CacheSplice reuses attention scores already computed during drafting. Each draft query computes these scores over the historical context. The Low-Bit Draft Attention Kernel (Section 4.1) exposes them to the selection routine, avoiding repeated score computation. We implement sparse verification in three steps. Step-1: Selection 
+
+identifies candidates whose attention weights are at least a specified fraction of the largest weight for each draft query and query head. This fraction is calibrated per model, and the comparison uses pre-softmax scores. At each draft step, CacheSplice selects up to 𝑘 
+
+highest-scoring threshold candidates not yet fetched this round. This reduces selection overhead and CPU-GPU transfers while prioritizing important entries. Figure 4(b) shows that this selection takes less than one third of the time of direct top-𝑘 over the full context. Step-2: Fetching transfers each selected residual only once per round and retains it across 𝛾 draft steps. Step-3: Splicing uses the accumulated selection for all verification queries. This includes the last verification query, which has no corresponding draft scores. 
+
+Error analysis. Why can sparse verification remain accurate without fetching every residual? For a fixed query and head, we compare it with a reference that reconstructs all historical KV at 8 bits and keeps the same recent window. Their KV inputs differ only at the historical entries left unselected after the round, denoted by 
+
+U. To express their effect using draft information, let 𝑝 (𝑑 ) 
+
+> 𝑖
+
+and v(𝑑 )
+
+> 𝑖
+
+be token 𝑖 ’s draft attention weight and value, with draft output 
+
+o𝑑 =∑︁ 𝑖 𝑝 (𝑑 ) 
+
+> 𝑖
+
+v(𝑑 ) 
+
+> 𝑖
+
+. Splicing entry 𝑖 changes its pre-softmax score by 
+
+𝜖 𝑖 and its value by 𝜼 𝑖 . Expanding both outputs around the draft state cancels the selected entries’ linear terms, leaving the first-order error, reference minus verification: 
+
+Δolin =∑︁  
+
+> 𝑖 ∈ U
+
+𝑝 (𝑑 )
+
+> 𝑖
+
+[︂ 𝜖 𝑖 (︂ v(𝑑 ) 
+
+> 𝑖
+
+− o𝑑 )︂ + 𝜼 𝑖 ]︂ . (3.4) To bound their effect, we model the bracketed terms as zero-mean and uncorrelated across tokens, conditioned on the draft state and selection. Let 𝜎 2 bound their expected squared norms. The cross-token terms vanish in expectation, and ∑︁ 𝑖 ∈ U 𝑝 (𝑑 ) 
+
+> 𝑖
+
+≤ 1 gives 
+
+E∥Δolin ∥22 ≤ 𝜎 2∑︁  
+
+> 𝑖 ∈ U
+
+(︂ 
+
+𝑝 (𝑑 )
+
+> 𝑖
+
+)︂ 
+
+> 2
+
+≤ 𝜎 2 max   
+
+> 𝑖 ∈ U
+
+𝑝 (𝑑 ) 
+
+> 𝑖
+
+. (3.5) We take the maximum as zero when U is empty. Our threshold selects 𝑝 (𝑑 ) 
+
+> 𝑖
+
+≥ 𝑒 −𝜏 𝑝 (𝑑 )
+
+> max
+
+, where 𝜏 ≥ 0 and 𝑝 (𝑑 ) 
+
+> max
+
+= max 𝑖 𝑝 (𝑑 ) 
+
+> 𝑖
+
+. If all candidates for this query are spliced, every unselected weight falls below the cutoff, giving a mean-square error bound of 𝜎 2𝑒 −𝜏 𝑝 (𝑑 )
+
+> max
+
+.For a fixed 𝜎 , increasing 𝜏 tightens this bound as long as all can-didates are retained. If the budget is exceeded, the 𝑘 retained can-didates each have weight at least as large as any unselected entry. Since all weights sum to one, every unselected weight is at most 1/( 𝑘 + 1), giving a mean-square error bound of 𝜎 2/( 𝑘 + 1). This budget bound also requires selection for the same query. For the last query’s reused selection, Equation 3.5 uses the actual unselected weights. The bound covers only first-order error under the stated model, excluding higher-order effects and query changes. Existing work [45] recomputes attention only within the top-𝑘 set at full pre-cision. The set’s total weight and the weights of unselected tokens still come from the low-precision pass. In contrast, CacheSplice Conference’17, July 2017, Washington, DC, USA Cunyang Wei, Prajwal Singhania, Abhinav Bhatele, and Yafan Huang 
+
+recomputes attention over the entire context using mixed-precision KV. Through global softmax normalization, splicing can update the attention weights of both selected and unselected tokens, so the first-order error of the selected entries is fully removed. Figure 4(c) illustrates the benefit of retaining low-bit entries on Llama-3.1-8B at 32K tokens. At 𝜏 = 4, dropping unselected entries produces about 36% relative attention-output error, compared with about 11% when their 2-bit KV entries are retained. As 𝜏 increases to 12, the 2-bit error falls to about 1%, while dropping entries still produces about 10% error. The 4-bit format maintains lower error across all three thresholds. These results illustrate how selective splicing and retaining the remaining low-bit contributions work together to preserve attention accuracy. 
+
+## 4 CacheSplice: Attention Kernels and Runtime Optimization 
+
+In this section, we present the attention kernels of CacheSplice for drafting (Section 4.1) and verification (Section 4.2), followed by two runtime optimizations, Pipelined Fetch (Section 4.3) and Adaptive Configuration (Section 4.4). 
+
+## 4.1 Low-Bit Draft Attention Kernel 
+
+The Low-Bit Draft Attention Kernel computes attention directly on the packed 2-bit or 4-bit KV cache in GPU memory. Draft attention runs at every layer of every draft step, which puts it on the criti-cal path of decoding. Since the tensor cores require half-precision operands, the kernel unpacks the codes directly in the registers rather than writing a converted KV cache back to GPU memory, which would add extra memory traffic. Unlike prior low-bit ker-nels [9], where the low-bit KV cache alone determines the output, our low-bit KV cache has to serve both drafting and verification. The kernel therefore also exposes its pre-softmax scores, which Sparse Verification uses to select the entries for splicing (Section 3.2). In-spired by BitDecoding [9], we pack the codes in the order in which the tensor cores consume them. CacheSplice further transposes the attention products to match the few query heads of a decode step, and folds dequantization out of the tensor-core computation. In a decode step with grouped-query attention, 𝐺 query heads share one KV head, leaving each KV head with only 𝐺 query rows but thousands of tokens. Each mma.sync.m16n8k16 instruction of the tensor cores computes C += AB across a 32-thread warp for a 16 × 16 operand A, a 16 × 8 operand B, and a 16 × 8 accumulator C.Both the attention and the tensor cores are thus asymmetric. Since the result of an instruction has 16 rows but only 8 columns, the few query heads fit its columns much better than its rows. We therefore transpose the attention products and compute S⊤ = KQ ⊤ for the scores and O⊤ = V⊤P⊤ for the output. Because packing is a one-time cost whereas unpacking runs on every decode step, we arrange the low-bit KV cache at write time in a fragment-ordered (FO) layout that matches the register mapping of mma.sync.m16n8k16 (Figure 5). Taking the 16 × 16 operand A
+
+as an example, each thread holds 8 of its elements in its registers, which are called its fragment . For instance, the fragment of thread 0 consists of tokens 0 and 8 in channels 0, 1, 8, and 9 (Figure 5(a)). With 2-bit codes, a fragment takes only 16 bits. To make full use of a (a) Thread 0 in MMA Order Thread 0 Other Threads                                                 
+
+> Token 0 Token 1 Token 8 Channel 0e0
+> e2
+> 1e1
+> e3
+> 28e4
+> e6
+> 9e5
+> e7
+> 10 1st MMA (Channels 0–15) 16 e8
+> e10
+> 17 e9
+> e11
+> 18 24 e12
+> e14
+> 25 e13
+> e15
+> 26 2nd MMA (Channels 16–31)
+> (b) Pack One 32-Bit Word 2 Bits per Cell, Bit 0 at Left
+> In Order e0e1e2e3e4e5e6e7e8e9e10 e11 e12 e13 e14 e15
+> Interleaved e0e2e4e6e8e10 e12 e14 e1e3e5e7e9e11 e13 e15
+> Same Half!
+> Even Codes, Bits 0–15 Odd Codes, Bits 16–31
+> (c) Unpack One Pair Token 8, Channels 8 and 9 ( j= 3)
+> e601024 + e6e701024 + e7
+> (w>> 6) & 0x00030003 OR 0x64006400: One half2 r3
+
+Figure 5: Fragment-ordered layout for thread 0. The example numbers the codes in the register order of MMA operand A.Interleaving places 𝑒 6 and 𝑒 7 16 bits apart. 
+
+32-bit register, we therefore pack the fragments of two consecutive MMA instructions into one 32-bit word 𝑤 .The order of the 16 codes 𝑒 0, . . . , 𝑒 15 inside this word determines how efficiently they are converted to half precision. The tensor cores take their operands in the half2 format, which packs two half-precision numbers into one 32-bit register. Two neighboring codes, e.g., 𝑒 6 and 𝑒 7, form such a pair and thus have to end up in different halves of the register. If the codes are stored in consecutive order, however, both of them fall into the same half, and they have to be unpacked and then moved to their halves separately (Figure 5(b)). We therefore interleave the codes, with the even elements in the lower 16 bits and the odd elements in the upper 16 bits. The two codes of each pair are then already 16 bits apart, so that they could be unpacked together with bitwise operations: 
+
+𝑟 𝑗 =(︁ (𝑤 ≫ 2𝑗 ) & 0x00030003 )︁ | 0x64006400 , 𝑗 = 0, .., 7 (4.1) The shift and the mask isolate the two codes of pair 𝑗 , and the bitwise OR converts both of them to half precision at once (Figure 5(c)). This works because 0x6400 is the half-precision number 1024, whose lowest mantissa bit has a weight of exactly one. Writing a code 𝑒 
+
+into its lowest bits thus gives exactly 1024 + 𝑒 , without any integer-to-float instruction. The registers now hold 1024 +𝑒 rather than the dequantized keys. Instead of correcting every code, which would add extra instruc-tions for each element, we fold dequantization into the query and a bias. This is possible because all 128 tokens in a group share the same minimum 𝑚 ℓ and low-bit step 𝑠 𝑑,ℓ in channel ℓ (Equation 3.3). With the scaled query 𝑞 ′ 
+
+> ℓ
+
+= 𝑠 𝑑,ℓ 𝑞 ℓ , the score of token 𝑖 with the low-bit codes 𝑒 𝑖,ℓ becomes 
+
+q · ˆk𝑖 =∑︁ 
+
+> ℓ
+
+𝑞 ℓ (𝑚 ℓ + 𝑠 𝑑,ℓ 𝑒 𝑖,ℓ )
+
+=∑︁ 
+
+> ℓ
+
+𝑞 ′ 
+
+> ℓ
+
+(1024 + 𝑒 𝑖,ℓ )
+
+⏞ ⏟⏟ ⏞
+
+> tensor cores
+
++∑︁ 
+
+> ℓ
+
+𝑞 ℓ 𝑚 ℓ − 1024 ∑︁ 
+
+> ℓ
+
+𝑞 ′
+
+> ℓ
+
+⏞ ⏟⏟ ⏞ 
+
+> bias 𝑏
+
+. (4.2) CacheSplice: An Efficient Self-Speculative System for Long-Context Large Language Model Inference Conference’17, July 2017, Washington, DC, USA 
+
+In this way, the tensor cores compute directly on the unpacked registers, and dequantization reduces to scalar operations per group. For values, we similarly fold the per-token step into the attention weights. However, a score only sums over the channels of one token, whereas the attention output is a weighted sum of the values over thousands of tokens. Keeping the offset of 1024 in this long sum would truncate contributions from tokens with small attention weights, so we subtract it before each MMA instruction. 32K 64K 128K         
+
+> Context
+> 012345
+> Speedup (×)
+> 3.5 3.5 3.5 3.9 4.0 4.1 4.8 4.8 4.8
+> Ours w/o Transpose BitDecoding-2 Ours BitDecoding-2 Ours
+
+Figure 6: 2-bit attention speedup over FA2 (Llama-3.1-8B). 
+
+Figure 6 compares the atten-tion computation of our kernel with FlashAttention-2 (FA2) [8] on half-precision KV cache and with BitDecoding on 2-bit KV cache. Our kernel achieves a speedup of 4.8 × for Cache-Splice-2 over FA2 and 1.36 ×
+
+over BitDecoding. This demon-strates the efficiency of our ker-nel design. 
+
+## 4.2 Mixed-Precision Verification Kernel 
+
+The Mixed-Precision Verification Attention Kernel computes atten-tion over the spliced 8-bit entries and the remaining low-bit entries under a single softmax. It splits the context into two disjoint passes: a dense pass that scans the unselected tokens at base precision, and a sparse pass that splices and computes the selected tokens at 8 bits. The partial results of both passes are then merged into one attention output. The two passes allow both precisions to coexist without modi-fying the low-bit KV cache. Splicing the residuals into this cache in place would corrupt the state that later draft steps still rely on, while keeping a second copy would increase the memory footprint. Moreover, branching on the precision of each token in a single pass would cause warp divergence and break the contiguous memory reads. Since online softmax is associative [8], the two passes can be computed independently and then merged into the same result as a single softmax over all tokens. GPU                        
+
+> FP16 Window
+> 8910
+> Low-Bit KV Cache
+> 01234567
+> Verify Step-1: Dense Pass (Reuse Sec. 4.1)
+> 0
+> 0
+> 1
+> 1
+> 2
+> 0
+> 3
+> 0
+> 4
+> 1
+> 5
+> 0
+> 6
+> 1
+> 7
+> 0
+> 89 10
+> Mask
+> Step-2: Sparse Pass 8-Bit Codes
+> 146
+> Step-3: Merge
+> Attention Output
+> Host Memory Residual KV Cache 01234567
+> Pipelined Fetch (Sec. 4.3)
+
+Figure 7: Two-pass verification for query 9 with selected to-kens 1, 4, and 6. Tokens 8–10 are in the full-precision window. 
+
+We implement the verification kernel in three steps, as shown in Figure 7. Step-1: Dense pass computes attention over the low-bit KV cache and the full-precision window, excluding the selected tokens. It reuses most of the draft kernel (Section 4.1) and still scans all tokens sequentially, so that the memory reads stay contiguous. The selected tokens are excluded with a mask, which sets their scores to 
+
+−∞ and thus gives them zero weight in the softmax. For example, tokens 1, 4, and 6 in Figure 7 are masked because they are left to the sparse pass. We record the mask during selection with one byte per token for each KV head. Since the dimension of a KV head is usually large (e.g., 128 in Llama-3.1-8B), this mask adds less than 2% to the data that the dense pass reads. Step-2: Sparse pass only processes the selected tokens. For each of these tokens, we extract its low-bit base from the low-bit KV cache and splice it with the fetched residual into an 8-bit code (Equation 3.1). The codes are written to a small dedicated buffer that is reused across layers, and the attention is then computed directly on this buffer. Since the number of selected tokens varies across KV heads, we distribute the tokens of each head evenly across its thread blocks to balance the load. Step-3: Merge rescales and adds up the partial results of both passes, as in online softmax. Since the two passes do not depend on each other, we run them in parallel on two CUDA streams and merge their results once both finish. 
+
+## 4.3 Pipelined Fetch 
+
+Pipelined Fetch overlaps residual fetching with drafting to hide the latency of the CPU-GPU link. Although sparse verification needs the residuals of only a few tokens, they still have to cross this slow link before the verification. If we fetch all of them after the last draft step, the GPU has to wait for the entire transfer. CacheSplice instead fetches the residuals of the newly selected tokens right after each draft step, while the next draft step is running (Figure 8). New Fetched Not Selected Wait    
+
+> Decode Select Fetch
+> Draft 1 Draft 2 Draft 3 Verify
+> Fetch Overlaps the Next Draft!
+> Time
+
+Figure 8: Pipelined residual fetch. 32K 64K 128K  
+
+> Context
+> 0100 200 300 400
+> Tokens/s  339 227 118 401 256 130
+> Fetch After Draft Pipelined
+
+Figure 9: CacheSplice-2 throughput with pipelined fetch (Llama-3.1-8B). 
+
+This overlap is effective be-cause most of the selected tokens are known much earlier than the verification. Every draft step al-ready selects its own important tokens, and consecutive queries tend to attend to similar tokens. The later draft steps thus add fewer and fewer new tokens, leav-ing only a small part of the residu-als to be transferred after the last draft step. Since the selected tokens are scattered across the context, fetching them requires random access to host memory. To make this access efficient, we pack the residual KV cache token by token, so that each selected token requires only a single contiguous read. Conference’17, July 2017, Washington, DC, USA Cunyang Wei, Prajwal Singhania, Abhinav Bhatele, and Yafan Huang 
+
+A gather kernel on a separate GPU stream then copies only the tokens that have not been fetched in the current round, without blocking the next draft step. Compared with fetching all tokens af-ter drafting, this design improves the throughput of CacheSplice-2 by 10–18% (Figure 9). 
+
+## 4.4 Adaptive Configuration 
+
+Adaptive Configuration selects the KV format and the draft length 𝛾 
+
+that give the highest decoding throughput. A fixed configuration is not sufficient, since the best choice varies with the model, the GPU, and the workload. Before quantizing the KV cache, CacheSplice therefore predicts the throughput of the candidate configurations with a performance model and selects the best one, together with the largest batch size that fits in GPU memory. During decoding, it adapts 𝛾 to the measured acceptance. Let 𝑏 𝑑 be the bit width of the low-bit KV cache, and 𝑝 the prob-ability that a draft token is accepted. A round with 𝛾 draft steps produces ∑︁ 𝛾 𝑖 =0 𝑝 𝑖 tokens per request on average, and it takes 𝛾 draft steps and one verification. The throughput of a batch of 𝐵 requests is therefore TP (𝑏 𝑑 , 𝛾 ) = 𝐵 · 1 − 𝑝 𝛾 +1
+
+1 − 𝑝 · 1
+
+𝛾 𝑡 𝑑 + 𝑡 𝑣 (𝛾 ) , (4.3) where 𝑡 𝑑 is the time of a draft step and 𝑡 𝑣 (𝛾 ) the time of a verification with 𝛾 + 1 queries. A draft step consists of a part for the model weights and a part for the attention, which reads the low-bit KV cache of all requests: 
+
+𝑡 𝑑 = 𝑡 𝑤 + 𝐵 𝑁 𝑎 𝑊 𝐺 (𝑏 𝑑 ) · 𝑏 𝑑 
+
+16 . (4.4) Here, 𝑡 𝑤 is the time that the batch spends in the model weights, 𝑁 
+
+the context length, 𝑎 the size of the BF16 KV cache per token, and 
+
+𝑊 𝐺 (𝑏 𝑑 ) the bandwidth at which the draft kernel reads the 𝑏 𝑑 -bit KV cache. The KV format affects the throughput in three ways. First, a smaller 𝑏 𝑑 reduces the attention part of 𝑡 𝑑 and 𝑡 𝑣 . Second, the accep-tance probability 𝑝 depends on 𝑏 𝑑 , and it is lower for CacheSplice-2. Third, 𝑏 𝑑 limits the batch size 𝐵 , because the low-bit KV cache of all requests has to fit in GPU memory: 
+
+𝑀 𝑤 + 𝐵 𝑁 𝑎 𝑏 𝑑 
+
+16 + 𝐵 𝑀 buf ≤ 𝑀 GPU , (4.5) where 𝑀 GPU is the GPU memory, 𝑀 𝑤 the size of the weights, and 
+
+𝑀 buf the full-precision window and the fetch buffer of one request. The best KV format thus depends on the workload. When the atten-tion part dominates 𝑡 𝑑 , i.e., on long contexts and in multi-batches, CacheSplice-2 gives the higher throughput. When 𝑡 𝑤 dominates, i.e., for a single request on shorter contexts, the acceptance rate is more important, and CacheSplice-4 gives the higher throughput. Figure 10 shows how CacheSplice selects the configuration with this model. The inputs of the model, 𝑡 𝑤 , 𝑊 𝐺 , 𝑡 𝑣 , and 𝑝 of each format, are profiled once for a model and a GPU. For each format, CacheSplice first obtains the largest batch size from Equation 4.5. It then evaluates Equation 4.3 for the candidate values of 𝛾 and takes the configuration with the highest predicted throughput. At run time, CacheSplice adapts 𝛾 because the acceptance prob-ability 𝑝 also depends on the prompt. It measures the acceptance Offline Profile Memory Limit Throughput Model Quantize KV Draft & Verify  
+
+> Model, GPU Update p, Re-select γ Only
+> Once per Model!
+> tw, W G,tv, p Largest B for Each b d
+> Try All Pairs
+> (bd,γ)
+> Best b d
+> (Fixed) Best γ (Adjusted)
+
+Figure 10: Adaptive configuration selection. 
+
+over the most recent 64 tokens of a request, updates 𝑝 , and re-evaluates Equation 4.3. When the recent tokens are accepted at a high rate, it increases 𝛾 .
+
+## 5 Evaluation 
+
+In this section, we first describe the experimental setup. We then compare the accuracy of CacheSplice with full-precision infer-ence and with lossy methods. Finally, we evaluate its decoding throughput and memory usage with other inference systems. 
+
+## 5.1 Experimental Setup 
+
+Our experiments were conducted on Perlmutter at NERSC [32]. Each GPU node of Perlmutter has an AMD EPYC 7763 CPU with 256 GB of memory and four NVIDIA A100 GPUs. The GPUs are connected to the CPU by PCIe 4.0 ×16, with 32 GB/s bandwidth in each direction. We use PyTorch 2.12, and compile our kernels with CUDA 13.2. 
+
+5.1.1 Models and Benchmarks. We evaluate three models, Llama-3.1-8B [11], Qwen3-14B [42], and Qwen3-30B-A3B [42]. We re-port the accuracy of Llama-3.1-8B and Qwen3-14B, and we dis-cuss Qwen3-30B-A3B in a case study (Section 5.5). We use three long-context benchmarks to evaluate the accuracy. RULER [13] generates prompts of a given length for 13 tasks in four categories, namely retrieval, multi-hop tracing, aggregation, and question an-swering. Needle-in-a-haystack [17] hides a single fact in a long filler context and asks the model to recover it. We follow the protocol of [45], with ten samples at each of 11 insertion depths per context length, and report the exact match. We test RULER at 16K, 32K, 64K, and 128K tokens, and needle retrieval at 32K, 64K, and 128K tokens. LongBench [3] is built from real documents. We report the all 16 English tasks in six categories: single-document QA (Narra-tiveQA, Qasper, MultiFieldQA-en), multi-document QA (HotpotQA, 2WikiMultihopQA, MuSiQue), summarization (GovReport, QM-Sum, MultiNews), few-shot learning (TREC, TriviaQA, SAMSum), synthetic tasks (PassageCount, PassageRetrieval-en), and code com-pletion (LCC, RepoBench-P), together with the average over the 16 tasks. All methods use greedy decoding. For the performance, we measure the decoding throughput, i.e., the number of tokens that a GPU generates per second over all requests of a batch. The prompts have 32K, 64K, and 128K tokens and are taken from WikiText-2 [31], and every request generates 128 tokens. For every system, we increase the batch size from one to the largest batch size that runs under this limit. In the performance comparison, CacheSplice selects the best configuration with its performance model (Section 4.4). All performance results refer to the decoding phase. The prefill is orthogonal to our design. CacheSplice: An Efficient Self-Speculative System for Long-Context Large Language Model Inference Conference’17, July 2017, Washington, DC, USA 
+
+5.1.2 Systems for Comparison. We compare CacheSplice with representative systems from each class of Table 1. 
+
+vLLM. vLLM [18] represents standard inference. It keeps the KV cache in BF16 and is our reference for both the accuracy and the performance. We use version 0.32 with its default memory limit. 
+
+BitDecoding. BitDecoding [9] represents KV cache quantization. It keeps the whole KV cache in a low-bit format in GPU memory and computes the attention directly on it. We test its 4-bit format, which needs a similar amount of GPU memory as the draft cache of CacheSplice-4. 
+
+Quest. Quest [37] represents token selection. For every token, it estimates which parts of the context are important for the current query and computes the attention only on them. We use the default configuration of its released implementation. 
+
+InfiniGen. InfiniGen [20] represents offloading with selective fetch. It offloads the KV cache to host memory and, for every token, fetches only the part that it predicts to be important. We use its default selection rule. 
+
+JetFire. JetFire [45] keeps a low-bit KV cache in GPU memory and a BF16 copy in host memory. For every token, it corrects the low-bit attention on the CPU with the BF16 keys and values of the 256 most important tokens. We test its two recommended settings, K4V4 and K3V2, where K 𝑎 V𝑏 denotes 𝑎 -bit keys and 𝑏 -bit values. 
+
+Vanilla SD. Vanilla speculative decoding [5, 21] drafts with a sepa-rate small model. We run it in vLLM with Llama-3.2-1B as the draft model for Llama-3.1-8B and Qwen3-0.6B for Qwen3-14B. 
+
+QuantSpec. QuantSpec [38] represents self-speculative decoding. It drafts with the upper 4 bits of an 8-bit KV cache and verifies with all 8 bits. Both parts stay in GPU memory. The last two systems verify every drafted token against the com-plete KV cache, so they preserve the accuracy of vLLM. In contrast, a lossy method can trade accuracy for speed and memory. We there-fore compare the performance with the two speculative systems, which preserve the accuracy of vLLM, and with JetFire and Bit-Decoding, which keep a low-bit KV cache in GPU memory like CacheSplice. We run every system with its released implementa-tion. 3
+
+Variants of CacheSplice. To evaluate the two parts of the sparse verification, we also test two variants of CacheSplice. Draft only 
+
+accepts all drafted tokens without verification. Drop top-𝑘 verifies with the same selected tokens as CacheSplice-2, but it drops all other tokens instead of reading them at draft precision. 
+
+## 5.2 Comparison of Accuracy 
+
+First, we verify that CacheSplice preserves the accuracy of full-precision inference. Table 2 lists the scores of Llama-3.1-8B and Qwen3-14B. On RULER, CacheSplice-4 and CacheSplice-2 match BF16 at every context length from 16K to 128K, with a difference of at most 0.6 points. On LongBench, the average score of both variants is within 0.1 points of BF16, and no task differs by more than 0.5 points. On Qwen3-14B, both variants stay within 1.0 point of BF16 on RULER at every context length and within 0.1 points on the average LongBench score. On needle retrieval, both variants match BF16 at all three context lengths on both models. CacheSplice thus 
+
+> 3For vanilla speculative decoding in vLLM, we also apply the fix described in Section 2.2.
+
+preserves the accuracy on both synthetic and real long-context tasks. Next, we compare with the lossy methods. BitDecoding-4 is close to BF16 on both models. It loses at most 1.3 points on RULER and 0.4 points on the average LongBench score. Unlike BitDecoding, which keeps all tokens at low precision, Quest and InfiniGen select a part of the tokens. They show the trade-off between the accuracy and the amount of selected data. Quest selects 256 tokens for every query. It loses 21 to 32 points on RULER and 2.9 points on LongBench, and its needle retrieval drops to 59.1% at 128K. Even with a budget of 2048 tokens, Quest still loses 11.8 points on RULER at 128K. InfiniGen selects the tokens with a threshold, and it loses 2 to 5 points on RULER at every context length, and up to 5.7 points on Qwen3-14B. JetFire keeps all tokens in the attention, and it matches BF16 on Llama-3.1-8B. On Qwen3-14B, however, it loses up to 4.9 points on RULER with K4V4 and up to 7.8 points with K3V2, and K4V4 also loses 2.4 points on LongBench. The two variants of CacheSplice show where its accuracy comes from. Draft only decodes with the draft bits and accepts every drafted token. Its accuracy drops as the context grows: it loses 3.3 points on RULER at 32K and 8.9 points at 128K, and 9.5 points on LongBench. The draft bits alone are therefore not sufficient. Drop top-𝑘 verifies with the same selected tokens as CacheSplice-2, so the two rows differ only in the unselected tokens. It loses 2.6 points on RULER at 128K, and on LongBench it loses 5.0 points on MuSiQue and 2.5 points on TREC. In MuSiQue, an answer combines several passages, and the unselected tokens together hold a large part of the attention weight. This matches the analysis in Section 3.2. The error of dropping is proportional to the total weight of the dropped tokens, whereas CacheSplice keeps these tokens at draft precision. These results show that neither the draft bits nor the selected tokens alone are sufficient, and that CacheSplice needs both to match full-precision inference. 
+
+## 5.3 Comparison of Decoding Throughput 
+
+Next, we compare the decoding throughput with the systems that match the accuracy of vLLM, as shown in Figure 11. We run Llama-3.1-8B on the A100 40 GB GPUs, where the GPU memory limits the batch size the most, and Qwen3-14B on the A100 80 GB GPUs. We first compare the systems at the same batch size, and then compare their peak throughput. For a single request of Llama-3.1-8B, CacheSplice is as fast as vLLM at 32K, and 1.1 × and 1.3 × faster at 64K and 128K. The speedup grows with the context length and batch size. With four requests at 32K, CacheSplice is already 1.2 × faster than vLLM. With only one or two requests at 32K, vanilla speculative decoding is faster than CacheSplice, but it runs out of memory with more than three requests. QuantSpec drafts with 4 bits of the KV cache, but it does not compute on the packed bits, and one of its draft steps takes longer than a decoding step of vLLM. It is 2.8 × and 3.6 × slower than vLLM at 32K and 64K. 
+
+Peak throughput. With its default memory limit, vLLM admits only 4, 2, and 1 requests of Llama-3.1-8B at 32K, 64K, and 128K. Under the same limit, CacheSplice admits 18, 11, and 5 requests. CacheSplice improves the peak throughput over vLLM by 2.5 ×,3.2 ×, and 3.3 ×. This gain comes mainly from serving more requests Conference’17, July 2017, Washington, DC, USA Cunyang Wei, Prajwal Singhania, Abhinav Bhatele, and Yafan Huang 
+
+Table 2: Accuracy on RULER, needle-in-a-haystack (NIAH), and LongBench. Light red cells are more than 1 and up to 10 points below BF16 of the same model, and dark red cells are more than 10 points below. 
+
+RULER NIAH LongBench SQA MQA Summ. Few-shot Syn. Code Method 16K 32K 64K 128K 32K 64K 128K NQA QSP MFQ HQA 2WM MSQ GVR QMS MN TRC TQA SAM PC PR LCC RBP Avg. 
+
+Llama-3.1-8B 
+
+BF16 86.1 82.0 76.6 68.3 100.0 100.0 98.2 28.0 44.7 55.5 58.6 49.3 32.6 34.5 25.2 27.2 72.5 91.5 43.7 9.1 99.5 64.8 58.4 49.7 BitDecoding-4 85.3 82.1 76.5 69.4 100.0 100.0 98.2 28.1 44.7 55.8 57.4 49.3 32.6 34.8 25.5 26.8 73.0 92.0 43.9 10.0 99.5 64.9 58.9 49.8 Quest 64.7 63.8 52.6 37.0 99.1 94.5 59.1 27.4 40.3 50.4 56.8 47.0 32.3 30.1 22.8 27.2 70.5 89.9 40.5 9.4 96.3 57.8 50.5 46.8 InfiniGen 80.8 77.8 74.8 63.7 100.0 100.0 99.1 28.6 43.3 56.2 57.2 49.4 33.2 34.0 24.7 26.7 72.0 92.0 44.4 10.5 100.0 63.0 58.4 49.6 JetFire-K4V4 86.5 82.5 76.9 69.3 100.0 100.0 98.2 28.0 44.4 56.0 58.2 49.1 33.5 34.5 25.5 27.2 72.5 91.5 43.9 11.5 100.0 64.7 58.9 50.0 JetFire-K3V2 86.2 81.8 76.5 69.6 100.0 100.0 98.2 27.7 44.7 56.5 58.2 48.8 32.8 34.9 25.5 27.0 72.5 91.6 43.6 11.2 99.5 64.9 59.6 49.9 Draft only 85.2 78.7 71.3 59.4 99.1 98.2 98.2 24.2 39.5 47.0 44.6 33.6 20.9 31.8 23.6 26.4 63.5 86.4 43.8 2.9 64.5 48.7 42.2 40.2 Drop top-𝑘 85.5 80.9 75.7 65.7 100.0 100.0 100.0 31.4 43.1 54.7 56.1 50.0 27.6 34.2 25.0 26.6 70.0 92.3 44.1 7.5 99.5 66.2 59.9 49.3 
+
+CacheSplice-4 86.2 81.8 76.4 68.4 100.0 100.0 98.2 28.4 44.6 55.3 58.8 49.3 32.7 34.4 25.4 26.7 72.5 91.5 43.9 9.1 99.5 64.6 58.6 49.7 
+
+CacheSplice-2 86.3 81.6 77.1 68.9 100.0 100.0 98.2 28.2 44.2 55.7 58.8 49.6 32.7 34.8 25.6 27.0 72.5 91.5 44.0 9.1 100.0 64.5 58.6 49.8 
+
+Qwen3-14B 
+
+BF16 82.4 76.8 77.2 70.4 99.1 99.1 100.0 29.1 46.4 53.0 63.5 54.2 40.4 33.3 24.6 24.9 75.0 92.2 44.2 11.0 100.0 70.6 66.2 51.8 BitDecoding-4 81.2 76.7 76.8 69.1 99.1 99.1 100.0 29.2 45.9 51.7 62.9 54.3 40.7 32.7 24.5 24.6 75.5 92.3 43.8 7.5 100.0 70.1 66.5 51.4 Quest 48.0 35.9 18.2 13.0 31.8 1.8 13.6 24.6 40.6 49.0 59.1 49.4 34.9 27.2 23.8 25.6 72.5 86.7 40.2 7.3 95.3 61.9 50.9 46.8 InfiniGen 80.8 76.4 72.4 64.7 99.1 99.1 100.0 27.9 45.0 51.8 63.4 53.8 39.7 33.0 24.4 24.7 74.5 92.0 45.0 9.5 100.0 69.3 64.8 51.2 JetFire-K4V4 77.5 75.5 74.2 67.0 99.1 99.1 100.0 26.3 44.5 52.5 59.0 52.0 39.2 32.1 23.9 24.3 70.0 88.1 41.6 10.0 99.0 66.8 60.7 49.4 JetFire-K3V2 80.7 76.1 71.1 62.6 100.0 99.1 100.0 27.6 45.4 53.8 61.5 54.7 40.4 33.0 24.3 25.0 75.0 91.7 44.2 8.5 100.0 69.9 64.6 51.2 
+
+CacheSplice-4 82.2 76.8 76.8 69.8 99.1 99.1 100.0 29.3 46.2 53.1 63.5 54.0 40.1 33.3 24.4 24.9 75.0 92.0 44.4 10.0 100.0 70.4 66.1 51.7 
+
+CacheSplice-2 82.4 77.1 76.2 69.9 99.1 99.1 100.0 29.2 46.3 53.0 63.5 54.2 40.1 33.4 24.5 24.9 75.0 92.2 44.3 11.5 100.0 70.2 66.0 51.8 1 2 4 8 16 
+
+Batch size 
+
+0100 200 300 400 
+
+> Tokens/s
+
+32K Tokens 
+
+1 2 4 8
+
+Batch size 
+
+0100 200 300 64K Tokens 
+
+1 2 4
+
+Batch size 
+
+050 100 150 128K Tokens 
+
+1 2 4 8 16 32 
+
+Batch size 
+
+0100 200 300 
+
+> Tokens/s
+
+32K Tokens 
+
+1 2 4 8 16 
+
+Batch size 
+
+050 100 150 
+
+64K Tokens 
+
+1 2 4 8
+
+Batch size 
+
+025 50 75 100 
+
+128K Tokens 
+
+(a) Llama-3.1-8B on an A100 40 GB GPU (b) Qwen3-14B on an A100 80 GB GPU 
+
+CacheSplice vLLM JetFire BitDecoding-4 Vanilla SD QuantSpec 
+
+Figure 11: Decoding throughput at 32K, 64K, and 128K tokens. Each curve ends at the largest batch size that the system admits under the same GPU memory limit. A system without a curve at a context length cannot serve a single request of that length. 
+
+at once, and it grows with the context length, since the KV cache limits the batch size of vLLM more at longer contexts. In contrast, the speculative systems admit fewer requests than vLLM. The draft model of vanilla speculative decoding adds its own KV cache, and QuantSpec keeps 8 bits of every key and value in GPU memory. None of them serves a 128K request on a 40 GB GPU. On Qwen3-14B, CacheSplice admits 3 to 5 × more requests than vLLM and improves the peak throughput by 1.4 ×, 1.7 ×, and 2.1 × at 32K, 64K, and 128K. CacheSplice: An Efficient Self-Speculative System for Long-Context Large Language Model Inference Conference’17, July 2017, Washington, DC, USA 
+
+Like CacheSplice, JetFire keeps a low-bit KV cache in GPU memory and refines only the important tokens, which it selects with the low-bit attention. However, JetFire refines every generated token on the CPU, with a BF16 copy of the KV cache in host memory. CacheSplice refines once per round of 𝛾 drafted tokens on the GPU, and it fetches only the residual bits of the selected tokens and splices them onto the draft bits already in GPU memory. As a result, JetFire is slower than vLLM at the same batch size. On Llama-3.1-8B, CacheSplice is 1.7 to 2.5 × faster than JetFire at the same batch size, and its peak throughput is 2.3 ×, 2.9 ×, and 3.8 × higher at 32K, 64K, and 128K. On Qwen3-14B, the gap is even larger: CacheSplice is 1.7 to 4.0 × faster at the same batch size, and its peak throughput is 2.4 ×, 2.9 ×, and 4.0 × higher. CacheSplice also needs much less host memory than JetFire (Section 5.4). 
+
+## 5.4 Memory Usage 
+
+Table 3: GPU and host memory (GiB) for the KV cache of one Llama-3.1-8B request at 128K tokens.                        
+
+> vLLM Vanilla SD QuantSpec JetFire Ours-4 Ours-2
+> GPU 16.0 20.0 8.0 4.2 4.7 2.9 Host 00016.0 4.0 6.0 Total 16.0 20.0 8.0 20.2 8.7 8.9
+
+Finally, we compare the memory usage. Table 3 lists the GPU and host memory for the KV cache of one Llama-3.1-8B request at 128K tokens. For CacheSplice, it also includes the buffers for the sparse verification. In GPU memory, CacheSplice-2 keeps only 2 bits of each key and value, and in total it only needs 5.5 × less GPU memory than vLLM, and CacheSplice-4 needs 3.4 × less. This is why CacheSplice admits more requests in Figure 11. The specu-lative systems need as much GPU memory as vLLM or more: the draft model of vanilla speculative decoding adds 25% for its own KV cache, and QuantSpec still keeps half of the BF16 KV cache. The total memory shows a second advantage of split quantization. CacheSplice stores each key and value only once, in 8 bits that are divided between GPU memory and host memory. Its total memory per request is thus half of that of vLLM. In contrast, JetFire keeps a BF16 copy in host memory in addition to the low-bit KV cache in GPU memory. Together with Figure 11, these results show that the systems that match the speed of CacheSplice at small batch sizes need much more GPU memory, and the systems that need as little GPU memory as CacheSplice are much slower. CacheSplice is the only system that achieves high accuracy, low GPU memory, and high speed at the same time. 
+
+## 5.5 Case Study: Mixture-of-Experts Model 
+
+Qwen3-30B-A3B is a mixture-of-experts model with 30B param-eters, of which 3B are active for a token. Its BF16 weights take 57 GiB, so on an A100 80 GB GPU vLLM admits only 4, 2, and 1 requests at 32K, 64K, and 128K. CacheSplice admits 10 to 11, 7, and 4 requests, and it improves the peak throughput over vLLM by 1.3 ×, 1.5 ×, and 1.7 ×. The improvement is smaller than for the dense models, since the weights take a larger part of a decoding step. A decoding step of a mixture-of-experts model reads only the weights of the experts that its tokens are routed to. When a step processes more tokens, the tokens are routed to more experts, and the step reads more weights. For a single request, the verification thus reads more weights than a decoding step of vLLM, and CacheSplice is 1.2 × slower than vLLM at 32K. With a longer context, the KV cache takes a larger part of a decoding step again. CacheSplice is as fast as vLLM for a single request at 128K, and its improvement in the peak throughput grows from 1.3 × at 32K to 1.7 × at 128K. This shows that CacheSplice also benefits mixture-of-experts models, and the benefit grows with the context length. 
+
+## 6 Conclusion 
+
+Long-context LLM inference is limited by the KV cache, which takes most of the GPU memory and has to be read for every generated token. In this paper, we present CacheSplice, an adaptive self-speculative inference framework for long contexts. We propose split quantization, which keeps only a few draft bits of the KV cache in GPU memory and offloads the residual bits to host memory. The draft thus reuses a part of the KV cache. We further introduce sparse verification, which exploits the sparsity of attention and splices back only a small part of the residual bits. To further improve the computational efficiency, we design a tensor-core-friendly data layout and fused attention kernels that compute directly on the packed bits. Finally, CacheSplice selects the best quantization method and inference configuration according to the hardware, the model, and the batch size. On A100 systems, CacheSplice reduces the KV cache in GPU memory by up to 5.5 × and improves the decoding throughput by up to 3.3 × over vLLM, while matching the accuracy of full-precision inference. 
+
+## Acknowledgment 
+
+This material is based upon work supported in part by the National Science Foundation under Grant No. 2047120. This research used re-sources of the National Energy Research Scientific Computing Cen-ter (NERSC), a U.S. Department of Energy (DOE) Office of Science User Facility, operated under Contract No. DE-AC02-05CH11231 using NERSC awards DDR-ERCAP0034262, ALCC-ERCAP0034775, ALCC-ERCAP0042347. 
+
+## References           
+
+> [1] Talor Abramovich, Maor Ashkenazi, Izzy Putterman, Benjamin Chislett, Tiyasa Mitra, Bita Darvish Rouhani, Ran Zilberstein, and Yonatan Geifman. 2026. SPEED-Bench: A Unified and Diverse Benchmark for Speculative Decoding. In Proceed-ings of the 43rd International Conference on Machine Learning (ICML) .[2] Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L Croci, Bo Li, Pashmina Cameron, Martin Jaggi, Dan Alistarh, Torsten Hoefler, and James Hensman. 2024. Quarot: Outlier-free 4-bit inference in rotated llms. Advances in Neural Information Processing Systems 37 (2024), 100213–100240. [3] Yushi Bai, Xin Lv, Jiajie Zhang, Hongchang Lyu, Jiankai Tang, Zhidian Huang, Zhengxiao Du, Xiao Liu, Aohan Zeng, Lei Hou, et al. 2024. Longbench: A bilingual, multitask benchmark for long context understanding. In Proceedings of the 62nd annual meeting of the association for computational linguistics (volume 1: Long papers) . 3119–3137. [4] Daniil A. Boiko, Robert MacKnight, Ben Kline, and Gabe Gomes. 2023. Au-tonomous chemical research with large language models. Nature 624, 7992 (2023), 570–578. [5] Charlie Chen, Sebastian Borgeaud, Geoffrey Irving, Jean-Baptiste Lespiau, Lau-rent Sifre, and John Jumper. 2023. Accelerating large language model decoding with speculative sampling. arXiv preprint arXiv:2302.01318 (2023). [6] Xin Cheng, Xingkai Yu, Chenze Shao, Jiashi Li, Yunfan Xiong, Yi Qian, Jiaqi Zhu, Shirong Ma, Xiaokang Zhang, Jiasheng Ye, et al. 2026. DSpark: Confidence-Scheduled Speculative Decoding with Semi-Autoregressive Generation. arXiv
+
+Conference’17, July 2017, Washington, DC, USA Cunyang Wei, Prajwal Singhania, Abhinav Bhatele, and Yafan Huang 
+
+preprint arXiv:2607.05147 (2026). [7] Renuka Chintalapati, Sid Raskar, Anurag Acharya, Jared Willard, Patrick Emami, and Sameera Horawalavithana. 2026. Evaluating Memory Condensation Strate-gies for Coding Agents in Data-Driven Scientific Discovery. arXiv preprint arXiv:2605.18854 (2026). [8] Tri Dao. 2024. Flashattention-2: Faster attention with better parallelism and work partitioning. 2024 (2024), 35549–35562. [9] Dayou Du, Shijie Cao, Jianyi Cheng, Luo Mai, Ting Cao, and Mao Yang. 2026. Bitdecoding: Unlocking tensor cores for long-context llms with low-bit kv cache. (2026), 1–13. [10] Mostafa Elhoushi, Akshat Shrivastava, Diana Liskovich, Basil Hosmer, Bram Wasti, Liangzhen Lai, Anas Mahmoud, Bilge Acun, Saurabh Agarwal, Ahmed Roman, et al. 2024. Layerskip: Enabling early exit inference and self-speculative decoding. In Proceedings of the 62nd Annual Meeting of the Association for Com-putational Linguistics (Volume 1: Long Papers) . 12622–12642. [11] Aaron Grattafiori, Abhimanyu Dubey, Abhinav Jauhri, Abhinav Pandey, Abhishek Kadian, Ahmad Al-Dahle, Aiesha Letman, Akhil Mathur, Alan Schelten, Alex Vaughan, et al. 2024. The llama 3 herd of models. arXiv preprint arXiv:2407.21783 
+
+(2024). [12] Coleman Hooper, Sehoon Kim, Hiva Mohammadzadeh, Michael W Mahoney, Yakun S Shao, Kurt Keutzer, and Amir Gholami. 2024. Kvquant: Towards 10 million context length llm inference with kv cache quantization. Advances in Neural Information Processing Systems 37, 1270–1303. [13] Cheng-Ping Hsieh, Simeng Sun, Samuel Kriman, Shantanu Acharya, Dima Rekesh, Fei Jia, Yang Zhang, and Boris Ginsburg. 2024. RULER: What’s the real context size of your long-context language models? arXiv preprint arXiv:2404.06654 .[14] Xuanlin Jiang, Yang Zhou, Shiyi Cao, Ion Stoica, and Minlan Yu. 2024. Neo: Saving gpu memory crisis with cpu offloading for online llm inference. arXiv preprint arXiv:2411.01142 (2024). [15] Shibo Jie, Yehui Tang, Kai Han, Zhi-Hong Deng, and Jing Han. 2025. SpeCache: speculative key-value caching for efficient generation of LLMs. In Proceedings of the 42nd International Conference on Machine Learning (Vancouver, Canada) 
+
+(ICML’25) . JMLR.org, Article 1097, 12 pages. [16] Carlos E Jimenez, John Yang, Alexander Wettig, Shunyu Yao, Kexin Pei, Ofir Press, and Karthik Narasimhan. 2024. Swe-bench: Can language models resolve real-world github issues?. In International Conference on Learning Representations ,Vol. 2024. 54107–54157. [17] Greg Kamradt. 2023. Needle In A Haystack: Pressure Testing LLMs. https: //github.com/gkamradt/LLMTest_NeedleInAHaystack. [18] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph Gonzalez, Hao Zhang, and Ion Stoica. 2023. Efficient memory management for large language model serving with pagedattention. In 
+
+Proceedings of the 29th symposium on operating systems principles . 611–626. [19] WenHung Lee, Jian-Jia Chen, Xiaolin Lin, Pei-Shuo Wang, Chi-Chih Chang, Chun-Che Yang, Ning-Chi Huang, Grace Li Zhang, and Kai-Chiang Wu. 2026. Dustin: Draft-Augmented Sparse Verification for Efficient Long-Context Generation with Speculative Decoding. In International Conference on Machine Learning .[20] Wonbeom Lee, Jungi Lee, Junghwan Seo, and Jaewoong Sim. 2024. {InfiniGen }:Efficient generative inference of large language models with dynamic {KV }
+
+cache management. In 18th USENIX symposium on operating systems design and implementation (OSDI 24) . 155–172. [21] Yaniv Leviathan, Matan Kalman, and Yossi Matias. 2023. Fast inference from transformers via speculative decoding. In Proceedings of the 40th International Conference on Machine Learning (Honolulu, Hawaii, USA) (ICML’23) . JMLR.org, Article 795, 13 pages. [22] Fei Li, Song Liu, Shiqiang Nie, Jinyu Wang, and Weiguo Wu. 2026. Resource-Efficient Speculative Decoding for Long-Context LLM Serving. arXiv preprint arXiv:2609.33184 (2026). [23] Haoyang Li, Yiming Li, Anxin Tian, Tianhao Tang, Zhanchao Xu, Xuejia Chen, Nicole Hu, Wei Dong, Qing Li, and Lei Chen. 2024. A survey on large lan-guage model acceleration based on kv cache management. arXiv preprint arXiv:2412.19442 (2024). [24] Yuhong Li, Yingbing Huang, Bowen Yang, Bharat Venkitesh, Acyr Locatelli, Hanchen Ye, Tianle Cai, Patrick Lewis, and Deming Chen. 2024. Snapkv: Llm knows what you are looking for before generation. Advances in Neural Informa-tion Processing Systems 37, 22947–22970. [25] Yuhui Li, Fangyun Wei, Chao Zhang, and Hongyang Zhang. 2024. Eagle-2: Faster inference of language models with dynamic draft trees. In Proceedings of the 2024 conference on empirical methods in natural language processing . 7421–7432. [26] Yuhui Li, Fangyun Wei, Chao Zhang, and Hongyang Zhang. 2024. EAGLE: speculative sampling requires rethinking feature uncertainty. In Proceedings of the 41st International Conference on Machine Learning (Vienna, Austria) (ICML’24) .JMLR.org, Article 1162, 14 pages. [27] Yuhui Li, Fangyun Wei, Chao Zhang, and Hongyang Zhang. 2026. Eagle-3: Scaling up inference acceleration of large language models via training-time test. 
+
+Advances in Neural Information Processing Systems 38 (2026), 136737–136756. [28] Zirui Liu, Jiayi Yuan, Hongye Jin, Shaochen (Henry) Zhong, Zhaozhuo Xu, Vladimir Braverman, Beidi Chen, and Xia Hu. 2024. KIVI: a tuning-free asym-metric 2bit quantization for KV cache. In Proceedings of the 41st International Conference on Machine Learning (Vienna, Austria) (ICML’24) . JMLR.org, Article 1311, 13 pages. [29] Cheng Luo, Zefan Cai, Hanshi Sun, Jinqi Xiao, Bo Yuan, Wen Xiao, Junjie Hu, Jiawei Zhao, Beidi Chen, and Anima Anandkumar. 2025. Headinfer: Memory-efficient llm inference by head-wise offloading. arXiv preprint arXiv:2502.12574 
+
+(2025). [30] Shutian Luo and Haiying Shen. 2026. No Buffer, No Bottleneck: Efficient {Zero-Copy } { KV } Cache Offloading for {Long-Context } { LLMs }. In 20th USENIX Symposium on Operating Systems Design and Implementation (OSDI 26) . 39–54. [31] Stephen Merity, Caiming Xiong, James Bradbury, and Richard Socher. 2016. Pointer sentinel mixture models. arXiv preprint arXiv:1609.07843 .[32] NERSC. [n. d.]. Perlmutter System Architecture. https://docs.nersc.gov/systems/ perlmutter/architecture/. [33] Reiner Pope, Sholto Douglas, Aakanksha Chowdhery, Jacob Devlin, James Brad-bury, Anselm Levskaya, Jonathan Heek, Kefan Xiao, Shivani Agrawal, and Jeff Dean. 2022. Efficiently scaling transformer inference. arXiv preprint arXiv:2211.05102 .[34] Ranajoy Sadhukhan, Jian Chen, Zhuoming Chen, Vashisth Tiwari, Ruihang Lai, Jinyuan Shi, Ian Yen, Avner May, Tianqi Chen, and Beidi Chen. 2025. Magicdec: Breaking the latency-throughput tradeoff for long context generation with specu-lative decoding. In International Conference on Learning Representations , Vol. 2025. 6835–6850. [35] Ying Sheng, Lianmin Zheng, Binhang Yuan, Zhuohan Li, Max Ryabinin, Beidi Chen, Percy Liang, Christopher Ré, Ion Stoica, and Ce Zhang. 2023. Flexgen: High-throughput generative inference of large language models with a single gpu. In International Conference on Machine Learning . PMLR, 31094–31116. [36] Hanshi Sun, Zhuoming Chen, Xinyu Yang, Yuandong Tian, and Beidi Chen. 2024. Triforce: Lossless acceleration of long sequence generation with hierarchical speculative decoding. arXiv preprint arXiv:2404.11912 .[37] Jiaming Tang, Yilong Zhao, Kan Zhu, Guangxuan Xiao, Baris Kasikci, and Song Han. 2024. QUEST: query-aware sparsity for efficient long-context LLM inference. In Proceedings of the 41st International Conference on Machine Learning (Vienna, Austria) (ICML’24) . JMLR.org, Article 1955, 11 pages. [38] Rishabh Tiwari, Haocheng Xi, Aditya Tomar, Coleman Hooper, Sehoon Kim, Maxwell Horton, Mahyar Najibi, Michael W. Mahoney, Kurt Keutzer, and Amir Gholami. 2025. QuantSpec: self-speculative decoding with hierarchical quantized KV cache. In Proceedings of the 42nd International Conference on Machine Learning 
+
+(Vancouver, Canada) (ICML’25) . JMLR.org, Article 2368, 19 pages. [39] Albert Tseng, Jerry Chee, Qingyao Sun, Volodymyr Kuleshov, and Christopher De Sa. 2024. Quip#: Even better llm quantization with hadamard incoherence and lattice codebooks. Proceedings of machine learning research 235, 48630. [40] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N Gomez, Łukasz Kaiser, and Illia Polosukhin. 2017. Attention is all you need. Advances in neural information processing systems 30. [41] weifanjiang. 2026. llama3.1-8b-it.speculators.dspark. https://huggingface.co/ weifanjiang/llama3.1-8b-it.speculators.dspark. [42] An Yang, Anfeng Li, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen Yu, Chang Gao, Chengen Huang, Chenxu Lv, et al. 2025. Qwen3 technical report. arXiv preprint arXiv:2505.09388 (2025). [43] Jiayi Yao, Samuel Shen, Kuntai Du, Shaoting Feng, Dongjoo Seo, Rui Zhang, Yuyang Huang, Yuhan Liu, Shan Lu, and Junchen Jiang. 2026. VeriCache: Turning Lossy KV Cache into Lossless LLM Inference. arXiv preprint arXiv:2605.17613 
+
+(2026). [44] Shunyu Yao, Jeffrey Zhao, Dian Yu, Nan Du, Izhak Shafran, Karthik Narasimhan, and Yuan Cao. 2022. React: Synergizing reasoning and acting in language models. 
+
+arXiv preprint arXiv:2210.03629 .[45] Feng Yu, Hongshi Tan, Yao Chen, Gustavo Alonso, Weng-Fai Wong, and Bing-sheng He. 2026. JetFire: Approximate-then-Correct Attention on Hybrid Memory for Long-Context LLM Inference. In Proceedings of the 2026 ACM SIGOPS Annual Technical Conference . 504–518. [46] Jun Zhang, Jue Wang, Huan Li, Lidan Shou, Ke Chen, Gang Chen, and Sharad Mehrotra. 2024. Draft& verify: Lossless large language model acceleration via self-speculative decoding. In Proceedings of the 62nd Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers) . 11263–11282. [47] Zhenyu Zhang, Ying Sheng, Tianyi Zhou, Tianlong Chen, Lianmin Zheng, Ruisi Cai, Zhao Song, Yuandong Tian, Christopher Ré, Clark Barrett, et al. 2023. H2o: Heavy-hitter oracle for efficient generative inference of large language models. 
+
+Advances in neural information processing systems 36 (2023), 34661–34710. [48] Yilong Zhao, Jiaming Tang, Kan Zhu, Zihao Ye, Chi-Chih Chang, Chaofan Lin, Jongseok Park, Guangxuan Xiao, Mohamed S Abdelfattah, Mingyu Gao, et al. 2026. Accelerating large-scale reasoning model inference with sparse self-speculative decoding. (2026). [49] Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang, Cody H Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E Gonzalez, et al. 2024. Sglang: Efficient execution of structured language model programs. Advances in CacheSplice: An Efficient Self-Speculative System for Long-Context Large Language Model Inference Conference’17, July 2017, Washington, DC, USA 
+
+neural information processing systems 37, 62557–62583.
